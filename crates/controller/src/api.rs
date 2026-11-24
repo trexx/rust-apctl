@@ -122,6 +122,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/clients", get(clients))
         .route("/api/clients/names", get(client_names))
         .route("/api/clients/{mac}", get(client))
+        .route("/api/clients/{mac}/controls", get(client_controls))
         .route("/api/clients/{mac}/alias", axum::routing::put(set_alias))
         .route("/api/devices/pending", get(crate::adopt::pending))
         .route("/api/devices/adopt-ssh", axum::routing::post(crate::ssh::adopt))
@@ -734,6 +735,15 @@ async fn client(State(s): State<AppState>, MacPath(mac): MacPath) -> Result<Resp
         controls: crate::actions::controls(state.as_deref(), &mac),
     };
     Ok(Json(ClientPage { client: row, peers }).into_response())
+}
+
+/// GET /api/clients/{mac}/controls: a client's block, lock and own speed limit as the
+/// settings have them (`blocked`, `locked_to`, `usergroup_id`, as its page gets them), for
+/// any MAC: also one no AP ever listed (it only failed to join) or one forgotten since,
+/// which `client` answers 404 for. False and nulls when the settings have no entry.
+async fn client_controls(State(s): State<AppState>, MacPath(mac): MacPath) -> Response {
+    let state = s.live.read().unwrap().state.clone();
+    Json(crate::actions::controls(state.as_deref(), &mac)).into_response()
 }
 
 async fn state_summary(State(s): State<AppState>) -> ApiResult {
@@ -1724,6 +1734,36 @@ pub(crate) mod tests {
         assert_eq!(res.headers().get(header::CACHE_CONTROL).map(|v| v.to_str().unwrap()), Some("no-store"));
         let req = Request::get("/api/status").header(header::COOKIE, &cookie).body(Body::empty()).unwrap();
         assert!(app.oneshot(req).await.unwrap().headers().get(header::CACHE_CONTROL).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_clients_controls_are_read_from_the_settings_whether_or_not_it_was_ever_seen() {
+        let (state, _engine, cookie, _dir) = logged_in();
+        let app = router(state.clone());
+        let get = |path: &str, cookie: Option<&str>| {
+            let req = cookie.into_iter().fold(Request::get(path), |req, c| req.header(header::COOKIE, c));
+            app.clone().oneshot(req.body(Body::empty()).unwrap())
+        };
+        let body = |res: Response| async move { serde_json::from_slice::<Value>(&axum::body::to_bytes(res.into_body(), 1 << 16).await.unwrap()).unwrap() };
+        let path = "/api/clients/02:00:00:00:01:09/controls";
+        // No AP ever listed it, so its page has nothing; the settings have no entry either (nor are there any).
+        assert_eq!(get("/api/clients/02:00:00:00:01:09", Some(&cookie)).await.unwrap().status(), StatusCode::NOT_FOUND);
+        let none = json!({ "blocked": false, "locked_to": null, "usergroup_id": null });
+        let res = get(path, Some(&cookie)).await.unwrap();
+        assert_eq!((res.status(), body(res).await), (StatusCode::OK, none.clone()));
+        state.live.write().unwrap().state = Some(Arc::new(json!({ "clients": [
+            { "mac": "02:00:00:00:01:09", "blocked": "true", "fixed_ap_enabled": true, "fixed_ap_mac": "02:00:00:00:00:01", "usergroup_id": "g1" },
+            { "mac": "02:00:00:00:01:0a", "fixed_ap_enabled": false, "fixed_ap_mac": "02:00:00:00:00:01" },
+        ] })));
+        let res = get(path, Some(&cookie)).await.unwrap();
+        assert_eq!((res.status(), body(res).await), (StatusCode::OK, json!({ "blocked": true, "locked_to": "02:00:00:00:00:01", "usergroup_id": "g1" })));
+        // In any form a MAC is written in; an entry that sets nothing, and no entry, read alike.
+        for mac in ["02-00-00-00-01-0A", "02:00:00:00:01:0b"] {
+            assert_eq!(body(get(&format!("/api/clients/{mac}/controls"), Some(&cookie)).await.unwrap()).await, none, "{mac}");
+        }
+        // Guarded as the client's page is.
+        assert_eq!(get("/api/clients/nope/controls", Some(&cookie)).await.unwrap().status(), StatusCode::BAD_REQUEST);
+        assert_eq!(get(path, None).await.unwrap().status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
