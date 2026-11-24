@@ -50,7 +50,7 @@ These screenshots use mock data from `informdump demo`.
 
 ```sh
 printf '%s' 'a long password' | docker run --rm -i ghcr.io/trexx/rust-apctl hash-password | sed 's/^/admin:/' > users
-docker run -d -v apctl-data:/data -v $PWD/users:/users:ro -v $PWD/import.json:/import.json:ro -e APCTL_USERS_FILE=/users \
+docker run -d --restart unless-stopped -v apctl-data:/data -v $PWD/users:/users:ro -v $PWD/import.json:/import.json:ro -e APCTL_USERS_FILE=/users \
   -e APCTL_SYSLOG_LISTEN=0.0.0.0:5514 -p 8090:8090 -p 8080:8080 -p 5514:5514/udp -p 3478:3478/udp \
   ghcr.io/trexx/rust-apctl serve --active --keys /import.json
 ```
@@ -63,6 +63,11 @@ names: an import names the clients apctl has not named after the other controlle
 names, and keeps the names set in apctl. Of the other controller's clients, an import
 keeps only those with a name, a note or a setting (speed limit, block, AP lock, fixed
 address); the rest are only the MACs it ever saw.
+
+apctl counts on being started again when it ends: it ends itself to apply a restore chosen
+in the UI (exit status 75), and when its engine or its database writer has stopped
+(70). Hence `--restart unless-stopped` above; on Kubernetes the pod's restart policy
+does it.
 
 On Kubernetes (active mode), with the APs' ports on the node and the data on local storage:
 
@@ -90,6 +95,10 @@ spec:
             - { name: syslog, containerPort: 5514, hostPort: 5514, protocol: UDP }
             - { name: stun, containerPort: 3478, hostPort: 3478, protocol: UDP }
           readinessProbe: { httpGet: { path: /healthz, port: http } }
+          # Restarts an apctl that can no longer store or process anything.
+          livenessProbe: { httpGet: { path: /healthz, port: http } }
+          # Five minutes to start: a restore chosen in the UI is applied before /healthz answers.
+          startupProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 5, failureThreshold: 60 }
           volumeMounts:
             - { name: data, mountPath: /data }
             - { name: secret, mountPath: /secret, readOnly: true }
