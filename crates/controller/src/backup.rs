@@ -1917,8 +1917,8 @@ mod tests {
             }
             assert_eq!(is.len(), was.len(), "{table}");
         }
-        assert_eq!(count(&config, "SELECT COUNT(*) FROM sessions"), 0, "a restore ends every session, as before");
-        // What it replaced is saved whole, as before.
+        assert_eq!(count(&config, "SELECT COUNT(*) FROM sessions"), 0, "a restore ends every session");
+        // What it replaced is saved whole.
         let pre = list(&b).into_iter().find(|x| x.kind == Kind::PreRestore).unwrap();
         let out = dir("keep-history-pre");
         unpack(&b.dir().join(&pre.name), None, &out).unwrap();
