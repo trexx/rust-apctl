@@ -993,12 +993,14 @@ mod tests {
     /// Speed limits as the official generator writes them (no capture has them on): the
     /// Ethernet devices are the uplinks, whatever the inform names as its uplink or
     /// ports, listed in a Java map's order (`eth1` first) as interfaces and in their own
-    /// order under each VAP; each VAP's interface is followed by its block.
+    /// order under each VAP; each VAP's interface is followed by its block. The AP has
+    /// the mark bits (wifi_caps bit 19): without them the official appends `qos.ebt`
+    /// rules, which are not implemented.
     #[test]
     fn speed_limits_list_the_ethernet_uplinks_and_each_vap_with_its_block() {
         let wlan = |id: &str, bands: Value, group: Value| json!({ "_id": id, "name": id, "security": "open", "wlan_bands": bands, "usergroup_id": group });
         let qos = |inform: Value| {
-            let mut state = sample::state(json!({}), vec![wlan("a", json!(["2g", "5g"]), json!("slow")), wlan("b", json!(["2g"]), Value::Null)]);
+            let mut state = sample::state(json!({ "wifi_caps": 1 << 19 }), vec![wlan("a", json!(["2g", "5g"]), json!("slow")), wlan("b", json!(["2g"]), Value::Null)]);
             let unlimited = json!({ "_id": "default", "attr_hidden_id": "Default", "qos_rate_max_down": -1, "qos_rate_max_up": -1 });
             state["usergroup"] = json!([unlimited, { "_id": "slow", "qos_rate_max_down": 5000, "qos_rate_max_up": 1000 }]);
             let lines = sample::system_cfg(&state, Some(&inform));
