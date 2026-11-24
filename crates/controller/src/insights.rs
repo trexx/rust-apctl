@@ -14,7 +14,7 @@ use crate::api::{ApiError, AppState, Json, Query, read};
 use crate::clock;
 use crate::engine::{ClientView, Live};
 use crate::model::Ts;
-use crate::series::{Delta, Loaded, Only, RangeQuery, Samples, Spec, ap_name, ap_name_of, bucket_for, client_name, cols_at, deltas, increase, interval, load, look_behind, memo_read, own_bssid_map, window};
+use crate::series::{Delta, Loaded, Only, RangeQuery, Samples, Spec, ap_name, ap_name_of, bucket_for, client_name, cols_at, deltas, increase, interval, load, longest_interval, look_behind, memo_read, own_bssid_map, window};
 use crate::store::{Db, TIERS};
 use crate::threats::nearness;
 
@@ -83,7 +83,7 @@ enum Parts {
 /// own airtime), so one AP's airtime is for API callers only.
 pub async fn activity(State(s): State<AppState>, Query(q): Query<RangeQuery>, Query(p): Query<ActivityParts>) -> Result<Json<Value>, ApiError> {
     let (from, to, tier) = window(&q);
-    let bucket = bucket_for(to - from, tier);
+    let bucket = bucket_for(to - from, tier, longest_interval(&s.live.read().unwrap()));
     let one_band = q.band.clone().filter(|b| b != "all");
     let ap = q.mac.map(|m| m.to_string());
     let band = one_band.clone();
@@ -580,7 +580,7 @@ pub async fn retries(State(s): State<AppState>, Query(q): Query<RangeQuery>) -> 
 /// traffic (as many as its table shows). `tx` is what the APs delivered to clients, `rx` what clients sent.
 pub async fn multicast(State(s): State<AppState>, Query(q): Query<RangeQuery>) -> Result<Json<Value>, ApiError> {
     let (from, to, tier) = window(&q);
-    let bucket = bucket_for(to - from, tier);
+    let bucket = bucket_for(to - from, tier, longest_interval(&s.live.read().unwrap()));
     let ap = q.mac.map(|m| m.to_string());
     let of = ap.clone();
     let got = memo_read(&s, Db::Metrics, "multicast", &q.read_by(true), tier, move |c| {
@@ -731,7 +731,7 @@ fn wlan_settings(state: Option<&Value>, essid: &str) -> Value {
 /// traffic, TX retries, multicast share, client signal and a time series.
 pub async fn wlans(State(s): State<AppState>, Query(q): Query<RangeQuery>) -> Result<Json<Value>, ApiError> {
     let (from, to, tier) = window(&q);
-    let bucket = bucket_for(to - from, tier);
+    let bucket = bucket_for(to - from, tier, longest_interval(&s.live.read().unwrap()));
     // The history, summed up per network.
     let per = with_site_vaps(&s, &q, move |vaps| wlan_history(vaps, from, bucket)).await?;
     // Now: per network, the APs and bands broadcasting it (online APs: one gone
@@ -1709,6 +1709,26 @@ mod tests {
             let one = ok(activity(State(s), q(Some(A1)), Query(Default::default())).await);
             assert!(site_wide["activity"].get("tx_pps").is_none() && site_wide["activity"].get("tx_dropped_pct").is_none());
             assert!(one["activity"]["tx_pps"].is_array() && one["activity"]["rx_pps"].is_array() && one["activity"]["tx_dropped_pct"].is_array());
+        }
+
+        #[tokio::test]
+        async fn charts_have_no_bucket_narrower_than_the_longest_inform_interval() {
+            let (s, base, _t) = site();
+            let q = || Query(RangeQuery { range: None, from: Some(base), to: Some(base + 3600), band: None, mac: None });
+            // The bucket times of the hour's charts: activity and airtime, multicast, a network's series.
+            async fn times(s: &AppState, q: impl Fn() -> Query<RangeQuery>) -> Vec<Ts> {
+                let (activity, multicast, wlans) = (ok(activity(State(s.clone()), q(), Query(Default::default())).await), ok(multicast(State(s.clone()), q()).await), ok(wlans(State(s.clone()), q()).await));
+                let lists = [&activity["activity"]["ts"], &activity["airtime"]["ts"], &multicast["ts"], &wlans["wlans"][0]["series"]["ts"]];
+                lists.iter().flat_map(|ts| ts.as_array().unwrap().iter().map(|t| t.as_i64().unwrap())).collect()
+            }
+            // Every AP reports every 10 s: a point a minute.
+            let minutes = times(&s, q).await;
+            assert!(minutes.iter().all(|t| t % 60 == 0) && minutes.iter().any(|t| t % 120 != 0), "{minutes:?}");
+            // One reports every 90 s (a site of many APs): a point every two minutes. Another window, as the first is remembered.
+            s.live.write().unwrap().devices.get_mut(&A2.parse().unwrap()).unwrap().interval = 90;
+            let q = || Query(RangeQuery { range: None, from: Some(base + 1), to: Some(base + 3600), band: None, mac: None });
+            let two = times(&s, q).await;
+            assert!(two.len() > 20 && two.iter().all(|t| t % 120 == 0), "{two:?}");
         }
 
         #[tokio::test]

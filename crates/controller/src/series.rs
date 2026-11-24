@@ -62,11 +62,25 @@ pub(crate) fn bounded(from: Option<Ts>, to: Option<Ts>, range: Ts) -> (Ts, Ts, u
     (from, to, store::tier_for(from, to, now))
 }
 
-/// Bucket width for charts: a few hundred points whatever the range.
-pub(crate) fn bucket_for(range: Ts, tier: usize) -> Ts {
-    let min = TIERS[tier].step.max(60);
+/// Bucket width for charts: a few hundred points whatever the range, and no
+/// bucket narrower than the tier's samples are apart. On the raw tier that is
+/// 60 s while every AP reports at least that often (`interval`: the longest
+/// inform interval in use, see [`longest_interval`]), else 120 s, which covers
+/// the longest there is ([`crate::active::MAX_INFORM_INTERVAL`]): a site-wide
+/// series adds up the SSIDs with a sample in the bucket, so a bucket an AP did
+/// not report in would count that AP's clients and traffic as none.
+pub(crate) fn bucket_for(range: Ts, tier: usize, interval: Ts) -> Ts {
+    let min = match TIERS[tier].step {
+        0 if interval > 60 => 120,
+        step => step.max(60),
+    };
     let target = (range / 288).max(min);
-    [60, 300, 900, 1800, 3600, 3 * 3600, 6 * 3600, 86400].into_iter().find(|b| *b >= target).unwrap_or(86400)
+    [60, 120, 300, 900, 1800, 3600, 3 * 3600, 6 * 3600, 86400].into_iter().find(|b| *b >= target).unwrap_or(86400)
+}
+
+/// The longest inform interval among the APs in the live view (0 without any).
+pub(crate) fn longest_interval(live: &Live) -> Ts {
+    live.devices.values().map(|d| d.interval).max().unwrap_or(0)
 }
 
 /// One interval between consecutive samples of a series.
@@ -423,6 +437,23 @@ mod tests {
         // A week ago reads the five-minute tier; a day 60 days back reads hourly.
         assert_eq!(window(&q(None, Some(now - 7 * 86400), Some(now - 6 * 86400))).2, 1);
         assert_eq!(window(&q(None, Some(now - 60 * 86400), Some(now - 59 * 86400))).2, 2);
+    }
+
+    #[test]
+    fn the_raw_tiers_smallest_bucket_is_as_wide_as_the_longest_inform_interval() {
+        // An hour's chart has a point a minute while every AP reports within a minute, else one every two.
+        assert_eq!([10, 60, 61, 90].map(|interval| bucket_for(3600, 0, interval)), [60, 60, 120, 120]);
+        // Wider windows by their length, whatever the interval.
+        assert_eq!([10, 90].map(|interval| bucket_for(6 * 3600, 0, interval)), [120, 120]);
+        // The roll-ups by their own step.
+        assert_eq!([10, 90].map(|interval| (bucket_for(86400, 1, interval), bucket_for(7 * 86400, 1, interval), bucket_for(90 * 86400, 2, interval))), [(300, 3600, 86400); 2]);
+        let mut live = Live::default();
+        assert_eq!(longest_interval(&live), 0);
+        for (mac, interval) in [("02:00:00:00:00:a1", 10), ("02:00:00:00:00:a2", 90), ("02:00:00:00:00:a3", 35)] {
+            let snapshot = crate::model::parse(0, &serde_json::json!({ "mac": mac })).unwrap();
+            live.devices.insert(mac.parse().unwrap(), crate::engine::DeviceView { snapshot, online: true, last_seen: 0, interval, last_full_inform: 0, last_config_push: None });
+        }
+        assert_eq!(longest_interval(&live), 90);
     }
 
     #[test]
