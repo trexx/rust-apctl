@@ -298,8 +298,9 @@ CREATE TABLE IF NOT EXISTS dryrun_results (
 CREATE INDEX IF NOT EXISTS dryrun_ts ON dryrun_results (ts);
 CREATE TABLE IF NOT EXISTS managed_devices (
     mac TEXT PRIMARY KEY, cfgversion TEXT, content TEXT, gcm INTEGER NOT NULL DEFAULT 0, updated INTEGER NOT NULL);
+-- cred: which of its user's hash lines the session was made under (see `auth::Users::cred`).
 CREATE TABLE IF NOT EXISTS sessions (
-    token_hash TEXT PRIMARY KEY, username TEXT NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL);
+    token_hash TEXT PRIMARY KEY, username TEXT NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL, cred TEXT);
 CREATE TABLE IF NOT EXISTS client_aliases (
     mac TEXT PRIMARY KEY, alias TEXT, note TEXT, updated INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS device_config (
@@ -388,7 +389,7 @@ fn open_ro(path: &Path) -> Result<Connection> {
 }
 
 /// Columns added to config tables after their first release.
-const CONFIG_COLUMNS: [(&str, &str, &str); 2] = [("connections", "detail", "TEXT"), ("devices", "offline", "INTEGER NOT NULL DEFAULT 0")];
+const CONFIG_COLUMNS: [(&str, &str, &str); 3] = [("connections", "detail", "TEXT"), ("devices", "offline", "INTEGER NOT NULL DEFAULT 0"), ("sessions", "cred", "TEXT")];
 
 /// Brings a config.db's tables, indexes and columns up to date: the live one's at
 /// every start, and a settings-only backup's before a restore copies the current
