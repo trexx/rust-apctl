@@ -622,8 +622,8 @@ fn open_all(dir: &Path) -> Result<Conns> {
 /// queued together, share one transaction.
 const BATCH: Duration = Duration::from_secs(1);
 
-/// How often an idle writer looks at the time for its maintenance.
-const IDLE_POLL: Duration = Duration::from_millis(250);
+/// How often the writer does its maintenance (see `maintenance`).
+const MAINTENANCE: Duration = Duration::from_secs(300);
 
 /// The channel to the writer stays unbounded: the engine and the request
 /// handlers must never block on the disk, and the writer drains a second's
@@ -643,10 +643,11 @@ fn writer_loop(dir: &Path, rx: Receiver<Msg>, health: &Health) -> Result<()> {
     // When the pending batch's first write came; None while nothing is pending.
     let mut batch_since: Option<Instant> = None;
     // The first maintenance a minute after start, with the hourly retention (see `maintenance`).
-    let mut last_maintenance = Instant::now().checked_sub(Duration::from_secs(240)).unwrap_or_else(Instant::now);
+    let mut last_maintenance = Instant::now().checked_sub(MAINTENANCE - Duration::from_secs(60)).unwrap_or_else(Instant::now);
     let mut last_hourly: Option<Instant> = None;
     loop {
-        let wait = batch_since.map_or(IDLE_POLL, |t| BATCH.saturating_sub(t.elapsed()));
+        // Until the pending batch is due; with none, until the next maintenance.
+        let wait = batch_since.map_or_else(|| MAINTENANCE.saturating_sub(last_maintenance.elapsed()), |t| BATCH.saturating_sub(t.elapsed()));
         match rx.recv_timeout(wait) {
             Ok(Msg::Flush(ack)) => acks.push(ack),
             Ok(Msg::Write(w)) => {
@@ -669,7 +670,7 @@ fn writer_loop(dir: &Path, rx: Receiver<Msg>, health: &Health) -> Result<()> {
                 committed = true;
             }
         }
-        if last_maintenance.elapsed() >= Duration::from_secs(300) {
+        if last_maintenance.elapsed() >= MAINTENANCE {
             committed &= commit(&mut conns, &mut pending, health);
             batch_since = None;
             let hourly = last_hourly.is_none_or(|t| t.elapsed() >= Duration::from_secs(3600));
