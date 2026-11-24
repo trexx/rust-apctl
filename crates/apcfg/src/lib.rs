@@ -3,10 +3,14 @@
 //!
 //! The output follows the official UniFi Network Application (10.6.x) line for line,
 //! including key order, section comments and duplicate keys, so a rendered config can be
-//! compared byte for byte with a captured one. The one deliberate exception: for an AP
+//! compared byte for byte with a captured one. The deliberate exceptions: for an AP
 //! without the schedule invert capability, a blackout running to the end of the day
 //! makes the official write that day's last on-time line twice; it is written once here
-//! (`wlan::schedule`).
+//! (`wlan::schedule`). With speed limits on, a radio's top speed (`qos.if.K.devspeed` and
+//! the `minspeed` of an unlimited direction) is estimated from its streams and an
+//! Ethernet port's is taken as 1000, where the official reads both from its model table
+//! (`system::radio_max_mbps`, `system::qos`). And a time server whose name is not ASCII
+//! is left out (`system::is_domain_name`).
 //!
 //! The input is a snapshot of the official controller's settings (the shape of
 //! `informdump import`, with the collections in [`COLLECTIONS`]) plus the AP's latest

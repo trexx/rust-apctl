@@ -623,7 +623,7 @@ pub fn render_vap(c: &mut Cfg, ctx: &Ctx, radios: &[Radio], vaps: &[Vap], v: &Va
     let wpa3 = b(w, "wpa3_support");
     let transition = b(w, "wpa3_transition");
     let ssid = str_of(w, "name").unwrap_or_default();
-    let id = text_of(w, "short_id").unwrap_or(Text::Str(""));
+    let id = text_of(w, "short_id");
     let is_guest = b(w, "is_guest");
 
     let pmf = match str_of(w, "pmf_mode") {
@@ -657,7 +657,7 @@ pub fn render_vap(c: &mut Cfg, ctx: &Ctx, radios: &[Radio], vaps: &[Vap], v: &Va
     let eap = security.is_eap();
     if matches!(security, Security::Open | Security::Wep) {
         head(c, ctx.caps.has(Cap::HostapdVaps) && !r.disabled);
-        c.set(a.at("id"), id);
+        c.opt(a.at("id"), id);
         c.set(a.at("verbose"), 2);
         common_tail(c);
         if is_owe(w) {
@@ -683,7 +683,7 @@ pub fn render_vap(c: &mut Cfg, ctx: &Ctx, radios: &[Radio], vaps: &[Vap], v: &Va
         c.set(a.at("eapol_version"), if wpa_mode == "wpa1" { 1 } else { 2 });
         c.set(a.at("wpa.group_rekey"), int_of(w, "group_rekey").unwrap_or(3600));
         common_tail(c);
-        c.set(a.at("id"), id);
+        c.opt(a.at("id"), id);
         if wpa3 || is_6e {
             c.set(a.at("wpa3.support"), "enabled");
             c.set(a.at("wpa3.transition"), on_off(transition));
@@ -1164,6 +1164,24 @@ mod tests {
             "radius.acct.2.ip=192.0.2.9", "radius.acct.2.port=1899", "radius.acct.2.secret=nine",
             "dynamic_vlan=0",
         ]);
+    }
+
+    /// A WLAN without a `short_id` has no `id` line in either section (the official writes no line for a missing
+    /// value), whatever its security.
+    #[test]
+    fn a_wlan_without_a_short_id_has_no_id_lines() {
+        let ids = |wlan: Value| {
+            let mut wlan = wlan;
+            wlan["_id"] = json!("w");
+            wlan["wlan_bands"] = json!(["2g"]);
+            sample::system_cfg(&sample::state(json!({}), vec![wlan]), None).into_iter().filter(|l| l.starts_with("aaa.1.id=") || l.starts_with("wireless.1.id=")).collect::<Vec<_>>()
+        };
+        for security in ["open", "wpapsk", "wpaeap"] {
+            assert_eq!(ids(json!({ "security": security })), [""; 0], "{security}");
+            assert_eq!(ids(json!({ "security": security, "short_id": null })), [""; 0], "{security}");
+            assert_eq!(ids(json!({ "security": security, "short_id": 7 })), ["aaa.1.id=7", "wireless.1.id=7"], "{security}");
+            assert_eq!(ids(json!({ "security": security, "short_id": "" })), ["aaa.1.id=", "wireless.1.id="], "an empty one is written as it is: {security}");
+        }
     }
 
     #[test]

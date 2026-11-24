@@ -177,21 +177,21 @@ fn ledbar(c: &mut Cfg, ctx: &Ctx) {
 fn wireless(c: &mut Cfg, ctx: &Ctx, radios: &[Radio], vaps: &[Vap]) {
     let caps = ctx.caps;
     c.header("wlans (radio)");
-    let mut any_stamgr = false;
     if radios.is_empty() {
-        c.set("radio.status", "disabled");
+        // A device without radios gets none of the sections below either, as the official controller writes it.
         c.header("no wlan provisioned as no radio found");
-    } else {
-        c.set("radio.status", "enabled");
-        c.set("radio.countrycode", ctx.country);
-        c.set("aaa.status", "enabled");
-        c.set("wireless.status", "enabled");
-        let outdoor = override_of(ctx.device, "outdoor_mode_override", flag(ctx.mgmt, "outdoor_mode_enabled", false));
-        c.set("radio.outdoor", on_off(outdoor));
-        any_stamgr = wlan::render_radios(c, ctx, radios, vaps);
-        for v in vaps {
-            wlan::render_vap(c, ctx, radios, vaps, v);
-        }
+        c.set("radio.status", "disabled");
+        return;
+    }
+    c.set("radio.status", "enabled");
+    c.set("radio.countrycode", ctx.country);
+    c.set("aaa.status", "enabled");
+    c.set("wireless.status", "enabled");
+    let outdoor = override_of(ctx.device, "outdoor_mode_override", flag(ctx.mgmt, "outdoor_mode_enabled", false));
+    c.set("radio.outdoor", on_off(outdoor));
+    let any_stamgr = wlan::render_radios(c, ctx, radios, vaps);
+    for v in vaps {
+        wlan::render_vap(c, ctx, radios, vaps, v);
     }
     let conn = ctx.setting("connectivity");
     c.header("mesh");
@@ -200,8 +200,11 @@ fn wireless(c: &mut Cfg, ctx: &Ctx, radios: &[Radio], vaps: &[Vap]) {
         c.set("mesh.version", 3);
         c.opt("mesh.essid", str_of(conn, "x_mesh_essid"));
         c.opt("mesh.psk", str_of(conn, "x_mesh_psk"));
-        c.opt("mesh.serial1", str_of(ctx.device, "mesh_uplink_1"));
-        c.opt("mesh.serial2", str_of(ctx.device, "mesh_uplink_2"));
+        // The second uplink only after a first: an empty one is none.
+        if let Some(first) = str_of(ctx.device, "mesh_uplink_1").filter(|serial| !serial.is_empty()) {
+            c.set("mesh.serial1", first);
+            c.opt("mesh.serial2", str_of(ctx.device, "mesh_uplink_2").filter(|serial| !serial.is_empty()));
+        }
     } else {
         c.set("mesh.status", "disabled");
     }
@@ -1012,6 +1015,38 @@ mod tests {
         let one_port = qos(json!({ "uplink": "eth1", "port_table": [{ "ifname": "eth0" }, { "ifname": "eth1" }] }));
         assert_eq!(one_port[..7], ["status=enabled", "mode=1", "if.1.devname=eth0", "if.1.devspeed=1000", "if.1.type=uplink", "if.2.devname=ath0", "if.2.devspeed=300"]);
         assert!(!one_port.iter().any(|l| l.contains("eth1") || l.contains("uplink.2")), "{one_port:?}");
+    }
+
+    /// A device without radios, as the official generator writes it: the comment, then the status, and none of the
+    /// mesh, band steering, airtime fairness and station manager sections an AP with radios gets.
+    #[test]
+    fn a_device_without_radios_gets_the_comment_first_and_no_radio_sections() {
+        let caps = 1 << 2 | 1 << 5 | 1 << 11;
+        let sections = |device: Value| {
+            let lines = sample::system_cfg(&sample::state(device, vec![]), None);
+            let (from, to) = (lines.iter().position(|l| l == "# wlans (radio)").unwrap(), lines.iter().position(|l| l == "# connectivity").unwrap());
+            lines[from..to].join("|")
+        };
+        assert_eq!(sections(json!({ "wifi_caps": caps, "radio_table": [] })), "# wlans (radio)|# no wlan provisioned as no radio found|radio.status=disabled");
+        let with_radios = sections(json!({ "wifi_caps": caps }));
+        assert!(with_radios.starts_with("# wlans (radio)|radio.status=enabled|radio.countrycode=840|aaa.status=enabled|wireless.status=enabled|radio.outdoor=disabled|radio.1.phyname=wifi0|"), "{with_radios}");
+        assert!(with_radios.ends_with("|# mesh|mesh.status=enabled|mesh.version=3|# bandsteering|bandsteering.status=disabled|# airtime fairness|atf.status=enabled|atf.mode=disabled|# stamgr|stamgr.status=disabled"), "{with_radios}");
+    }
+
+    /// The mesh uplinks as the official generator writes them: an empty first one is none, and without a first there
+    /// is no second.
+    #[test]
+    fn mesh_uplinks_are_written_only_when_set_and_the_second_only_after_a_first() {
+        let serials = |first: Value, second: Value| {
+            let lines = sample::system_cfg(&sample::state(json!({ "wifi_caps": 1 << 11, "mesh_uplink_1": first, "mesh_uplink_2": second }), vec![]), None);
+            lines.iter().filter_map(|l| l.strip_prefix("mesh.serial")).map(str::to_string).collect::<Vec<_>>()
+        };
+        assert_eq!(serials(json!("aa"), json!("bb")), ["1=aa", "2=bb"]);
+        assert_eq!(serials(json!("aa"), json!("")), ["1=aa"]);
+        assert_eq!(serials(json!("aa"), Value::Null), ["1=aa"]);
+        assert_eq!(serials(json!(""), json!("bb")), [""; 0]);
+        assert_eq!(serials(Value::Null, json!("bb")), [""; 0]);
+        assert_eq!(serials(json!(""), json!("")), [""; 0]);
     }
 
     #[test]
