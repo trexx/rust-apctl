@@ -1407,7 +1407,15 @@ impl Drop for TempFile {
 }
 
 /// POST /api/backups/restore: marks a backup to be restored and restarts apctl.
+/// Run as a task of its own: a request dropped mid-way (the page left, a proxy
+/// giving up while a large backup is unpacked) must not leave the restore marked
+/// and apctl running, to be applied at whatever start comes next.
 pub async fn restore(State(s): State<AppState>, Json(body): Json<RestoreBody>) -> Result<Json<Value>, ApiError> {
+    tokio::spawn(mark_and_restart(s, body)).await?
+}
+
+/// [`restore`]'s work.
+async fn mark_and_restart(s: AppState, body: RestoreBody) -> Result<Json<Value>, ApiError> {
     let b = s.backups.clone();
     let (id, m) = tokio::task::spawn_blocking(move || -> Result<(String, Manifest)> {
         let (id, m) = match (body.name, body.staged) {
@@ -1447,6 +1455,8 @@ pub async fn restore(State(s): State<AppState>, Json(body): Json<RestoreBody>) -
         // lock is held until the process ends, so that none is cut off half way.
         let _one = CREATING.lock().unwrap_or_else(PoisonError::into_inner);
         s.exit.request(75);
+        // A test's process goes on, and makes more backups.
+        #[cfg(not(test))]
         loop {
             std::thread::park();
         }
@@ -2206,6 +2216,19 @@ mod tests {
         fs::write(b.staging().join("pending"), "r1").unwrap();
         apply_pending(&b);
         assert!(fs::read_to_string(b.staging().join("pending.failed")).unwrap().contains("unexpected file"));
+    }
+
+    #[tokio::test]
+    async fn a_restore_request_dropped_mid_way_still_restarts_apctl() {
+        use futures_util::FutureExt;
+        let (s, _engine, _dir) = crate::api::tests::state();
+        let m = create(&s.backups, &s.backups.data_dir, Kind::Manual, 0).unwrap();
+        let request = restore(State(s.clone()), Json(RestoreBody { name: Some(m.name), staged: None }));
+        // Begun, and dropped before the backup is unpacked (the tab closed, a proxy's timeout).
+        assert!(request.now_or_never().is_none());
+        let status = tokio::time::timeout(Duration::from_secs(30), s.exit.requested()).await.expect("the exit is asked for all the same");
+        assert_eq!(status, 75);
+        assert!(pending(&s.backups).unwrap().is_some_and(|id| valid_id(&id)), "the restore is marked");
     }
 
     #[tokio::test]
