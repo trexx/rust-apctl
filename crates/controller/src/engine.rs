@@ -377,9 +377,9 @@ fn mcast_types(c: &ClientSample) -> &McastTypes {
 type RadioSettings = (Option<i64>, Option<i64>, Option<i64>);
 
 /// An unchanged device, client or neighbour row is written again at most this
-/// often, to move its `last_seen` on; a changed one is written at once. The
-/// database's `last_seen` (read at start, and for APs not reporting since)
-/// can so lag the live view by this much.
+/// often, to move its `last_seen` on; a changed one is written at once (for a
+/// neighbour, see `same_neighbor`). The database's `last_seen` (read at start,
+/// and for APs not reporting since) can so lag the live view by this much.
 const REFRESH_SECS: Ts = 60;
 /// The same for an unchanged spectrum scan row and its `ts`.
 const SPECTRUM_REFRESH_SECS: Ts = 3600;
@@ -412,19 +412,20 @@ struct Row<T> {
     seen: Ts,
 }
 
-impl<T: PartialEq> Row<T> {
+impl<T> Row<T> {
     fn new(value: T, ts: Ts, stamp: Ts) -> Self {
         Row { value, written: stamp, seen: ts }
     }
 
     /// Records `value` as reported at `ts`, with `stamp` the time its row
     /// carries (the report's time, or for a neighbour when the scan heard it);
-    /// true if it is to be written: it changed, or its stamp moved `every`
-    /// seconds either way since it was last written. A neighbour's stamp may
-    /// come a second earlier than the last one, from the AP's rounding.
-    fn report(&mut self, value: T, ts: Ts, stamp: Ts, every: Ts) -> bool {
+    /// true if it is to be written: it is not the `same` as the one written
+    /// (`same(written, value)`), or its stamp moved `every` seconds either way
+    /// since it was last written. A neighbour's stamp may come a second
+    /// earlier than the last one, from the AP's rounding.
+    fn report(&mut self, value: T, ts: Ts, stamp: Ts, every: Ts, same: impl Fn(&T, &T) -> bool) -> bool {
         self.seen = ts;
-        if self.value == value && (stamp - self.written).abs() < every {
+        if same(&self.value, &value) && (stamp - self.written).abs() < every {
             return false;
         }
         self.value = value;
@@ -434,20 +435,34 @@ impl<T: PartialEq> Row<T> {
 }
 
 /// Records `value` as reported under its `key` at `ts` with `stamp` (see
-/// `Row::report`): its row if it is to be written, as one new or changed, or
-/// due again. The row keeps the value; the key is copied only for a new row.
-fn report<K, Q, T>(rows: &mut Rows<K, T>, value: T, key: impl Fn(&T) -> &Q, ts: Ts, stamp: Ts, every: Ts) -> Option<&T>
+/// `Row::report`): its row if it is to be written, as one new or not the `same`
+/// as written, or due again. The row keeps the value written; the key is
+/// copied only for a new row.
+fn report<K, Q, T>(rows: &mut Rows<K, T>, value: T, key: impl Fn(&T) -> &Q, ts: Ts, stamp: Ts, every: Ts, same: impl Fn(&T, &T) -> bool) -> Option<&T>
 where
     K: std::borrow::Borrow<Q> + Eq + std::hash::Hash,
     Q: ToOwned<Owned = K> + Eq + std::hash::Hash + ?Sized,
-    T: PartialEq,
 {
     if rows.contains_key(key(&value)) {
         let row = rows.get_mut(key(&value)).expect("present");
-        return row.report(value, ts, stamp, every).then_some(&row.value);
+        return row.report(value, ts, stamp, every, same).then_some(&row.value);
     }
     let k = key(&value).to_owned();
     Some(&rows.entry(k).or_insert(Row::new(value, ts, stamp)).value)
+}
+
+/// Whether a neighbour as reported `now` is the row last `written`, for `report`.
+/// A re-heard neighbour's `signal` (and `noise`) moves by a dB or two at nearly
+/// every inform, and nothing reads them that closely: a change of those alone
+/// waits for the row's next write. Only a signal stronger than the one written
+/// is written at once, so the row's `best_signal` stays exact. Every field is
+/// named, so a field added to the sample has to be decided on here.
+fn same_neighbor(written: &crate::model::NeighborSample, now: &crate::model::NeighborSample) -> bool {
+    let crate::model::NeighborSample { radio, bssid, essid, channel, bw, center_freq, security, signal, noise: _, is_unifi, is_isolated, ap_name, model, serial, age } = now;
+    let w = written;
+    *signal <= w.signal
+        && (radio, bssid, essid, channel, bw, center_freq, security) == (&w.radio, &w.bssid, &w.essid, &w.channel, &w.bw, &w.center_freq, &w.security)
+        && (is_unifi, is_isolated, ap_name, model, serial, age) == (&w.is_unifi, &w.is_isolated, &w.ap_name, &w.model, &w.serial, &w.age)
 }
 
 /// The value under `k` in `m`, made by `new` when there is none: the key is
@@ -1800,8 +1815,8 @@ impl Engine {
             });
         }
         // Scan results repeat in every inform until the next scan: an unchanged
-        // neighbour heard again is written once a minute (last_seen), an unchanged spectrum
-        // row once an hour. What the AP no longer reports is forgotten here.
+        // neighbour heard again (see `same_neighbor`) is written once a minute (last_seen),
+        // an unchanged spectrum row once an hour. What the AP no longer reports is forgotten here.
         let rows = self.written.neighbors.entry(s.ap.mac).or_default();
         for mut n in neighbors {
             // When the scan heard it, which is when it was last seen as it is: an entry
@@ -1810,7 +1825,7 @@ impl Engine {
             // row is due again only when it is heard again (so the age is left out of the row).
             let heard = n.heard(ts);
             n.age = None;
-            let Some(n) = report(rows, n, |n| n.bssid.as_str(), ts, heard, REFRESH_SECS) else { continue };
+            let Some(n) = report(rows, n, |n| n.bssid.as_str(), ts, heard, REFRESH_SECS, same_neighbor) else { continue };
             self.writer.exec(
                 Db::Config,
                 "INSERT INTO neighbors (bssid, ap_mac, radio, essid, channel, bw, center_freq, security, signal, best_signal, noise, is_unifi, ap_name, model, first_seen, last_seen)
@@ -1831,7 +1846,7 @@ impl Engine {
         for (radio, channels) in spectrum {
             let rows = slot(radios, radio.as_str(), Rows::new);
             for c in channels {
-                let Some(c) = report(rows, c, |c| &c.channel, ts, ts, SPECTRUM_REFRESH_SECS) else { continue };
+                let Some(c) = report(rows, c, |c| &c.channel, ts, ts, SPECTRUM_REFRESH_SECS, |written, c| written == c) else { continue };
                 self.writer.exec(
                     Db::Config,
                     "INSERT OR REPLACE INTO spectrum (ap_mac, radio, channel, width, utilization, interference, other_bss_count, ts) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -2544,19 +2559,39 @@ mod tests {
             }
             h.engine.handle(Input::Inform { ts, payload: p });
         };
-        let last_seen = |h: &Harness| -> i64 {
+        let row = |h: &Harness| -> (i64, i64, i64) {
             flushed(&h.writer);
-            h.store.read(Db::Config, |c| Ok(c.query_row("SELECT last_seen FROM neighbors", [], |r| r.get(0))?)).unwrap()
+            h.store.read(Db::Config, |c| Ok(c.query_row("SELECT last_seen, signal, best_signal FROM neighbors", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?)).unwrap()
         };
+        let last_seen = |h: &Harness| row(h).0;
         feed(&mut h, 0, Some(-70));
         feed(&mut h, 15, Some(-70));
         assert_eq!(last_seen(&h), 0, "unchanged: not written again yet");
         feed(&mut h, 30, Some(-60));
-        assert_eq!(last_seen(&h), 30, "a change is written at once");
+        assert_eq!(last_seen(&h), 30, "a stronger signal is written at once");
+        feed(&mut h, 40, Some(-64));
+        assert_eq!(row(&h), (30, -60, -60), "a weaker one alone waits for the row's next write");
         feed(&mut h, 45, None);
         assert!(h.engine.written.neighbors[&AP1.parse().unwrap()].is_empty(), "no longer reported: forgotten");
         feed(&mut h, 50, Some(-60));
         assert_eq!(last_seen(&h), 50, "reported again: written as new");
+        // The signal that waited goes with the minute's write; what it is compared with is the one written.
+        feed(&mut h, 60, Some(-66));
+        feed(&mut h, 75, Some(-61));
+        assert_eq!(row(&h), (50, -60, -60));
+        feed(&mut h, 110, Some(-63));
+        assert_eq!(row(&h), (110, -63, -60));
+        feed(&mut h, 120, Some(-62));
+        assert_eq!(row(&h), (120, -62, -60), "stronger than the one written, though not the strongest");
+        // Its noise alone is no change either; anything else of it is.
+        let heard = |signal: i64, noise: i64, channel: i64| crate::model::NeighborSample {
+            radio: None, bssid: "b".into(), essid: None, channel: Some(channel), bw: None, center_freq: None, security: None, signal: Some(signal), noise: Some(noise),
+            is_unifi: false, is_isolated: false, ap_name: None, model: None, serial: None, age: None,
+        };
+        let written = heard(-60, -95, 36);
+        assert!(same_neighbor(&written, &heard(-60, -90, 36)) && same_neighbor(&written, &heard(-61, -95, 36)));
+        assert!(!same_neighbor(&written, &heard(-59, -95, 36)) && !same_neighbor(&written, &heard(-60, -95, 40)));
+        assert!(!same_neighbor(&crate::model::NeighborSample { signal: None, ..written.clone() }, &written), "a first signal is stronger than none");
         // An entry from an earlier scan was last seen when that scan heard it.
         let mut p = inform(AP1, 1000 + 70, &[]);
         p["radio_table"] = json!([{ "radio": "na", "scan_table": [{ "bssid": "02:cd:00:00:00:01", "signal": -50, "age": 1200 }] }]);
@@ -2564,11 +2599,11 @@ mod tests {
         assert_eq!(last_seen(&h), 800);
         // Its age growing is no change, and as it was heard no later, it is not written again,
         // nor for the AP's rounding putting it a second earlier.
-        let row = |h: &Harness| h.engine.written.neighbors[&AP1.parse().unwrap()]["02:cd:00:00:00:01"].written;
+        let written = |h: &Harness| h.engine.written.neighbors[&AP1.parse().unwrap()]["02:cd:00:00:00:01"].written;
         for (ts, age) in [(2015, 1215), (2100, 1300), (2200, 1401)] {
             p["radio_table"][0]["scan_table"][0]["age"] = json!(age);
             h.engine.handle(Input::Inform { ts, payload: p.clone() });
-            assert_eq!(row(&h), 800);
+            assert_eq!(written(&h), 800);
         }
         // Heard again by a new scan: written.
         p["radio_table"][0]["scan_table"][0]["age"] = json!(0);
