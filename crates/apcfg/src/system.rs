@@ -178,7 +178,8 @@ fn wireless(c: &mut Cfg, ctx: &Ctx, radios: &[Radio], vaps: &[Vap]) {
     let caps = ctx.caps;
     c.header("wlans (radio)");
     if radios.is_empty() {
-        // A device without radios gets none of the sections below either, as the official controller writes it.
+        // A device without radios gets none of the sections below either, as the official
+        // controller writes it.
         c.header("no wlan provisioned as no radio found");
         c.set("radio.status", "disabled");
         return;
@@ -225,18 +226,21 @@ fn wireless(c: &mut Cfg, ctx: &Ctx, radios: &[Radio], vaps: &[Vap]) {
     }
 }
 
-/// Whether airtime fairness is switched on for an AP (its device document): its stored `atf_enabled`, else on, except on
-/// the four models the official controller leaves it off on (`U7NHD`, `UHDIW`, `UFLHD`, `UDMB`, the document's `model`
-/// in any case). The render sends it as `atf.mode` to an AP with the capability, and as on only while the site's
-/// advanced features (`advanced_feature_enabled` of the `mgmt` setting) are on too.
+/// Whether airtime fairness is switched on for an AP (its device document): its stored
+/// `atf_enabled`, else on, except on the four models the official controller leaves it
+/// off on (`U7NHD`, `UHDIW`, `UFLHD`, `UDMB`, the document's `model` in any case). The
+/// render sends it as `atf.mode` to an AP with the capability, and as on only while
+/// the site's advanced features (`advanced_feature_enabled` of the `mgmt` setting) are
+/// on too.
 pub fn airtime_fairness(device: &Value) -> bool {
     let off_unless_set = str_of(device, "model").is_some_and(|model| ["U7NHD", "UHDIW", "UFLHD", "UDMB"].iter().any(|m| model.eq_ignore_ascii_case(m)));
     flag(device, "atf_enabled", !off_unless_set)
 }
 
-/// Band steering, as the official controller decides it. A pair is a WLAN with exactly one VAP on 2.4 GHz and exactly
-/// one on 5 GHz. Without a pair it is off; an AP that cannot steer by pair ([`Cap::BandSteeringPairs`]) steers only when
-/// every WLAN on it is a pair. The pairs are numbered in the order of the official's set of the WLANs' ids.
+/// Band steering, as the official controller decides it. A pair is a WLAN with exactly
+/// one VAP on 2.4 GHz and exactly one on 5 GHz. Without a pair it is off; an AP that
+/// cannot steer by pair ([`Cap::BandSteeringPairs`]) steers only when every WLAN on it is
+/// a pair. The pairs are numbered in the order of the official's set of the WLANs' ids.
 fn bandsteering(c: &mut Cfg, ctx: &Ctx, radios: &[Radio], vaps: &[Vap]) {
     c.header("bandsteering");
     let mode = str_of(ctx.device, "bandsteering_mode").unwrap_or("off");
@@ -760,9 +764,10 @@ fn radio_max_mbps(r: &Radio) -> i64 {
 /// it has none), downlink on the VAP and uplink on each wired uplink. Per-client
 /// limits are not here: they go to the AP as `rate-update` commands.
 ///
-/// The wired uplinks are the AP's Ethernet devices (`net.eth`). As the official controller writes them, their own
-/// `qos.if` entries come in the order of a Java map of their names (`eth1` before `eth0`), each VAP's `uplink` list in
-/// the list's own, and a VAP's `qos.if` entry is followed directly by its `qos.vap` block.
+/// The wired uplinks are the AP's Ethernet devices (`net.eth`). As the official
+/// controller writes them, their own `qos.if` entries come in the order of a Java map of
+/// their names (`eth1` before `eth0`), each VAP's `uplink` list in the list's own, and a
+/// VAP's `qos.if` entry is followed directly by its `qos.vap` block.
 fn qos(c: &mut Cfg, ctx: &Ctx, radios: &[Radio], vaps: &[Vap], net: &Net) {
     c.header("qos");
     if !ctx.site_docs("usergroup").any(|g| usergroup_limits(g) != (-1, -1)) || vaps.is_empty() {
@@ -918,9 +923,10 @@ mod tests {
         }
     }
 
-    /// Airtime fairness as the official controller reads it: an AP that never had it set has it on, unless it is one
-    /// of four models, and `atf.mode` also needs the site's advanced features. Worked out from the official generator
-    /// (the fixture APs lack the capability).
+    /// Airtime fairness as the official controller reads it: an AP that never had it set
+    /// has it on, unless it is one of four models, and `atf.mode` also needs the site's
+    /// advanced features. Worked out from the official generator (the fixture APs lack
+    /// the capability).
     #[test]
     fn airtime_fairness_is_on_unless_set_or_one_of_four_models() {
         assert!(airtime_fairness(&json!({})) && airtime_fairness(&json!({ "model": "U6LR" })) && airtime_fairness(&json!({ "model": "U7NHD", "atf_enabled": true })));
@@ -945,9 +951,10 @@ mod tests {
         assert_eq!(atf(json!({ "wifi_caps": 1 }), true), None, "no section without the capability");
     }
 
-    /// Band steering as the official generator decides it (the fixture APs have it off): off without a 2.4/5 GHz
-    /// pair; an AP that cannot steer by pair steers only when every WLAN on it is a pair; the pairs are numbered in
-    /// the order of a Java set of the WLAN ids ("12" before "2"), not in deploy order.
+    /// Band steering as the official generator decides it (the fixture APs have it off):
+    /// off without a 2.4/5 GHz pair; an AP that cannot steer by pair steers only when
+    /// every WLAN on it is a pair; the pairs are numbered in the order of a Java set of
+    /// the WLAN ids ("12" before "2"), not in deploy order.
     #[test]
     fn band_steering_needs_pairs_and_numbers_them_in_the_official_order() {
         let wlan = |id: &str, bands: Value| json!({ "_id": id, "name": id, "security": "open", "wlan_bands": bands });
@@ -963,7 +970,8 @@ mod tests {
         let (steers, by_pair) = (1 << 2, 1 << 2 | 1 << 3);
         let on = json!({ "bandsteering_mode": "prefer_5g" });
         let both = || json!(["2g", "5g"]);
-        // VAPs in deploy order: ath0 "2" and ath1 "12" on 2.4 GHz, then ath2 "2", ath3 "12" and ath4 "5" on 5 GHz.
+        // VAPs in deploy order: ath0 "2" and ath1 "12" on 2.4 GHz, then ath2 "2", ath3
+        // "12" and ath4 "5" on 5 GHz.
         let mixed = || vec![wlan("2", both()), wlan("12", both()), wlan("5", json!(["5g"]))];
         assert_eq!(steering(by_pair, on.clone(), mixed(), true), [
             "status=enabled", "mode=prefer_5g", "1.status=enabled", "1.vap.1.devname=ath1", "1.vap.2.devname=ath3", "2.status=enabled", "2.vap.1.devname=ath0", "2.vap.2.devname=ath2",
@@ -982,15 +990,17 @@ mod tests {
         assert_eq!(steering(by_pair, three, vec![wlan("2", both())], true), ["status=disabled"]);
     }
 
-    /// Speed limits as the official generator writes them (no capture has them on): the Ethernet devices are the
-    /// uplinks, whatever the inform names as its uplink or ports, listed in a Java map's order (`eth1` first) as
-    /// interfaces and in their own order under each VAP; each VAP's interface is followed by its block.
+    /// Speed limits as the official generator writes them (no capture has them on): the
+    /// Ethernet devices are the uplinks, whatever the inform names as its uplink or
+    /// ports, listed in a Java map's order (`eth1` first) as interfaces and in their own
+    /// order under each VAP; each VAP's interface is followed by its block.
     #[test]
     fn speed_limits_list_the_ethernet_uplinks_and_each_vap_with_its_block() {
         let wlan = |id: &str, bands: Value, group: Value| json!({ "_id": id, "name": id, "security": "open", "wlan_bands": bands, "usergroup_id": group });
         let qos = |inform: Value| {
             let mut state = sample::state(json!({}), vec![wlan("a", json!(["2g", "5g"]), json!("slow")), wlan("b", json!(["2g"]), Value::Null)]);
-            state["usergroup"] = json!([{ "_id": "default", "attr_hidden_id": "Default", "qos_rate_max_down": -1, "qos_rate_max_up": -1 }, { "_id": "slow", "qos_rate_max_down": 5000, "qos_rate_max_up": 1000 }]);
+            let unlimited = json!({ "_id": "default", "attr_hidden_id": "Default", "qos_rate_max_down": -1, "qos_rate_max_up": -1 });
+            state["usergroup"] = json!([unlimited, { "_id": "slow", "qos_rate_max_down": 5000, "qos_rate_max_up": 1000 }]);
             let lines = sample::system_cfg(&state, Some(&inform));
             let at = lines.iter().position(|l| l == "# qos").unwrap();
             lines[at + 1..].iter().take_while(|l| !l.starts_with('#')).map(|l| l.strip_prefix("qos.").unwrap().to_string()).collect::<Vec<_>>()
@@ -1004,21 +1014,24 @@ mod tests {
             "vap.1.uplink.1.devname=eth0", "vap.1.uplink.1.minspeed=1000", "vap.1.uplink.1.maxspeed=1000",
             "vap.1.uplink.2.devname=eth1", "vap.1.uplink.2.minspeed=1000", "vap.1.uplink.2.maxspeed=1000",
             "if.4.devname=ath1", "if.4.devspeed=300",
-            "vap.2.id=2", "vap.2.devname=ath1", "vap.2.dwnlink.minspeed=300", "vap.2.uplink.1.devname=eth0", "vap.2.uplink.1.minspeed=300", "vap.2.uplink.2.devname=eth1", "vap.2.uplink.2.minspeed=300",
+            "vap.2.id=2", "vap.2.devname=ath1", "vap.2.dwnlink.minspeed=300",
+            "vap.2.uplink.1.devname=eth0", "vap.2.uplink.1.minspeed=300", "vap.2.uplink.2.devname=eth1", "vap.2.uplink.2.minspeed=300",
             "if.5.devname=ath2", "if.5.devspeed=866",
             "vap.3.id=3", "vap.3.devname=ath2", "vap.3.dwnlink.minspeed=5000", "vap.3.dwnlink.maxspeed=5000",
             "vap.3.uplink.1.devname=eth0", "vap.3.uplink.1.minspeed=1000", "vap.3.uplink.1.maxspeed=1000",
             "vap.3.uplink.2.devname=eth1", "vap.3.uplink.2.minspeed=1000", "vap.3.uplink.2.maxspeed=1000",
         ]);
-        // What the inform says of its uplink and ports is not read: the second port is listed while the first is in use.
+        // What the inform says of its uplink and ports is not read: the second port is
+        // listed while the first is in use.
         assert_eq!(qos(json!({ "has_eth1": true, "uplink": "eth0", "port_table": [{ "ifname": "eth0" }] })), two_ports);
         let one_port = qos(json!({ "uplink": "eth1", "port_table": [{ "ifname": "eth0" }, { "ifname": "eth1" }] }));
         assert_eq!(one_port[..7], ["status=enabled", "mode=1", "if.1.devname=eth0", "if.1.devspeed=1000", "if.1.type=uplink", "if.2.devname=ath0", "if.2.devspeed=300"]);
         assert!(!one_port.iter().any(|l| l.contains("eth1") || l.contains("uplink.2")), "{one_port:?}");
     }
 
-    /// A device without radios, as the official generator writes it: the comment, then the status, and none of the
-    /// mesh, band steering, airtime fairness and station manager sections an AP with radios gets.
+    /// A device without radios, as the official generator writes it: the comment, then
+    /// the status, and none of the mesh, band steering, airtime fairness and station
+    /// manager sections an AP with radios gets.
     #[test]
     fn a_device_without_radios_gets_the_comment_first_and_no_radio_sections() {
         let caps = 1 << 2 | 1 << 5 | 1 << 11;
@@ -1029,13 +1042,14 @@ mod tests {
         };
         assert_eq!(sections(json!({ "wifi_caps": caps, "radio_table": [] })), "# wlans (radio)|# no wlan provisioned as no radio found|radio.status=disabled");
         let with_radios = sections(json!({ "wifi_caps": caps }));
-        assert!(with_radios.starts_with("# wlans (radio)|radio.status=enabled|radio.countrycode=840|aaa.status=enabled|wireless.status=enabled|radio.outdoor=disabled|radio.1.phyname=wifi0|"), "{with_radios}");
-        let sections_of_an_ap = "|# mesh|mesh.status=enabled|mesh.version=3|# bandsteering|bandsteering.status=disabled|# airtime fairness|atf.status=enabled|atf.mode=disabled|# stamgr|stamgr.status=disabled";
-        assert!(with_radios.ends_with(sections_of_an_ap), "{with_radios}");
+        let start = "# wlans (radio)|radio.status=enabled|radio.countrycode=840|aaa.status=enabled|wireless.status=enabled|radio.outdoor=disabled|radio.1.phyname=wifi0|";
+        let (mesh, steering) = ("|# mesh|mesh.status=enabled|mesh.version=3", "|# bandsteering|bandsteering.status=disabled");
+        let (atf, stamgr) = ("|# airtime fairness|atf.status=enabled|atf.mode=disabled", "|# stamgr|stamgr.status=disabled");
+        assert!(with_radios.starts_with(start) && with_radios.ends_with(&[mesh, steering, atf, stamgr].concat()), "{with_radios}");
     }
 
-    /// The mesh uplinks as the official generator writes them: an empty first one is none, and without a first there
-    /// is no second.
+    /// The mesh uplinks as the official generator writes them: an empty first one is
+    /// none, and without a first there is no second.
     #[test]
     fn mesh_uplinks_are_written_only_when_set_and_the_second_only_after_a_first() {
         let serials = |first: Value, second: Value| {

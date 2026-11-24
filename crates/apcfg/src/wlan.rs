@@ -525,8 +525,8 @@ fn radius_profile<'a>(state: &'a Value, site_id: &str, w: &Value) -> Option<&'a 
     crate::site_docs(state, site_id, "radiusprofile").find(|p| oid(p) == Some(id))
 }
 
-/// The dynamic VLAN mode of a WLAN of the site, from its RADIUS profile's `vlan_wlan_mode`: 0 off, 1 optional, 2
-/// required.
+/// The dynamic VLAN mode of a WLAN of the site, from its RADIUS profile's
+/// `vlan_wlan_mode`: 0 off, 1 optional, 2 required.
 pub fn dynamic_vlan(state: &Value, site_id: &str, w: &Value) -> u8 {
     match radius_profile(state, site_id, w).and_then(|p| str_of(p, "vlan_wlan_mode")) {
         Some("optional") => 1,
@@ -535,9 +535,10 @@ pub fn dynamic_vlan(state: &Value, site_id: &str, w: &Value) -> u8 {
     }
 }
 
-/// `radius.auth.*`, `radius.acct.*` and interim updates from the WLAN's RADIUS profile, then the WLAN's `dynamic_vlan`
-/// line. A server is numbered by its place in the profile's list and only the first four places are read: one without
-/// an address or a secret is left out and its number with it, as the official controller does.
+/// `radius.auth.*`, `radius.acct.*` and interim updates from the WLAN's RADIUS profile,
+/// then the WLAN's `dynamic_vlan` line. A server is numbered by its place in the
+/// profile's list and only the first four places are read: one without an address or a
+/// secret is left out and its number with it, as the official controller does.
 fn radius_servers(c: &mut Cfg, ctx: &Ctx, w: &Value, k: Prefix) {
     if let Some(p) = radius_profile(ctx.state, ctx.site_id, w) {
         for (kind, list, default_port) in [("auth", "auth_servers", 1812), ("acct", "acct_servers", 1813)] {
@@ -556,10 +557,11 @@ fn radius_servers(c: &mut Cfg, ctx: &Ctx, w: &Value, k: Prefix) {
     c.set(k.at("dynamic_vlan"), dynamic_vlan(ctx.state, ctx.site_id, w));
 }
 
-/// How the AP writes a client's MAC as its RADIUS user name on a WLAN with MAC authentication (`radius.macacl.format`):
-/// six hex bytes, in the case and with the separator the WLAN's `radius_macacl_format` names (`none`, `hyphen` or
-/// `colon`, then `_lower` or `_upper`, in any case; `none_lower` when it has none). `None` for any other value: the
-/// official controller then writes no line.
+/// How the AP writes a client's MAC as its RADIUS user name on a WLAN with MAC
+/// authentication (`radius.macacl.format`): six hex bytes, in the case and with the
+/// separator the WLAN's `radius_macacl_format` names (`none`, `hyphen` or `colon`, then
+/// `_lower` or `_upper`, in any case; `none_lower` when it has none). `None` for any
+/// other value: the official controller then writes no line.
 fn macacl_format(w: &Value) -> Option<String> {
     let name = match w.get("radius_macacl_format") {
         None | Some(Value::Null) => "none_lower".to_string(),
@@ -1065,8 +1067,8 @@ mod tests {
         c.finish().lines().map(str::to_string).collect()
     }
 
-    /// The `aaa.1.` lines, without that prefix, from `from` on, of the AP's one VAP: `wlan` on 2.4 GHz with the RADIUS
-    /// profile `profile`.
+    /// The `aaa.1.` lines, without that prefix, from `from` on, of the AP's one VAP:
+    /// `wlan` on 2.4 GHz with the RADIUS profile `profile`.
     fn aaa_lines(wlan: Value, profile: Value, from: &str) -> Vec<String> {
         let mut wlan = wlan;
         wlan["_id"] = json!("w");
@@ -1087,12 +1089,14 @@ mod tests {
         json!({ "ip": ip, "port": 1812, "x_secret": secret })
     }
 
-    /// A WPA personal WLAN with RADIUS MAC authentication: the servers and `dynamic_vlan` come before the `macacl`
-    /// lines, which end with the user name format. Worked out from the official generator; no capture has it.
+    /// A WPA personal WLAN with RADIUS MAC authentication: the servers and `dynamic_vlan`
+    /// come before the `macacl` lines, which end with the user name format. Worked out
+    /// from the official generator; no capture has it.
     #[test]
     fn mac_authentication_without_eap_lists_its_servers_first() {
         let wlan = json!({ "security": "wpapsk", "x_passphrase": "pass", "radius_mac_auth_enabled": true, "radius_macacl_format": "hyphen_upper", "nas_identifier_type": "ap_mac" });
-        let profile = json!({ "auth_servers": [server("192.0.2.1", "one")], "acct_servers": [{ "ip": "192.0.2.2", "x_secret": "two" }], "interim_update_enabled": true, "vlan_wlan_mode": "required" });
+        let acct = json!([{ "ip": "192.0.2.2", "x_secret": "two" }]);
+        let profile = json!({ "auth_servers": [server("192.0.2.1", "one")], "acct_servers": acct, "interim_update_enabled": true, "vlan_wlan_mode": "required" });
         assert_eq!(aaa_lines(wlan.clone(), profile, "pmf.cipher"), [
             "pmf.cipher=AES-128-CMAC", "nas_identifier=02:00:00:00:00:01",
             "radius.auth.1.ip=192.0.2.1", "radius.auth.1.port=1812", "radius.auth.1.secret=one",
@@ -1101,7 +1105,8 @@ mod tests {
             "radius.macacl.status=enabled", "radius.macacl.emptypassword=disabled", "radius.macacl.format=%.2X-%.2X-%.2X-%.2X-%.2X-%.2X",
             "hide_ssid=false",
         ]);
-        // An open WLAN's too, and a profile the site does not have still gives the `dynamic_vlan` line.
+        // An open WLAN's too, and a profile the site does not have still gives the
+        // `dynamic_vlan` line.
         let open = json!({ "security": "open", "radius_mac_auth_enabled": true, "radius_macacl_empty_password": true, "radius_macacl_format": "colon_lower" });
         assert_eq!(aaa_lines(open.clone(), json!({ "auth_servers": [server("192.0.2.1", "one")] }), "bss_transition"), [
             "bss_transition=enabled", "radius.auth.1.ip=192.0.2.1", "radius.auth.1.port=1812", "radius.auth.1.secret=one", "dynamic_vlan=0",
@@ -1117,7 +1122,8 @@ mod tests {
         assert_eq!(aaa_lines(plain, json!({ "auth_servers": [server("192.0.2.1", "one")] }), "pmf.cipher"), ["pmf.cipher=AES-128-CMAC", "radius.macacl.status=disabled", "hide_ssid=false"]);
     }
 
-    /// A WPA enterprise WLAN has its servers with its keys, once: MAC authentication adds only the `macacl` lines.
+    /// A WPA enterprise WLAN has its servers with its keys, once: MAC authentication adds
+    /// only the `macacl` lines.
     #[test]
     fn mac_authentication_with_eap_adds_only_the_macacl_lines() {
         let wlan = json!({ "security": "wpaeap", "radius_mac_auth_enabled": true });
@@ -1130,8 +1136,8 @@ mod tests {
         ]);
     }
 
-    /// The user name format: the six the official controller knows, in any case, `none_lower` for a WLAN without one,
-    /// and no line for anything else.
+    /// The user name format: the six the official controller knows, in any case,
+    /// `none_lower` for a WLAN without one, and no line for anything else.
     #[test]
     fn the_macacl_format_is_one_of_six_or_not_sent() {
         let format = |v: Value| macacl_format(&json!({ "radius_macacl_format": v }));
@@ -1151,8 +1157,9 @@ mod tests {
         assert_eq!(aaa_lines(wlan, json!({}), "dynamic_vlan"), ["dynamic_vlan=0", "radius.macacl.status=enabled", "radius.macacl.emptypassword=disabled", "hide_ssid=false"]);
     }
 
-    /// A server keeps the number of its place in the list: one without an address or a secret leaves a gap, and a
-    /// fifth place is not read even when an earlier one was left out.
+    /// A server keeps the number of its place in the list: one without an address or a
+    /// secret leaves a gap, and a fifth place is not read even when an earlier one was
+    /// left out.
     #[test]
     fn radius_servers_are_numbered_by_their_place_in_the_list() {
         let wlan = json!({ "security": "wpaeap" });
@@ -1166,8 +1173,8 @@ mod tests {
         ]);
     }
 
-    /// A WLAN without a `short_id` has no `id` line in either section (the official writes no line for a missing
-    /// value), whatever its security.
+    /// A WLAN without a `short_id` has no `id` line in either section (the official
+    /// writes no line for a missing value), whatever its security.
     #[test]
     fn a_wlan_without_a_short_id_has_no_id_lines() {
         let ids = |wlan: Value| {
