@@ -889,14 +889,19 @@ fn maintenance(conns: &mut Conns, now: Ts, hourly: bool) {
         }
     };
     let [config, metrics, logs] = conns;
+    // The roll-ups found marked as done well past now (see `rollup`).
+    let mut ahead = 0;
     for t in TABLES {
         for w in TIERS.windows(2) {
-            step(&format!("rolling up {}{}", t.name, w[1].suffix), rollup(metrics, t, &w[0], &w[1], now));
+            step(&format!("rolling up {}{}", t.name, w[1].suffix), rollup(metrics, t, &w[0], &w[1], now).map(|again| ahead += usize::from(again)));
         }
         for Tier { suffix, keep, .. } in TIERS {
             let table = format!("{}{suffix}", t.name);
             step(&format!("retention of {table}"), delete_before(metrics, &table, "ts", Rows::WithoutRowid, now - keep));
         }
+    }
+    if ahead > 0 {
+        tracing::warn!("{ahead} roll-ups were marked as done past the present (the clock was ahead when they last ran): rolled up again from what the finer tiers keep");
     }
     step("retention of logs", delete_before(logs, "logs", "ts", Rows::Rowid, now - LOG_RETENTION));
     // With nothing due, one probe of the time index each.
@@ -921,7 +926,14 @@ const ROLLUP_GRACE_SECS: Ts = 150;
 /// Rolls the complete buckets of `t` in the `src` tier not done yet into the
 /// `dst` tier, a bucket at a time and oldest first: a counter's total builds
 /// on the bucket before.
-fn rollup(metrics: &mut Connection, t: &Table, src: &Tier, dst: &Tier, now: Ts) -> Result<()> {
+///
+/// True if it was marked as done more than a bucket past what is complete now.
+/// Such a mark was made while the clock was ahead (a host started with a wrong
+/// clock, put right since); waiting for the present to reach it would leave the
+/// tier without rows for as long as the clock was ahead, so all that `src`
+/// still keeps is rolled up again (a bucket done twice is replaced). A mark
+/// one bucket ahead is only a clock set back a little, and is waited for.
+fn rollup(metrics: &mut Connection, t: &Table, src: &Tier, dst: &Tier, now: Ts) -> Result<bool> {
     let (src_table, dst_table, step) = (format!("{}{}", t.name, src.suffix), format!("{}{}", t.name, dst.suffix), dst.step);
     let state_key = format!("rollup:{dst_table}");
     // Not knowing how far it got (a transient error) skips this round: assuming
@@ -929,9 +941,10 @@ fn rollup(metrics: &mut Connection, t: &Table, src: &Tier, dst: &Tier, now: Ts) 
     let done = read_state(metrics, &state_key)?;
     // Only complete buckets, and never further back than the source keeps.
     let upto = ((now - ROLLUP_GRACE_SECS) / step) * step;
-    let start = done.max((now - src.keep) / step * step);
+    let ahead = done > upto + step;
+    let start = if ahead { 0 } else { done }.max((now - src.keep) / step * step);
     if upto <= start {
-        return Ok(());
+        return Ok(ahead);
     }
     let tx = metrics.transaction()?;
     {
@@ -952,7 +965,7 @@ fn rollup(metrics: &mut Connection, t: &Table, src: &Tier, dst: &Tier, now: Ts) 
     }
     write_state(&tx, &state_key, upto)?;
     tx.commit()?;
-    Ok(())
+    Ok(ahead)
 }
 
 /// How far a roll-up has got; 0 before its first run.
@@ -1429,6 +1442,38 @@ mod tests {
         let five = series(&conns[Db::Metrics as usize], &UPLINK, &["aa".into()], None, bucket, bucket + 300, 1).unwrap();
         assert_eq!(five.ts, vec![bucket]);
         assert_eq!(five.fields["speed"], vec![Some(1500.0)], "the rows before the cutoff count too");
+    }
+
+    #[test]
+    fn a_roll_up_marked_done_while_the_clock_was_ahead_starts_again() {
+        let dir = temp_dir("ahead");
+        std::fs::create_dir_all(&dir).unwrap();
+        migrate(&dir).unwrap();
+        let mut conns = open_all(&dir).unwrap();
+        // Half past an hour, and the first run that rolls up what came before it.
+        let end = 1_800_000_000 + 1800;
+        let now = end + ROLLUP_GRACE_SECS;
+        let uplink = |ts: Ts| {
+            let mut values = vec![Value::Text("aa".into()), Value::Real(1000.0)];
+            values.extend(std::iter::repeat_n(Value::Null, UPLINK.counters.len()));
+            Write::Metric { table: &UPLINK, ts, values }
+        };
+        let mark = |conns: &Conns| read_state(&conns[Db::Metrics as usize], "rollup:uplink_stats_5m").unwrap();
+        let rolled_up = |conns: &Conns| series(&conns[Db::Metrics as usize], &UPLINK, &["aa".into()], None, end - 7200, end + 7200, 1).unwrap().ts;
+        // The last run was with the clock a day ahead; ten minutes of samples since it was put right.
+        assert_eq!(apply(&mut conns[Db::Metrics as usize], (0..60).map(|i| uplink(end - 600 + i * 10)).collect()).unwrap(), 0);
+        for dst in ["uplink_stats_5m", "uplink_stats_1h"] {
+            write_state(&conns[Db::Metrics as usize], &format!("rollup:{dst}"), end + 86400).unwrap();
+        }
+        maintenance(&mut conns, now, false);
+        assert_eq!((rolled_up(&conns), mark(&conns)), (vec![end - 600, end - 300], end));
+        // A mark one bucket ahead (the clock was set back a little) is waited for.
+        write_state(&conns[Db::Metrics as usize], "rollup:uplink_stats_5m", end + 600).unwrap();
+        assert_eq!(apply(&mut conns[Db::Metrics as usize], (0..90).map(|i| uplink(end + i * 10)).collect()).unwrap(), 0);
+        maintenance(&mut conns, now + 300, false);
+        assert_eq!((rolled_up(&conns), mark(&conns)), (vec![end - 600, end - 300], end + 600));
+        maintenance(&mut conns, now + 900, false);
+        assert_eq!((rolled_up(&conns), mark(&conns)), (vec![end - 600, end - 300, end + 600], end + 900), "on from its mark");
     }
 
     #[test]
