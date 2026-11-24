@@ -5,17 +5,24 @@ The captures themselves are not in this repository. Tests that replay them read 
 
 Config pushes (`setparam` replies) and sample informs, captured while settings were
 changed one at a time in the official controller (10.6.106). They were decoded with
-`informdump` and sanitised with `informdump sanitize`:
+`informdump` and sanitised with `informdump sanitize` as it was on 2026-10-15:
 
 - MACs are replaced with `02:00:00:00:xx:yy`.
 - SSIDs become `ssid-N` and hostnames `name-N`.
 - Secrets become `secret-N`. This covers PSKs, keys, the SSH account and password hashes.
 - Mongo IDs, UUIDs and other long hex tokens are replaced with stable fakes, and the controller's domain with `example.net`.
 - Private IPv4 addresses are kept.
-- Serial numbers (also those of neighbouring APs), SSH host key fingerprints, QR IDs, mDNS
-  service names with device IDs, client manufacturer names and binary UUIDs are faked too.
 
 Replacements are consistent across files, so diffs between consecutive pushes are unchanged.
+
+The sanitiser fakes more today, and this set predates that part. It now also replaces
+serial numbers (those of neighbouring APs too), SSH host key fingerprints, QR IDs, mDNS
+service names with device IDs, client manufacturer names, binary UUIDs, host names in URLs
+and in address fields, and the value of any field that is not on its allow-list. In this
+set the fingerprints, QR IDs, manufacturer names and binary UUIDs, most of the neighbouring
+APs' serial numbers and the device IDs in the service names are still the real ones. The
+set is therefore private and not fit to hand out (to CI, for one) as it is: that needs a
+new run of the current `informdump sanitize` over the originals.
 
 | AP | MAC in fixtures |
 |---|---|
