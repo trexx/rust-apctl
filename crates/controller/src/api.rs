@@ -1115,8 +1115,11 @@ fn logs_sql(w: &mut Where, device: Option<Mac>, search: Option<&str>, after: Opt
     // Bound, as every value is, so that each shape of query is compiled once per connection.
     let limit = w.param(Sql::Integer(limit));
     if let Some(text) = search {
-        // Quote each word so user input cannot break FTS syntax; words are ANDed.
-        let fts: Vec<String> = text.split_whitespace().map(|w| format!("\"{}\"", w.replace('"', "\"\""))).collect();
+        // Quote each word so user input cannot break FTS syntax; words are ANDed. A
+        // control character goes first: FTS5 reads the query as a C string, so a NUL
+        // would end it inside the quotes.
+        let quoted = |w: &str| format!("\"{}\"", w.replace(char::is_control, "").replace('"', "\"\""));
+        let fts: Vec<String> = text.split_whitespace().map(quoted).collect();
         w.and("logs_fts MATCH ?", Sql::Text(fts.join(" ")));
     }
     if let Some(d) = device {
@@ -1683,6 +1686,9 @@ pub(crate) mod tests {
         assert_eq!(ts(get_json(&app, "/api/logs?q=sta&limit=1").await), vec![3]);
         assert_eq!(ts(get_json(&app, "/api/logs?q=STA%20joined").await), vec![1], "words are ANDed");
         assert_eq!(ts(get_json(&app, "/api/logs?q=sta&after=1").await), vec![3]);
+        // A control character is dropped from its word (a NUL would end the query inside its quotes).
+        assert_eq!(ts(get_json(&app, "/api/logs?q=jo%00ined").await), vec![1]);
+        assert_eq!(ts(get_json(&app, "/api/logs?q=%00%01%20%22").await), Vec::<i64>::new(), "words with nothing left match nothing");
         assert_eq!(ts(get_json(&app, "/api/logs?after=1").await), vec![3, 2]);
         assert_eq!(ts(get_json(&app, "/api/logs?after=1&device=02:00:00:00:00:02").await), vec![2]);
         assert_eq!(ts(get_json(&app, "/api/logs?q=link&device=02:00:00:00:00:01").await), Vec::<i64>::new());
