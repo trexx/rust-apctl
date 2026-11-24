@@ -46,6 +46,8 @@ const MAX_PENDING: usize = 100;
 const MAX_PENDING_PER_SOURCE: usize = 4;
 /// A pending AP not heard from for this long is no longer listed.
 const PENDING_TIMEOUT: Ts = 600;
+/// A pending AP not heard from for this long may give its place to a new one.
+const PENDING_QUIET: Ts = 120;
 /// The longest string kept of a pending AP's inform (its model, hostname...).
 const MAX_PENDING_TEXT: usize = 64;
 
@@ -216,24 +218,30 @@ pub fn pending_inform(payload: &Value) -> Value {
 }
 
 /// Records an inform from an AP waiting for adoption (see `pending_inform`),
-/// sent from `source`; true the first time. A new AP makes room, if needed,
-/// by dropping the one heard from longest ago: of its source's, else of all.
+/// sent from `source`; true the first time it is listed. When its source's
+/// allowance or the list is full, a new AP makes room only by dropping one that
+/// has gone quiet (not heard from for [`PENDING_QUIET`]), the one heard from
+/// longest ago: of its source's, else of all. Otherwise it stays unlisted
+/// (false: nothing to tell of) until a listed one is adopted or goes quiet, so
+/// APs behind one address do not push each other out with every inform.
 pub fn note_pending(live: &mut Live, payload: Value, known: bool, now: Ts, source: IpAddr) -> bool {
     let Some(mac) = payload["mac"].as_str().and_then(|m| m.parse::<Mac>().ok()) else { return false };
     let source = crate::auth::sender(source);
     let pending = &mut live.adoption.pending;
     let new = !pending.contains_key(&mac);
     if new {
-        let stalest = |of_source: bool| pending.values().filter(|p| !of_source || p.source == source).min_by_key(|p| p.last_seen).map(|p| p.mac);
+        let quiet = |of_source: bool| pending.values().filter(|p| !of_source || p.source == source).min_by_key(|p| p.last_seen).filter(|p| now - p.last_seen >= PENDING_QUIET).map(|p| p.mac);
         let full = if pending.values().filter(|p| p.source == source).count() >= MAX_PENDING_PER_SOURCE {
-            stalest(true)
+            Some(quiet(true))
         } else if pending.len() >= MAX_PENDING {
-            stalest(false)
+            Some(quiet(false))
         } else {
             None
         };
-        if let Some(m) = full {
-            pending.remove(&m);
+        match full {
+            Some(Some(m)) => drop(pending.remove(&m)),
+            Some(None) => return false,
+            None => {}
         }
     }
     let first_seen = pending.get(&mac).map_or(now, |p| p.first_seen);
@@ -921,17 +929,32 @@ mod tests {
             pending_inform(&p)
         };
         let v6 = |last: u16| IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, last));
-        // Each address of a /64 counts as the same sender: it keeps its latest few.
+        let listed = |live: &Live| live.adoption.pending.keys().map(Mac::to_string).collect::<Vec<_>>();
+        // Each address of a /64 counts as the same sender: its first few are listed, the rest wait unlisted.
         for n in 0..10 {
-            assert!(note_pending(&mut live, ap(n), false, n as Ts, v6(n as u16)));
+            assert_eq!(note_pending(&mut live, ap(n), false, n as Ts, v6(n as u16)), n < 4, "{n}");
         }
-        let macs: Vec<String> = live.adoption.pending.keys().map(Mac::to_string).collect();
-        assert_eq!(macs, ["02:00:00:00:00:06", "02:00:00:00:00:07", "02:00:00:00:00:08", "02:00:00:00:00:09"]);
-        // A full list makes room by dropping the one heard from longest ago.
+        assert_eq!(listed(&live), ["02:00:00:00:00:00", "02:00:00:00:00:01", "02:00:00:00:00:02", "02:00:00:00:00:03"]);
+        // Six APs informing in turn every 10 s from one address: the same four stay listed, nothing is new.
+        for t in (10..300).step_by(10) {
+            for n in 0..6 {
+                assert!(!note_pending(&mut live, ap(n), false, t + n as Ts, v6(n as u16)));
+            }
+        }
+        assert_eq!(listed(&live), ["02:00:00:00:00:00", "02:00:00:00:00:01", "02:00:00:00:00:02", "02:00:00:00:00:03"]);
+        assert_eq!(live.adoption.pending[&"02:00:00:00:00:00".parse().unwrap()].first_seen, 0, "listed since its first inform");
+        // One adopted (or gone quiet for two minutes): the next to inform takes its place.
+        live.adoption.pending.remove(&"02:00:00:00:00:00".parse().unwrap());
+        assert!(note_pending(&mut live, ap(4), false, 300, v6(4)));
+        assert!(!note_pending(&mut live, ap(5), false, 301, v6(5)));
+        assert!(note_pending(&mut live, ap(5), false, 291 + PENDING_QUIET, v6(5)), "the quietest has not informed since 291");
+        assert!(!live.adoption.pending.contains_key(&"02:00:00:00:00:01".parse().unwrap()));
+        // A full list makes room only by dropping one gone quiet, the one heard from longest ago.
         let mut live = Live::default();
         for n in 0..MAX_PENDING {
             note_pending(&mut live, ap(n), false, 1000 + n as Ts, IpAddr::V4(std::net::Ipv4Addr::from(n as u32)));
         }
+        assert!(!note_pending(&mut live, ap(MAX_PENDING), false, 1000 + MAX_PENDING as Ts, SRC), "every one listed is still heard from");
         assert!(note_pending(&mut live, ap(MAX_PENDING), false, 5000, SRC));
         assert_eq!(live.adoption.pending.len(), MAX_PENDING);
         assert!(!live.adoption.pending.contains_key(&"02:00:00:00:00:00".parse().unwrap()));
