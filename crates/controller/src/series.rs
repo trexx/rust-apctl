@@ -160,8 +160,6 @@ pub(crate) type Loaded = BTreeMap<String, (Vec<String>, Samples)>;
 /// Which rows of a metrics table to load.
 #[derive(Clone, Copy)]
 pub(crate) enum Only<'a> {
-    /// The rows with this value in this column.
-    Is(&'a str, &'a str),
     /// The rows with one of these values in this column (one AP's SSIDs, by
     /// BSSID: the table's key, so its own index is used).
     In(&'a str, &'a [String]),
@@ -223,6 +221,13 @@ pub(crate) fn client_name(live: &Live, mac: Option<inform::Mac>) -> Option<&str>
     alias.or_else(|| live.clients.get(&mac)?.sample.hostname.as_deref()).filter(|n| !n.is_empty())
 }
 
+/// How long before a window a tier is read from, so that the sample before the
+/// window's first is read too: twice the longest interval between two samples
+/// (a raw sample covers at most the longest inform interval before it).
+pub(crate) fn look_behind(tier: usize) -> Ts {
+    TIERS[tier].step.max(crate::active::MAX_INFORM_INTERVAL) * 2
+}
+
 /// Loads a metrics table's samples in range, grouped by key.
 pub(crate) fn load(c: &Connection, spec: Spec, tier: usize, from: Ts, to: Ts) -> anyhow::Result<Loaded> {
     let (sql, params) = load_query(&spec, tier, from, to)?;
@@ -262,16 +267,9 @@ pub(crate) fn load(c: &Connection, spec: Spec, tier: usize, from: Ts, to: Ts) ->
 fn load_query(spec: &Spec, tier: usize, from: Ts, to: Ts) -> anyhow::Result<(String, Vec<Sql>)> {
     let &Spec { table, key, extra, cols, only } = spec;
     let suffix = TIERS[tier].suffix;
-    // Twice the longest interval between two samples, so the one before the window is read.
-    // A raw sample covers at most the longest inform interval before it.
-    let step = TIERS[tier].step.max(crate::active::MAX_INFORM_INTERVAL) * 2;
-    let mut params = vec![Sql::Integer(from), Sql::Integer(to), Sql::Integer(step)];
+    let mut params = vec![Sql::Integer(from), Sql::Integer(to), Sql::Integer(look_behind(tier))];
     let only = match only {
         None => String::new(),
-        Some(Only::Is(c, v)) => {
-            params.push(Sql::Text(v.into()));
-            format!(" AND {c} = ?4")
-        }
         // The values as one JSON list: one statement whatever their number, where a
         // placeholder each made another statement for every count.
         Some(Only::In(c, vs)) => {
@@ -428,7 +426,7 @@ mod tests {
     }
 
     #[test]
-    fn one_aps_ssids_and_clients_are_read_through_an_index() {
+    fn one_aps_ssids_are_read_through_the_key() {
         let t = TestStore::new("insights-plan");
         let c = t.db(Db::Metrics);
         // How SQLite finds the rows: the first step of its plan.
@@ -440,9 +438,6 @@ mod tests {
         for tier in 0..TIERS.len() {
             let p = plan(Spec { table: "vap_stats", key: "bssid", extra: &["radio"], cols: &["tx_bytes"], only: Some(Only::In("bssid", &bssids)) }, tier);
             assert!(p.contains("USING PRIMARY KEY (bssid=?"), "{p}");
-            // One AP's clients: by AP from the roll-ups (the raw tier has no such index).
-            let p = plan(Spec { table: "client_stats", key: "mac", extra: &[], cols: &["tx_bytes", "rx_bytes"], only: Some(Only::Is("ap_mac", "02:00:00:00:00:a1")) }, tier);
-            assert_eq!(p.contains("(ap_mac=? AND ts>? AND ts<?)"), tier > 0, "{p}");
         }
     }
 

@@ -14,7 +14,7 @@ use crate::api::{ApiError, AppState, Json, Query, read};
 use crate::clock;
 use crate::engine::{ClientView, Live};
 use crate::model::Ts;
-use crate::series::{Delta, Loaded, Only, RangeQuery, Samples, Spec, ap_name, ap_name_of, bucket_for, client_name, cols_at, deltas, load, memo_read, own_bssid_map, window};
+use crate::series::{Delta, Loaded, Only, RangeQuery, Samples, Spec, ap_name, ap_name_of, bucket_for, client_name, cols_at, deltas, increase, interval, load, look_behind, memo_read, own_bssid_map, window};
 use crate::store::{Db, TIERS};
 use crate::threats::nearness;
 
@@ -230,7 +230,7 @@ fn totals(samples: &Samples, [tx, rx]: [usize; 2], from: Ts) -> (f64, f64) {
 
 /// GET /api/site/top: APs and clients by traffic over the window.
 pub async fn top(State(s): State<AppState>, Query(q): Query<RangeQuery>) -> Result<Json<Value>, ApiError> {
-    let (from, to, tier) = window(&q);
+    let (from, _, _) = window(&q);
     let ap = q.mac.map(|m| m.to_string());
     // One AP's page lists only its clients: the APs are left out.
     let aps = if ap.is_some() {
@@ -253,25 +253,86 @@ pub async fn top(State(s): State<AppState>, Query(q): Query<RangeQuery>) -> Resu
     };
     // As many as the lists show: the Overview's 15, an AP page's 10.
     let listed = if ap.is_some() { 10 } else { 15 };
-    let clients = memo_read(&s, Db::Metrics, "top", &q.read_by(true), tier, move |c| {
-        // Per client and AP, so a client's traffic counts towards the AP it was on.
-        let spec = Spec { table: "client_stats", key: "mac || '/' || coalesce(ap_mac, '')", extra: &[], cols: &BYTE_COLS, only: ap.as_deref().map(|a| Only::Is("ap_mac", a)) };
-        let cl = load(c, spec, tier, from, to)?;
-        let mut per_client: HashMap<&str, (f64, f64)> = HashMap::new();
-        for (k, (_, s)) in &cl {
-            let mac = k.split_once('/').map_or(k.as_str(), |(m, _)| m);
-            let (d, u) = totals(s, [0, 1], from);
-            let e = per_client.entry(mac).or_default();
-            e.0 += d;
-            e.1 += u;
-        }
-        Ok(busiest(per_client, listed, |(d, u)| d + u))
-    })
-    .await?;
+    let rises = window_client_rises(&s, &q).await?;
+    let clients = busiest(risen_on(&rises, ap.as_deref(), cols_at(&CLIENT_COLS, BYTE_COLS)), listed, |[d, u]| d + u);
     let live = s.live.read().unwrap();
     let ap_list: Vec<Value> = aps.iter().map(|(mac, (d, u))| json!({ "name": ap_name(&live, mac), "mac": mac, "download_bytes": d, "upload_bytes": u })).collect();
-    let cl_list: Vec<Value> = clients.iter().map(|(mac, (d, u))| listed_client(&s, &live, mac, |view| json!({ "connected": view.is_some_and(|c| c.connected), "download_bytes": d, "upload_bytes": u }))).collect();
+    let cl_list: Vec<Value> = clients.iter().map(|(mac, [d, u])| listed_client(&s, &live, mac, |view| json!({ "connected": view.is_some_and(|c| c.connected), "download_bytes": d, "upload_bytes": u }))).collect();
     Ok(Json(json!({ "aps": ap_list, "clients": cl_list })))
+}
+
+/// The client counters [`top`] and [`multicast`] add up, in the order of a
+/// client's sums ([`ClientRises`]).
+const CLIENT_COLS: [&str; 4] = ["tx_bytes", "rx_bytes", "mcast_tx_pkts", "mcast_rx_pkts"];
+
+/// Per client, what its counters ([`CLIENT_COLS`]) rose by over a window on each AP it was on.
+type ClientRises = HashMap<String, Vec<(String, [f64; 4])>>;
+
+/// Every client's samples of a tier in a window, in time order (the `ts` index's own).
+fn client_rises_sql(suffix: &str) -> String {
+    format!("SELECT mac, ts, ap_mac, {} FROM client_stats{suffix} WHERE ts >= ?1 AND ts <= ?2 ORDER BY ts", CLIENT_COLS.join(", "))
+}
+
+/// What each client's counters rose by from `from` to `to`, per AP. A step is
+/// taken between a client's consecutive samples whichever AP each was on, and
+/// counts for the AP of the later one: a rolled-up counter is a total that goes
+/// on across a move, and a raw one that starts again there counts nothing.
+fn client_rises(c: &Connection, tier: usize, from: Ts, to: Ts) -> anyhow::Result<ClientRises> {
+    /// A client's latest sample, and its sums so far.
+    struct Client {
+        at: Ts,
+        last: [Option<f64>; 4],
+        on: Vec<(String, [f64; 4])>,
+    }
+    let mut clients: HashMap<String, Client> = HashMap::new();
+    let mut stmt = c.prepare_cached(&client_rises_sql(TIERS[tier].suffix))?;
+    // From a sample before the window, so the first step in it is known.
+    let mut rows = stmt.query([from - look_behind(tier), to])?;
+    while let Some(r) = rows.next()? {
+        let (mac, ts, ap) = (r.get_ref(0)?.as_str()?, r.get::<_, Ts>(1)?, r.get_ref(2)?.as_str_or_null()?.unwrap_or_default());
+        let mut now = [None; 4];
+        for (i, v) in now.iter_mut().enumerate() {
+            *v = r.get(3 + i)?;
+        }
+        // Strings are made only for a new client, or an AP new to it.
+        let Some(cl) = clients.get_mut(mac) else {
+            clients.insert(mac.to_string(), Client { at: ts, last: now, on: Vec::new() });
+            continue;
+        };
+        if ts >= from && interval(cl.at, ts).is_some() {
+            let i = cl.on.iter().position(|(a, _)| a == ap).unwrap_or_else(|| {
+                cl.on.push((ap.to_string(), [0.0; 4]));
+                cl.on.len() - 1
+            });
+            for ((sum, p), v) in cl.on[i].1.iter_mut().zip(cl.last).zip(now) {
+                *sum += p.zip(v).map_or(0.0, |(p, v)| increase(p, v));
+            }
+        }
+        (cl.at, cl.last) = (ts, now);
+    }
+    Ok(clients.into_iter().map(|(mac, cl)| (mac, cl.on)).collect())
+}
+
+/// [`client_rises`] over the query's window: read once for the views that list
+/// clients ([`top`], [`multicast`]), site-wide and one AP's alike (an AP's view
+/// keeps that AP's share: [`risen_on`]), and kept as a view's read is (see [`memo_read`]).
+async fn window_client_rises(s: &AppState, q: &RangeQuery) -> Result<std::sync::Arc<ClientRises>, ApiError> {
+    let (from, to, tier) = window(q);
+    memo_read(s, Db::Metrics, "client-rises", &q.read_by(false), tier, move |c| client_rises(c, tier, from, to)).await
+}
+
+/// Per client, what the counters at `cols` of [`CLIENT_COLS`] rose by on `ap`, or on every AP.
+fn risen_on<'a, const N: usize>(rises: &'a ClientRises, ap: Option<&str>, cols: [usize; N]) -> HashMap<&'a str, [f64; N]> {
+    let sum = |on: &[(String, [f64; 4])]| {
+        let mut sum = [0.0; N];
+        for (_, risen) in on.iter().filter(|(a, _)| ap.is_none_or(|ap| ap == a)) {
+            for (s, c) in sum.iter_mut().zip(cols) {
+                *s += risen[c];
+            }
+        }
+        sum
+    };
+    rises.iter().map(|(mac, on)| (mac.as_str(), sum(on))).collect()
 }
 
 /// The `n` clients with the most of what `amount` counts (none without any),
@@ -521,11 +582,12 @@ pub async fn multicast(State(s): State<AppState>, Query(q): Query<RangeQuery>) -
     let (from, to, tier) = window(&q);
     let bucket = bucket_for(to - from, tier);
     let ap = q.mac.map(|m| m.to_string());
+    let of = ap.clone();
     let got = memo_read(&s, Db::Metrics, "multicast", &q.read_by(true), tier, move |c| {
         let (suffix, step) = (TIERS[tier].suffix, TIERS[tier].step);
         // From a little before the window: what each sample covers starts before it.
-        let (one, mut params) = (if ap.is_some() { " AND mac = ?3" } else { "" }, vec![Sql::Integer(from - if step > 0 { step } else { MCAST_GAP }), Sql::Integer(to)]);
-        params.extend(ap.clone().map(Sql::Text));
+        let (one, mut params) = (if of.is_some() { " AND mac = ?3" } else { "" }, vec![Sql::Integer(from - if step > 0 { step } else { MCAST_GAP }), Sql::Integer(to)]);
+        params.extend(of.map(Sql::Text));
         let mut stmt = c.prepare_cached(&format!(
             "SELECT mac, type, ts, tx_pps, rx_pps FROM mcast_stats{suffix} WHERE ts >= ?1 AND ts <= ?2{one} ORDER BY mac, type, ts"
         ))?;
@@ -535,35 +597,13 @@ pub async fn multicast(State(s): State<AppState>, Query(q): Query<RangeQuery>) -
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Ts>(2)?, [rate(3)?, rate(4)?]))
             })?
             .collect::<rusqlite::Result<Vec<McastRow>>>()?;
-        let (ts, types) = mcast_types(&rows, from, to, bucket, step);
-        let cl = load(
-            c,
-            // Per client, AP and network: counters restart when a client moves.
-            Spec {
-                table: "client_stats",
-                key: "mac || '/' || coalesce(ap_mac, '') || '/' || coalesce(bssid, '')",
-                extra: &[],
-                cols: &["mcast_tx_pkts", "mcast_rx_pkts"],
-                only: ap.as_deref().map(|a| Only::Is("ap_mac", a)),
-            },
-            tier,
-            from,
-            to,
-        )?;
-        let mut per: HashMap<&str, [f64; 2]> = HashMap::new();
-        for (k, (_, smp)) in &cl {
-            let e = per.entry(k.split('/').next().unwrap_or_default()).or_default();
-            for d in deltas(smp, from) {
-                for (i, a) in e.iter_mut().enumerate() {
-                    *a += d.inc(i).unwrap_or(0.0);
-                }
-            }
-        }
-        // Most packets first, as many as the list shows.
-        Ok((ts, types, busiest(per, 8, |t| t[0] + t[1])))
+        Ok(mcast_types(&rows, from, to, bucket, step))
     })
     .await?;
-    let (ts, types, clients) = &*got;
+    let (ts, types) = &*got;
+    // Most packets first, as many as the list shows.
+    let rises = window_client_rises(&s, &q).await?;
+    let clients = busiest(risen_on(&rises, ap.as_deref(), cols_at(&CLIENT_COLS, ["mcast_tx_pkts", "mcast_rx_pkts"])), 8, |t| t[0] + t[1]);
     let live = s.live.read().unwrap();
     let list: Vec<Value> = clients
         .iter()
@@ -1172,13 +1212,47 @@ mod tests {
     }
 
     #[test]
-    fn client_signals_are_read_in_time_order_through_the_ts_index_without_a_sort() {
+    fn client_samples_are_read_in_time_order_through_the_ts_index_without_a_sort() {
         let t = TestStore::new("density-plan");
         let c = t.db(Db::Metrics);
         for suffix in ["", "_5m", "_1h"] {
-            let plan: Vec<String> = c.prepare(&format!("EXPLAIN QUERY PLAN {}", density_sql(suffix))).unwrap().query_map([0, Ts::MAX], |r| r.get(3)).unwrap().map(Result::unwrap).collect();
-            assert_eq!(plan, [format!("SEARCH client_stats{suffix} USING INDEX client_stats{suffix}_ts (ts>? AND ts<?)")]);
+            for sql in [density_sql(suffix), client_rises_sql(suffix)] {
+                let plan: Vec<String> = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap().query_map([0, Ts::MAX], |r| r.get(3)).unwrap().map(Result::unwrap).collect();
+                assert_eq!(plan, [format!("SEARCH client_stats{suffix} USING INDEX client_stats{suffix}_ts (ts>? AND ts<?)")], "{sql}");
+            }
         }
+    }
+
+    #[test]
+    fn a_clients_step_counts_for_the_ap_of_its_later_sample() {
+        let t = TestStore::new("client-rises");
+        let c = t.db(Db::Metrics);
+        let row = |table: &str, mac: &str, ts: Ts, ap: &str, tx: f64, mcast: Option<f64>| {
+            c.execute(&format!("INSERT INTO {table} (mac, ts, ap_mac, tx_bytes, rx_bytes, mcast_tx_pkts) VALUES (?1, ?2, ?3, ?4, 2 * ?4, ?5)"), rusqlite::params![mac, ts, ap, tx, mcast]).unwrap();
+        };
+        // Rolled up, a counter is a total that goes on when the client moves to another AP and back.
+        for (ts, ap, tx) in [(0, "a", 100.0), (300, "a", 150.0), (600, "b", 175.0), (900, "b", 200.0), (1200, "a", 260.0), (1500, "a", 300.0)] {
+            row("client_stats_5m", "moves", ts, ap, tx, None);
+        }
+        // Not counted: a step that ends before the window, and one across more than two hours.
+        for (ts, tx) in [(300, 10.0), (600, 15.0), (600 + 7201, 40.0)] {
+            row("client_stats_5m", "gone", ts, "a", tx, Some(tx));
+        }
+        let rises = client_rises(&c, 1, 300, 9000).unwrap();
+        let on = |rises: &ClientRises, ap: Option<&str>| {
+            let mut per: Vec<(String, [f64; 3])> = risen_on(rises, ap, [0, 1, 2]).into_iter().map(|(mac, sums)| (mac.to_string(), sums)).collect();
+            per.sort_by(|a, b| a.0.cmp(&b.0));
+            per
+        };
+        assert_eq!(on(&rises, None), [("gone".to_string(), [5.0, 10.0, 5.0]), ("moves".to_string(), [200.0, 400.0, 0.0])]);
+        assert_eq!(on(&rises, Some("a")), [("gone".to_string(), [5.0, 10.0, 5.0]), ("moves".to_string(), [150.0, 300.0, 0.0])]);
+        assert_eq!(on(&rises, Some("b")), [("gone".to_string(), [0.0; 3]), ("moves".to_string(), [50.0, 100.0, 0.0])]);
+        // Raw, a counter starts again at each move: that step counts nothing, the next ones for the new AP.
+        for (ts, ap, tx) in [(1000, "a", 1000.0), (1010, "a", 1100.0), (1020, "b", 30.0), (1030, "b", 80.0), (1040, "a", 20.0), (1050, "a", 70.0)] {
+            row("client_stats", "moves", ts, ap, tx, None);
+        }
+        let rises = client_rises(&c, 0, 1000, 2000).unwrap();
+        assert_eq!((on(&rises, Some("a")), on(&rises, Some("b"))), (vec![("moves".to_string(), [150.0, 300.0, 0.0])], vec![("moves".to_string(), [50.0, 100.0, 0.0])]));
     }
 
     #[test]
@@ -1596,6 +1670,19 @@ mod tests {
             let band = Query(RangeQuery { band: Some("na".into()), mac: "02:00:00:00:00:A1".parse().ok(), ..q(None).0 });
             assert_eq!(ok(retries(State(s.clone()), band).await), first, "the band and AP make no other read");
             assert_eq!(ok(retries(State(s), q(Some(600))).await), json!([]), "another query reads the database");
+        }
+
+        #[tokio::test]
+        async fn the_lists_of_clients_are_made_from_one_read_of_the_window() {
+            let (s, base, t) = site();
+            let q = |mac: Option<&str>| Query(RangeQuery { range: None, from: Some(base), to: Some(base + 3600), band: None, mac: mac.map(|m| m.parse().unwrap()) });
+            let macs = |list: &Value| list["clients"].as_array().unwrap().iter().map(|c| c["mac"].as_str().unwrap().to_string()).collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(macs(&ok(top(State(s.clone()), q(None)).await)), [C1, C2, C3].map(String::from).into());
+            // The clients' rows are not read again for one AP's list, nor for the multicast lists.
+            t.db(Db::Metrics).execute("DELETE FROM client_stats", []).unwrap();
+            assert_eq!(macs(&ok(top(State(s.clone()), q(Some(A2))).await)), [C1, C3].map(String::from).into());
+            assert_eq!(macs(&ok(multicast(State(s.clone()), q(None)).await)), [C2, C3].map(String::from).into());
+            assert_eq!(macs(&ok(multicast(State(s), q(Some(A2))).await)), [C3].map(String::from).into());
         }
 
         #[tokio::test]

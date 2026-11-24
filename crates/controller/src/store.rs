@@ -505,10 +505,10 @@ fn migrate(dir: &Path) -> Result<()> {
             }
         }
     }
-    // One AP's clients over days (its page, from the roll-ups): read through this, not
-    // every client's rows in the window. The raw tier, written at every report, goes without.
+    // Older databases have an index of the roll-ups' client rows by AP. Nothing reads
+    // through it: one AP's clients are picked from the window's rows of every client.
     for Tier { suffix, .. } in &TIERS[1..] {
-        metrics.execute_batch(&format!("CREATE INDEX IF NOT EXISTS client_stats{suffix}_ap ON client_stats{suffix} (ap_mac, ts)"))?;
+        metrics.execute_batch(&format!("DROP INDEX IF EXISTS client_stats{suffix}_ap"))?;
     }
     Ok(())
 }
@@ -1534,6 +1534,20 @@ mod tests {
         assert_eq!((&data[1]["summary"], &data[2].get("summary")), (&serde_json::json!("kept"), &None));
         assert_eq!((&data[3]["exit_status"], data[4].get("exit_status"), &data[5]["exit_status"]), (&serde_json::json!(139), None, &serde_json::json!(9)));
         assert_eq!((data[6].get("exit_status"), &data[7]), (None, &serde_json::json!("not json")));
+    }
+
+    #[test]
+    fn an_older_databases_index_of_client_roll_ups_by_ap_is_dropped() {
+        let dir = temp_dir("ap-index");
+        std::fs::create_dir_all(&dir).unwrap();
+        migrate(&dir).unwrap();
+        let metrics = open_rw(&dir.join(Db::Metrics.file())).unwrap();
+        let indexes = |c: &Connection| -> i64 { c.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name GLOB 'client_stats*_ap'", [], |r| r.get(0)).unwrap() };
+        metrics.execute_batch("CREATE INDEX client_stats_5m_ap ON client_stats_5m (ap_mac, ts); CREATE INDEX client_stats_1h_ap ON client_stats_1h (ap_mac, ts);").unwrap();
+        assert_eq!(indexes(&metrics), 2);
+        drop(metrics);
+        migrate(&dir).unwrap();
+        assert_eq!(indexes(&open_rw(&dir.join(Db::Metrics.file())).unwrap()), 0);
     }
 
     #[test]
