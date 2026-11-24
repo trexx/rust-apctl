@@ -580,8 +580,9 @@ impl Engine {
                 })?
                 .filter_map(Result::transpose)
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            // No row: nothing imported yet. Any other error fails the start rather
-            // than running as if the settings were never imported.
+            // No row: nothing imported yet. Any other error, as settings that do not
+            // parse (below), fails the start rather than running as if the settings
+            // were never imported.
             let state: Option<(String, i64)> = match c.query_row("SELECT json, imported_at FROM controller_state WHERE id = 1", [], |r| Ok((r.get(0)?, r.get(1)?))) {
                 Err(rusqlite::Error::QueryReturnedNoRows) => None,
                 r => Some(r?),
@@ -592,6 +593,11 @@ impl Engine {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok((devices, clients, aliases, state, store::stored_pushes(c, None)?))
         })?;
+        // Parsed before the live view is locked.
+        let state = match state {
+            Some((json, at)) => Some((anyhow::Context::context(serde_json::from_str::<Value>(&json), "the stored controller settings are unreadable")?, at)),
+            None => None,
+        };
         self.stored_config = pushes;
         let mut live = self.live.write().unwrap();
         for (mac, known, hash_id) in devices {
@@ -608,14 +614,9 @@ impl Engine {
         for c in clients {
             live.put_client(c);
         }
-        if let Some((json, at)) = state {
-            match serde_json::from_str::<Value>(&json) {
-                Ok(v) => {
-                    live.state = Some(Arc::new(v));
-                    live.state_imported_at = Some(at);
-                }
-                Err(e) => tracing::warn!("stored controller settings are unreadable: {e}"),
-            }
+        if let Some((state, at)) = state {
+            live.state = Some(Arc::new(state));
+            live.state_imported_at = Some(at);
         }
         for (mac, alias) in aliases {
             if let Ok(mac) = mac.parse::<Mac>() {
@@ -2411,6 +2412,20 @@ mod tests {
         assert_eq!(available(&h, 1), Some(json!(true)));
         let h = h.restarted();
         assert_eq!((available(&h, 0), available(&h, 1)), (None, Some(json!(false))), "AP1 is not known yet; AP2 is stored offline");
+    }
+
+    #[test]
+    fn stored_settings_that_do_not_parse_fail_the_start() {
+        let mut h = harness();
+        h.engine.handle(Input::Inform { ts: 0, payload: inform(AP1, 1000, &[]) });
+        // Cut short, as by a hand edit.
+        h.writer.exec(Db::Config, "INSERT INTO controller_state (id, json, imported_at) VALUES (1, '{\"devices\": [', 5)", vec![]);
+        flushed(&h.writer);
+        let mut again = Harness::open(TestDir::new("engine-unreadable"), KeyStore::default());
+        let e = again.engine.restore(&h.store).unwrap_err();
+        assert!(format!("{e:#}").starts_with("the stored controller settings are unreadable: EOF"), "{e:#}");
+        let live = again.live.read().unwrap();
+        assert!(live.state.is_none() && live.known_devices.is_empty(), "nothing is restored of it: not a run without settings");
     }
 
     #[test]
