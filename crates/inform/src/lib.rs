@@ -33,7 +33,7 @@ pub const MAGIC: &[u8; 4] = b"TNBU";
 const HEADER_LEN: usize = 40;
 /// Largest payload accepted after decompression. Real informs are tens to a few
 /// hundred KB; the cap stops a small compressed body from inflating to gigabytes.
-const MAX_PLAINTEXT: usize = 8 << 20;
+pub const MAX_PLAINTEXT: usize = 8 << 20;
 
 /// Key used by devices that have not been adopted yet (MD5 of "ubnt").
 pub const DEFAULT_KEY: [u8; 16] = [

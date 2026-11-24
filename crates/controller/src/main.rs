@@ -44,6 +44,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use axum::serve::ListenerExt;
 use clap::{Parser, Subcommand};
 use tokio::sync::{broadcast, mpsc};
 use tracing_subscriber::EnvFilter;
@@ -382,7 +383,7 @@ async fn serve(args: ServeArgs) -> Result<u8> {
     // forever: it is given `SHUTDOWN_GRACE` after the signal, then the exit goes
     // on without it. (An upgraded live socket does not hold it up.)
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let serving = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(async {
+    let serving = axum::serve(listener.tap_io(keep_alive), app.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(async {
         let _ = stopped.await;
     });
     let grace = async {
@@ -552,13 +553,51 @@ async fn start_active(state: Arc<active::Active>, live: &SharedLive, inform_host
     if let Err(e) = stun::serve(stun_listen, advertised, live).await {
         tracing::warn!("STUN not available on {stun_listen}: {e}");
     }
-    let inform_app = axum::Router::new().route("/inform", axum::routing::post(active::inform)).with_state(state);
+    let inform_app = inform_router(state, INFORM_TIMEOUT);
     tracing::warn!("ACTIVE MODE: answering AP informs on http://{inform_listen}/inform and pushing config");
     tokio::spawn(async move {
-        if let Err(e) = axum::serve(inform_socket, inform_app.into_make_service_with_connect_info::<SocketAddr>()).await {
+        if let Err(e) = axum::serve(inform_socket.tap_io(keep_alive), inform_app.into_make_service_with_connect_info::<SocketAddr>()).await {
             tracing::error!("inform server stopped: {e}");
         }
     });
+}
+
+/// How long an inform may take from its head to its answer, the body's arrival
+/// included. An AP's whole exchange takes well under a second.
+const INFORM_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The largest inform body taken. A body is its JSON compressed, then encrypted:
+/// at the expansion the codec itself expects of one (four times), a larger body
+/// would open to more than the codec lets through (`inform::MAX_PLAINTEXT`).
+/// Real bodies are a few KB.
+const INFORM_BODY_MAX: usize = inform::MAX_PLAINTEXT / 4;
+
+/// The APs' side: POST /inform. The port is open to anyone who can reach it, and an
+/// inform is counted against the gates (see `active::Gate`) only once its body is in:
+/// a body is held to [`INFORM_BODY_MAX`], and a request not answered within `timeout`
+/// (a sender that stops short of its last byte) is answered 408 and let go.
+fn inform_router(state: Arc<active::Active>, timeout: Duration) -> axum::Router {
+    axum::Router::new()
+        .route("/inform", axum::routing::post(active::inform))
+        .layer(axum::extract::DefaultBodyLimit::max(INFORM_BODY_MAX))
+        .layer(tower_http::timeout::TimeoutLayer::with_status_code(axum::http::StatusCode::REQUEST_TIMEOUT, timeout))
+        .with_state(state)
+}
+
+/// How long an accepted connection is silent before the kernel probes its peer.
+const KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
+/// How often it then probes, until an answer or the system's count of probes (9 on Linux).
+const KEEPALIVE_PROBE: Duration = Duration::from_secs(10);
+
+/// Turns TCP keepalive on for a connection just accepted, on either listener. A peer
+/// that vanished without closing it (an AP that lost power or its uplink, a laptop
+/// asleep) is found out by the kernel within a few minutes, and the connection's task
+/// and descriptor are let go rather than kept until apctl restarts.
+fn keep_alive(tcp: &mut tokio::net::TcpStream) {
+    let probes = socket2::TcpKeepalive::new().with_time(KEEPALIVE_IDLE).with_interval(KEEPALIVE_PROBE);
+    if let Err(e) = socket2::SockRef::from(&*tcp).set_tcp_keepalive(&probes) {
+        tracing::debug!("no TCP keepalive on a connection: {e}");
+    }
 }
 
 /// Commits the writes still queued (they are batched about once a second).
@@ -767,6 +806,41 @@ mod tests {
         drain.wait().await;
         engine.join().unwrap();
         assert_eq!(handled.load(Ordering::Relaxed), 50);
+    }
+
+    #[tokio::test]
+    async fn accepted_connections_have_tcp_keepalive() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        // As `axum::serve` accepts through the tap.
+        let (mut tcp, _) = axum::serve::Listener::accept(&mut listener.tap_io(keep_alive)).await;
+        assert!(socket2::SockRef::from(&tcp).keepalive().unwrap());
+        // Whatever the socket does with it, a connection is served.
+        keep_alive(&mut tcp);
+    }
+
+    #[tokio::test]
+    async fn the_inform_port_holds_a_body_to_a_size_and_a_request_to_a_time() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use futures_util::StreamExt;
+        use tower::ServiceExt;
+        let dir = model::tests::TestDir::new("inform-router");
+        let (store, writer) = store::Store::open(&dir).unwrap();
+        let (tx, _rx) = mpsc::channel(8);
+        let state = active::Active::new(&store, writer, Default::default(), Default::default(), tx, apcfg::Controller::default(), Default::default()).unwrap();
+        let app = inform_router(Arc::new(state), Duration::from_millis(200));
+        let peer = axum::extract::ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 4711)));
+        let post = |body: Body| app.clone().oneshot(Request::post("/inform").extension(peer).body(body).unwrap());
+        // In whole and in time, an inform gets the handler's answer (this one is no packet).
+        assert_eq!(post(Body::from(vec![0u8; INFORM_BODY_MAX])).await.unwrap().status(), StatusCode::BAD_REQUEST);
+        assert_eq!(post(Body::from(vec![0u8; INFORM_BODY_MAX + 1])).await.unwrap().status(), StatusCode::PAYLOAD_TOO_LARGE);
+        // A body that stops short of its end is not waited for past the timeout.
+        let stalled = futures_util::stream::once(async { Ok::<_, std::io::Error>(vec![0u8; 64]) }).chain(futures_util::stream::pending());
+        let started = std::time::Instant::now();
+        assert_eq!(post(Body::from_stream(stalled)).await.unwrap().status(), StatusCode::REQUEST_TIMEOUT);
+        assert!(started.elapsed() >= Duration::from_millis(200));
+        assert_eq!((INFORM_TIMEOUT, INFORM_BODY_MAX), (Duration::from_secs(30), 2 << 20));
     }
 
     #[tokio::test]
