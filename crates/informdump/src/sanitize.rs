@@ -516,7 +516,8 @@ impl Sanitizer {
             self.scrub(value)
         } else if PASS_SET.contains(last.as_str()) || PASS_AT_SET.contains(at.as_str()) {
             self.remember_kept(value);
-            let value = if address { self.address_hosts(value) } else { self.url_hosts(value) };
+            let value = self.url_hosts(value);
+            let value = if address { self.address_hosts(&value) } else { value };
             self.scrub(&value)
         } else if !TEXT_SET.contains(last.as_str()) && (self.is_plain(value) || self.kept.contains(&value.to_lowercase())) {
             self.scrub(value)
@@ -601,9 +602,10 @@ impl Sanitizer {
     }
 
     /// Replaces the host names in the value of an address field ([`is_address_field`]),
-    /// as [`Self::url_hosts`] replaces a URL's: the syslog server's `ip` may be a name.
-    /// Each part between commas, semicolons and spaces that is a dotted name and nothing
-    /// [`Self::is_plain`] (an address, a number) is one; anything else is left to
+    /// as [`Self::url_hosts`] replaces a URL's (and after it has: such a field can hold a
+    /// URL too): the syslog server's `ip` may be a name. Each part between commas,
+    /// semicolons and spaces that is a dotted name and nothing [`Self::is_plain`] (an
+    /// address, a number) is one, without its final dot; anything else is left to
     /// [`Self::scrub`].
     fn address_hosts(&mut self, value: &str) -> String {
         let mut out = String::with_capacity(value.len());
@@ -612,7 +614,10 @@ impl Sanitizer {
             let separator = |c: char| matches!(c, ',' | ';') || c.is_whitespace();
             let (part, tail) = rest.split_at(rest.find(separator).unwrap_or(rest.len()));
             if !self.is_plain(part) && is_dotted_name(part) {
-                out.push_str(&self.host(part));
+                // The name is learned without the root's dot, as it is written elsewhere.
+                let name = part.strip_suffix('.').unwrap_or(part);
+                out.push_str(&self.host(name));
+                out.push_str(&part[name.len()..]);
             } else {
                 out.push_str(part);
             }
@@ -1349,15 +1354,15 @@ mod tests {
     fn a_host_name_in_an_address_field_is_replaced_like_a_url_host() {
         let mut s = Sanitizer::new(vec!["home.example.org".into()], Vec::new());
         let v = json!({
-            "setting": [{ "key": "rsyslogd", "ip": "Logs.smith.lan", "netconsole_host": "logs.smith.lan", "port": "514" }],
+            "setting": [{ "key": "rsyslogd", "ip": "Logs.smith.lan", "netconsole_host": "logs.smith.lan", "port": "514" }, { "key": "other", "ip": "tcp://logs.smith.lan:514" }],
             "system_cfg": "syslog.remote.ip=logs.smith.lan\nsyslog.remote.port=514\nresolv.nameserver.1.ip=dns.smith.lan.\nwireless.1.dns_bypass.servers=192.168.1.1,resolver.isp.example.de 9.9.9.9\n",
             "gateway_ip": "192.168.1.1", "inform_ip": "unifi.home.example.org", "ip": "81.2.69.160", "primary_dns_server": "ns.smith.lan", "dns_assistance_servers": ["192.168.1.2", "ns.smith.lan", "fd00::1"],
             "group_ip": "syslog.example.net", "nameserver": "localhost.localdomain", "netmask": "255.255.255.0", "version": "8.8.11.smith", "model": "U6M",
         });
         let out = s.json(&v);
         // host-1 is the --domain.
-        assert_eq!(out["setting"][0]["ip"], "host-2.example.net");
-        assert_eq!(out["system_cfg"], "syslog.remote.ip=host-2.example.net\nsyslog.remote.port=514\nresolv.nameserver.1.ip=host-3.example.net\nwireless.1.dns_bypass.servers=192.168.1.1,host-4.example.net 192.0.2.1\n");
+        assert_eq!((&out["setting"][0]["ip"], &out["setting"][1]["ip"]), (&json!("host-2.example.net"), &json!("tcp://host-2.example.net:514")), "also inside a URL");
+        assert_eq!(out["system_cfg"], "syslog.remote.ip=host-2.example.net\nsyslog.remote.port=514\nresolv.nameserver.1.ip=host-3.example.net.\nwireless.1.dns_bypass.servers=192.168.1.1,host-4.example.net 192.0.2.1\n");
         assert_eq!((&out["gateway_ip"], &out["ip"], &out["netmask"]), (&json!("192.168.1.1"), &json!("192.0.2.2"), &json!("255.255.255.0")), "addresses as before");
         assert_eq!(out["inform_ip"], "unifi.example.net", "--domain covers it");
         assert_eq!((&out["primary_dns_server"], &out["dns_assistance_servers"]), (&json!("host-5.example.net"), &json!(["192.168.1.2", "host-5.example.net", "2001:db8::1"])));
@@ -1368,7 +1373,16 @@ mod tests {
             assert!(s.check_clean(leak, "leak").is_err(), "{leak}");
         }
         assert_eq!(s.scrub("cannot reach logs.smith.lan"), "cannot reach host-2.example.net", "learned: replaced wherever it shows up");
-        for (name, dotted) in [("a.b", true), ("ns.smith.lan.", true), ("müller.example", true), ("x_1.y-2", true), ("1.2.3.4", false), ("8.8.11", false), ("host", false), ("a..b", false), (".a", false), ("a.b/24", false), ("a b.c", false), ("", false)] {
+        // A URL in an address field: its host is replaced and looked for, in the settings as in a config.
+        let out = s.json(&json!({ "ip": "udp://only.smith.lan:514", "system_cfg": "syslog.remote.ip=tcp://Only.smith.lan:514\n" }));
+        assert_eq!((&out["ip"], &out["system_cfg"]), (&json!("udp://host-7.example.net:514"), &json!("syslog.remote.ip=tcp://host-7.example.net:514\n")));
+        assert!(s.check_clean("on only.smith.lan", "leak").is_err());
+        // A name written with the root's dot is learned without it.
+        assert!(s.check_clean("ask dns.smith.lan now", "leak").is_err());
+        assert_eq!(s.scrub("ask dns.smith.lan now"), "ask host-3.example.net now");
+        let names = [("a.b", true), ("ns.smith.lan.", true), ("müller.example", true), ("x_1.y-2", true), ("1.2.3.4", false), ("8.8.11", false)];
+        let no_names = [("host", false), ("a..b", false), (".a", false), ("a.b/24", false), ("a b.c", false), ("tcp://a.b", false), ("a.b:514", false), ("", false)];
+        for (name, dotted) in names.into_iter().chain(no_names) {
             assert_eq!(is_dotted_name(name), dotted, "{name}");
         }
     }
