@@ -756,7 +756,9 @@ impl Watcher {
         }
         self.aps.tz = self.site_tz();
         self.aps.prune(now);
-        let seen: Vec<(Mac, Option<String>, Ts)> = {
+        // `forgetting`: APs whose forget waits for their next inform (see `adopt::FORGET_TIMEOUT`),
+        // which a silent one is not given: neither offline nor back while it lasts.
+        let (seen, forgetting): (Vec<(Mac, Option<String>, Ts)>, HashSet<Mac>) = {
             let l = self.live.read().unwrap();
             let mut v: Vec<_> = l.devices.iter().map(|(m, d)| (*m, d.snapshot.ap.hostname.clone(), d.last_seen)).collect();
             for (m, k) in &l.known_devices {
@@ -764,7 +766,7 @@ impl Watcher {
                     v.push((*m, k.hostname.clone(), k.last_seen));
                 }
             }
-            v
+            (v, l.adoption.forgetting.keys().copied().collect())
         };
         // APs neither reporting nor remembered (forgotten, replaced): their offline alert closes.
         let known: HashSet<Mac> = seen.iter().map(|(m, _, _)| *m).collect();
@@ -782,7 +784,7 @@ impl Watcher {
         }
         // Those without an open alert too (one past the day's limit): it would never come back to clear them.
         self.aps.down.retain(|m, _| known.contains(m));
-        for (mac, name, last_seen) in seen {
+        for (mac, name, last_seen) in seen.into_iter().filter(|(m, _, _)| !forgetting.contains(m)) {
             let name = name.unwrap_or_else(|| mac.to_string());
             let status = |key: Key, severity: Severity, title: String, message: String| Alert::for_device(key, Category::ApStatus, severity, mac, title, message).tagged(format!("ap-status:{mac}"));
             match self.aps.check(now, mac, last_seen) {
@@ -1366,6 +1368,21 @@ mod tests {
         assert!(w.aps.down.is_empty());
         w.status_tick(now + 86400);
         assert!(w.aps.sent.is_empty() && w.aps.flapping_day.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_ap_being_forgotten_is_not_reported_offline() {
+        let (mut w, mut rx, _dir) = watcher();
+        let ap: Mac = "02:00:00:00:00:01".parse().unwrap();
+        w.live.write().unwrap().known_devices.insert(ap, crate::engine::KnownDevice { last_seen: 1000, ..Default::default() });
+        // Forget pressed a minute after its last inform; it stays silent until the forget is finished.
+        w.live.write().unwrap().adoption.forgetting.insert(ap, 1060);
+        checks(&mut w, 1030, 1060 + crate::adopt::FORGET_TIMEOUT);
+        assert!(told(&mut rx).is_empty() && w.aps.down.is_empty());
+        // Out of the list again: judged as any other AP.
+        w.live.write().unwrap().adoption.forgetting.clear();
+        w.status_tick(1060 + crate::adopt::FORGET_TIMEOUT + STATUS_EVERY);
+        assert_eq!(told(&mut rx), [("raised", "ap_offline")]);
     }
 
     #[tokio::test]

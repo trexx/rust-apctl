@@ -34,7 +34,10 @@ use crate::settings::doc_mac;
 pub const ADOPT_TIMEOUT: Ts = 300;
 /// How long a forgotten AP has to report once more (and reset itself): the longest
 /// inform interval apctl asks for, twice (one inform may be missed), and 30 s for the
-/// spawn loop's tick and a late inform; under the engine's offline limit of 4 intervals.
+/// spawn loop's tick and a late inform. It stays under the engine's offline limit at
+/// that longest interval (4 × 90 s) only: on a site with shorter intervals the engine
+/// lists a silent AP offline first. The alert watcher leaves an AP being forgotten
+/// out, so the wait raises no offline alert.
 pub const FORGET_TIMEOUT: Ts = 2 * crate::active::MAX_INFORM_INTERVAL + 30;
 /// At most this many pending APs are listed (the official controller's default).
 const MAX_PENDING: usize = 100;
