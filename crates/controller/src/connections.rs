@@ -794,7 +794,7 @@ pub struct ListQuery {
 }
 
 /// GET /api/connections: connection attempts and roams, newest first.
-pub async fn list(State(s): State<AppState>, Query(q): Query<ListQuery>) -> Result<Json<Value>, ApiError> {
+pub async fn list(State(s): State<AppState>, Query(q): Query<ListQuery>) -> Result<Response, ApiError> {
     let (from, to, _) = window(&RangeQuery { range: q.range, from: q.from, to: q.to, ..Default::default() });
     let client = q.client.map(|m| m.to_string());
     let limit = q.limit.unwrap_or(500).min(5000);
@@ -808,7 +808,15 @@ pub async fn list(State(s): State<AppState>, Query(q): Query<ListQuery>) -> Resu
         Ok((list, r, aps, clients))
     })
     .await?;
-    Ok(Json(json!({ "attempts": list, "roams": r, "ap_names": aps, "client_names": clients })))
+    /// The response, written out from the lists as they are (keys in alphabetical order, as `json!` has them).
+    #[derive(Serialize)]
+    struct Out {
+        ap_names: BTreeMap<String, String>,
+        attempts: Vec<Attempt>,
+        client_names: BTreeMap<String, String>,
+        roams: Vec<Roam>,
+    }
+    Ok(Json(Out { ap_names: aps, attempts: list, client_names: clients, roams: r }).into_response())
 }
 
 /// Roams, successful ones and fast (802.11r) ones; the clients that roamed (`clients`, from
@@ -1236,5 +1244,33 @@ mod tests {
             let read = t.store.read(Db::Config, |c| Ok(roam_rows(c, from, to, client)?)).unwrap();
             assert!(read.len() < 40, "{} rows", read.len());
         }
+    }
+
+    #[tokio::test]
+    async fn the_list_is_the_document_its_parts_make() {
+        use crate::model::tests::flushed;
+        use tower::ServiceExt;
+        let (s, _engine, _dir) = crate::api::tests::state();
+        let sql = "INSERT INTO connections (ts, ap_mac, client_mac, vap, essid, radio, event_type, detail) VALUES (?1, ?2, ?3, 'wifi1ap0', 'Home', 'na', ?4, ?5)";
+        let (a1, a2, me) = ("02:00:00:00:00:a1", "02:00:00:00:00:a2", "02:00:00:00:10:01");
+        let rows = [
+            (1000, a1, "success", json!({ "traffic_delta": 120000, "dns_responses": 1, "auth_rssi": -55 })),
+            (1100, a1, "sta_roam", json!({ "avg_rssi": -76 })),
+            (1101, a2, "association", json!({ "auth_rssi": -58, "auth_algo": "ft" })),
+        ];
+        for (ts, ap, kind, detail) in rows {
+            let text = |t: &str| rusqlite::types::Value::Text(t.into());
+            s.writer.exec(Db::Config, sql, vec![rusqlite::types::Value::Integer(ts), text(ap), text(me), text(kind), text(&detail.to_string())]);
+        }
+        s.writer.exec(Db::Config, "INSERT INTO clients (mac, hostname) VALUES (?1, 'phone')", vec![rusqlite::types::Value::Text(me.into())]);
+        flushed(&s.writer);
+        let (list, r) = s.store.read(Db::Config, |c| Ok(newest(c, 0, 2000, None, 500, false, true)?)).unwrap();
+        assert_eq!((list.len(), r.len()), (1, 1));
+        let req = axum::http::Request::get("/api/connections?from=0&to=2000").body(axum::body::Body::empty()).unwrap();
+        let res = crate::api::router(s).oneshot(req).await.unwrap();
+        let body = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        assert!(body.starts_with(b"{\"ap_names\":{},\"attempts\":[{"), "{}", String::from_utf8_lossy(&body));
+        let got: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(got, json!({ "attempts": list, "roams": r, "ap_names": {}, "client_names": { me: "phone" } }));
     }
 }
