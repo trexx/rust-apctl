@@ -1716,8 +1716,14 @@ pub(crate) mod tests {
         assert_eq!(get(&app, "/api/backups/file/apctl-0.1.0-20260101-000000.apb").await.status(), StatusCode::FORBIDDEN);
         // With a login they are served (here: there are no settings yet).
         let (state, _engine, cookie, _dir) = logged_in();
-        let req = Request::get("/api/settings/wlans/w1/passphrase").header(header::COOKIE, cookie).body(Body::empty()).unwrap();
-        assert_eq!(router(state).oneshot(req).await.unwrap().status(), StatusCode::CONFLICT);
+        let app = router(state);
+        let req = Request::get("/api/settings/wlans/w1/passphrase").header(header::COOKIE, &cookie).body(Body::empty()).unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        // Their answers are kept by no cache; the other routes say nothing of it.
+        assert_eq!(res.headers().get(header::CACHE_CONTROL).map(|v| v.to_str().unwrap()), Some("no-store"));
+        let req = Request::get("/api/status").header(header::COOKIE, &cookie).body(Body::empty()).unwrap();
+        assert!(app.oneshot(req).await.unwrap().headers().get(header::CACHE_CONTROL).is_none());
     }
 
     #[tokio::test]
@@ -1877,6 +1883,7 @@ pub(crate) mod tests {
         let res = app.oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         assert!(res.headers().get(header::CONTENT_ENCODING).is_none());
+        assert_eq!(res.headers().get(header::CACHE_CONTROL).map(|v| v.to_str().unwrap()), Some("no-store"), "a route that hands out secrets");
         assert_eq!(res.headers().get(header::CONTENT_LENGTH).map(|v| v.to_str().unwrap().to_string()), Some(raw.len().to_string()));
         assert_eq!(axum::body::to_bytes(res.into_body(), 1 << 24).await.unwrap(), raw);
     }

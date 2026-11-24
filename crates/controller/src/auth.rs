@@ -449,12 +449,15 @@ fn session(auth: &Auth, headers: &HeaderMap, peer: Option<IpAddr>) -> Option<(Se
 
 /// For the routes that hand out secrets (Wi-Fi passphrases, and backups, which
 /// hold the APs' keys and the passphrases): read-only mode does not serve
-/// them. Set on the route itself, so a new one cannot be missed.
+/// them, and no browser or proxy may keep their answers (`no-store`). Set on the
+/// route itself, so a new one cannot be missed.
 pub async fn withhold_in_read_only(State(s): State<AppState>, req: Request, next: Next) -> Result<Response, ApiError> {
     if !s.auth.enabled() {
         return Err(ApiError::forbidden("this needs a login: no users are configured (see --users-file)"));
     }
-    Ok(next.run(req).await)
+    let mut res = next.run(req).await;
+    res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(res)
 }
 
 /// For the WebSockets (the live one, terminals): only pages of this server
