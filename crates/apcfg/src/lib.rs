@@ -37,7 +37,7 @@ pub mod tz;
 
 pub use json::{as_int, bool_of, flag, int_of, oid, override_of};
 pub use net::ssid_vlan;
-pub use system::{MDNS_SERVICES, is_dfs_channel, is_domain_name, is_ntp_server, ssid_usergroup, usergroup_limits};
+pub use system::{MDNS_SERVICES, airtime_fairness, is_dfs_channel, is_domain_name, is_ntp_server, ssid_usergroup, usergroup_limits};
 pub use wlan::{Security, blacklisted_channels, capable_width, configured_width, has_hard_noise_floor, is_owe, network_vlan, radio_ai_na_dfs, radio_off, radio_width, wlan_bands, wpa_mode};
 mod wlan;
 
@@ -111,7 +111,7 @@ pub struct Input<'a> {
 /// `radio_table`; `table.field` is that field of each of a table's rows). Whatever
 /// imports device documents must keep at least these.
 pub const DEVICE_KEYS: &[&str] = &[
-    "mac", "site_id", "type", "name", "disabled", "radio_table", "inform_url", "migrate_inform_url", "x_authkey",
+    "mac", "site_id", "type", "name", "model", "disabled", "radio_table", "inform_url", "migrate_inform_url", "x_authkey",
     "syslog_key", "config_network", "mgmt_network_id", "led_override", "led_override_color", "led_override_color_brightness",
     "outdoor_mode_override", "bandsteering_mode", "atf_enabled", "green_ap_enabled", "resetbtn_enabled", "jumboframe_enabled",
     "switch_vlan_enabled", "ethernet_table", "port_overrides", "snmp_location", "snmp_contact", "mesh_uplink_1", "mesh_uplink_2",

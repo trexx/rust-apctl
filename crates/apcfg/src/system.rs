@@ -211,7 +211,7 @@ fn wireless(c: &mut Cfg, ctx: &Ctx, radios: &[Radio], vaps: &[Vap]) {
     if caps.has(Cap::AirtimeFairness) {
         c.header("airtime fairness");
         c.set("atf.status", "enabled");
-        c.set("atf.mode", on_off(flag(ctx.device, "atf_enabled", false)));
+        c.set("atf.mode", on_off(flag(ctx.mgmt, "advanced_feature_enabled", false) && airtime_fairness(ctx.device)));
     }
     c.header("stamgr");
     if any_stamgr {
@@ -220,6 +220,15 @@ fn wireless(c: &mut Cfg, ctx: &Ctx, radios: &[Radio], vaps: &[Vap]) {
     } else {
         c.set("stamgr.status", "disabled");
     }
+}
+
+/// Whether airtime fairness is switched on for an AP (its device document): its stored `atf_enabled`, else on, except on
+/// the four models the official controller leaves it off on (`U7NHD`, `UHDIW`, `UFLHD`, `UDMB`, the document's `model`
+/// in any case). The render sends it as `atf.mode` to an AP with the capability, and as on only while the site's
+/// advanced features (`advanced_feature_enabled` of the `mgmt` setting) are on too.
+pub fn airtime_fairness(device: &Value) -> bool {
+    let off_unless_set = str_of(device, "model").is_some_and(|model| ["U7NHD", "UHDIW", "UFLHD", "UDMB"].iter().any(|m| model.eq_ignore_ascii_case(m)));
+    flag(device, "atf_enabled", !off_unless_set)
 }
 
 fn bandsteering(c: &mut Cfg, ctx: &Ctx, radios: &[Radio], vaps: &[Vap]) {
@@ -819,7 +828,7 @@ fn cron(c: &mut Cfg, ctx: &Ctx, radios: &[Radio], vaps: &[Vap]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Controller, Input};
+    use crate::{Controller, Input, sample};
     use serde_json::json;
 
     fn switch_lines(ethernet_table: Value, port_overrides: Value) -> Vec<String> {
@@ -898,6 +907,33 @@ mod tests {
         for bad in ["", ".", ".a", "a.b..", "_a.example", "a-.example", "host.1abc", "bücher.example", "a b", "192.0.2.1:123", &format!("{}.example", "x".repeat(64))] {
             assert!(!is_ntp_server(bad), "{bad}");
         }
+    }
+
+    /// Airtime fairness as the official controller reads it: an AP that never had it set has it on, unless it is one
+    /// of four models, and `atf.mode` also needs the site's advanced features. Worked out from the official generator
+    /// (the fixture APs lack the capability).
+    #[test]
+    fn airtime_fairness_is_on_unless_set_or_one_of_four_models() {
+        assert!(airtime_fairness(&json!({})) && airtime_fairness(&json!({ "model": "U6LR" })) && airtime_fairness(&json!({ "model": "U7NHD", "atf_enabled": true })));
+        assert!(!airtime_fairness(&json!({ "atf_enabled": false })) && !airtime_fairness(&json!({ "model": "U6LR", "atf_enabled": "false" })));
+        for model in ["U7NHD", "UHDIW", "UFLHD", "UDMB", "uhdiw"] {
+            assert!(!airtime_fairness(&json!({ "model": model })), "{model}");
+        }
+        let atf = |device: Value, advanced: bool| {
+            let mut state = sample::state(device, vec![]);
+            state["setting"][0]["advanced_feature_enabled"] = json!(advanced);
+            let lines = sample::system_cfg(&state, None);
+            let at = lines.iter().position(|l| l == "# airtime fairness");
+            at.map(|at| lines[at + 1..at + 3].join(" "))
+        };
+        let cap = 1 << 5;
+        assert_eq!(atf(json!({ "wifi_caps": cap }), true).as_deref(), Some("atf.status=enabled atf.mode=enabled"));
+        assert_eq!(atf(json!({ "wifi_caps": cap }), false).as_deref(), Some("atf.status=enabled atf.mode=disabled"), "not without the advanced features");
+        assert_eq!(atf(json!({ "wifi_caps": cap, "atf_enabled": true }), false).as_deref(), Some("atf.status=enabled atf.mode=disabled"));
+        assert_eq!(atf(json!({ "wifi_caps": cap, "atf_enabled": false }), true).as_deref(), Some("atf.status=enabled atf.mode=disabled"));
+        assert_eq!(atf(json!({ "wifi_caps": cap, "model": "UFLHD" }), true).as_deref(), Some("atf.status=enabled atf.mode=disabled"));
+        assert_eq!(atf(json!({ "wifi_caps": cap, "model": "UFLHD", "atf_enabled": true }), true).as_deref(), Some("atf.status=enabled atf.mode=enabled"));
+        assert_eq!(atf(json!({ "wifi_caps": 1 }), true), None, "no section without the capability");
     }
 
     #[test]
