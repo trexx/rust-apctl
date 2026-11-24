@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use axum::extract::State;
+use axum::response::{IntoResponse, Response};
 use rusqlite::Connection;
 use rusqlite::params_from_iter;
 use rusqlite::types::Value as Sql;
@@ -1036,43 +1037,45 @@ pub struct NeighborQuery {
     neighbors_only: bool,
 }
 
-/// A network one of our APs heard, as `/api/rf/neighbors` lists it.
+/// A network one of our APs heard, as `/api/rf/neighbors` lists it (its keys
+/// in alphabetical order, as the answer has always had them).
 #[derive(Serialize)]
 struct Neighbor<'a> {
-    bssid: String,
     /// The AP that heard it: listed as [`Neighbor::nearest_ap`].
     #[serde(skip)]
     ap_mac: String,
-    radio: Option<String>,
-    essid: Option<String>,
-    channel: Option<i64>,
+    best_signal: Option<i64>,
+    bssid: String,
     bw: Option<i64>,
     center_freq: Option<i64>,
-    security: Option<String>,
-    signal: Option<i64>,
-    best_signal: Option<i64>,
+    channel: Option<i64>,
+    essid: Option<String>,
     last_seen: Ts,
     /// The name of the AP that hears it best lately ([`nearness`]), else its MAC.
     nearest_ap: Option<String>,
+    radio: Option<String>,
+    security: Option<String>,
+    signal: Option<i64>,
     vendor: Option<&'a str>,
 }
 
-/// One of our APs heard by another, with the strongest signal heard.
+/// One of our APs heard by another, with the strongest signal heard (its keys
+/// in alphabetical order too).
 #[derive(Serialize)]
 struct OwnLink {
     from: String,
     from_name: Option<String>,
-    to: String,
-    to_name: Option<String>,
     radio: Option<String>,
     signal: Option<i64>,
+    to: String,
+    to_name: Option<String>,
 }
 
 /// GET /api/rf/neighbors: networks heard by our APs, the AP hearing each best,
 /// strongest (the best signal any AP heard) first, and our own APs' signal to
 /// each other (AP density), once per pair of APs and band; either list alone
 /// with `links_only` or `neighbors_only`.
-pub async fn neighbors(State(s): State<AppState>, Query(q): Query<NeighborQuery>) -> Result<Json<Value>, ApiError> {
+pub async fn neighbors(State(s): State<AppState>, Query(q): Query<NeighborQuery>) -> Result<Response, ApiError> {
     let now = clock::now_ts();
     let since = now - q.range.unwrap_or(86400).clamp(600, 30 * 86400);
     let band = q.band.clone();
@@ -1171,7 +1174,13 @@ pub async fn neighbors(State(s): State<AppState>, Query(q): Query<NeighborQuery>
         .into_iter()
         .map(|((from, to, radio), signal)| OwnLink { from_name: name(&from), to_name: name(to), from, to: to.to_string(), radio, signal })
         .collect();
-    Ok(Json(json!({ "neighbors": list, "own_links": links })))
+    /// The answer, written out from the lists as they are: a few hundred networks need no tree made of them first.
+    #[derive(Serialize)]
+    struct Out<'a> {
+        neighbors: &'a [Neighbor<'a>],
+        own_links: &'a [OwnLink],
+    }
+    Ok(Json(Out { neighbors: &list, own_links: &links }).into_response())
 }
 
 #[cfg(test)]
@@ -1606,6 +1615,15 @@ mod tests {
             r.unwrap_or_else(|e| panic!("{}", e.1)).0
         }
 
+        /// The body of an answer written out by its handler.
+        async fn body(r: Result<Response, ApiError>) -> Value {
+            let bytes = axum::body::to_bytes(r.unwrap_or_else(|e| panic!("{}", e.1)).into_body(), 1 << 22).await.unwrap();
+            let out: Value = serde_json::from_slice(&bytes).unwrap();
+            // Byte for byte what a tree of the same values is written as (its keys in order).
+            assert_eq!(String::from_utf8_lossy(&bytes), out.to_string());
+            out
+        }
+
         async fn outputs() -> Value {
             let (s, base, _store) = site();
             let q = |band: Option<&str>, mac: Option<&str>| Query(RangeQuery { range: None, from: Some(base), to: Some(base + 3600), band: band.map(Into::into), mac: mac.map(|m| m.parse().unwrap()) });
@@ -1794,7 +1812,7 @@ mod tests {
             let row = |bssid: &str, sig: i64| vec![text(bssid), text(A2), text("na"), text("x"), int(44), int(80), int(5210), int(sig), int(base - 60), int(base)];
             insert(&c, "neighbors", &["bssid", "ap_mac", "radio", "essid", "channel", "bw", "center_freq", "signal", "first_seen", "last_seen"], vec![row(BSS[1].0, -62), row(BSS[2].0, -58)]);
             let q = Query(NeighborQuery { band: None, range: Some(30 * 86400), links_only: false, neighbors_only: false });
-            let out = ok(neighbors(State(s.clone()), q).await);
+            let out = body(neighbors(State(s.clone()), q).await).await;
             let links: Vec<(&str, &str, &str, i64)> = out["own_links"]
                 .as_array()
                 .unwrap()
@@ -1805,10 +1823,10 @@ mod tests {
             let names: Vec<&str> = out["neighbors"].as_array().unwrap().iter().map(|n| n["essid"].as_str().unwrap()).collect();
             assert_eq!(names, ["Neighbour", "Other", "Far"], "strongest first");
             let q = Query(NeighborQuery { band: None, range: Some(30 * 86400), links_only: true, neighbors_only: false });
-            let only = ok(neighbors(State(s.clone()), q).await);
+            let only = body(neighbors(State(s.clone()), q).await).await;
             assert_eq!((only["neighbors"].as_array().unwrap().len(), &only["own_links"]), (0, &out["own_links"]));
             let q = Query(NeighborQuery { band: None, range: Some(30 * 86400), links_only: false, neighbors_only: true });
-            let only = ok(neighbors(State(s.clone()), q).await);
+            let only = body(neighbors(State(s.clone()), q).await).await;
             assert_eq!((&only["neighbors"], only["own_links"].as_array().unwrap().len()), (&out["neighbors"], 0));
             // Only what the list shows is sent; the AP that heard a network is named, not sent.
             let mut keys: Vec<&str> = out["neighbors"][0].as_object().unwrap().keys().map(String::as_str).collect();
@@ -1816,7 +1834,7 @@ mod tests {
             assert_eq!(keys, ["best_signal", "bssid", "bw", "center_freq", "channel", "essid", "last_seen", "nearest_ap", "radio", "security", "signal", "vendor"]);
             // Ordered by the best signal heard, else the signal.
             insert(&c, "neighbors", &["bssid", "ap_mac", "radio", "essid", "signal", "best_signal", "first_seen", "last_seen"], vec![vec![text("02:aa:00:00:00:04"), text(A1), text("na"), text("Once close"), int(-90), int(-50), int(base - 60), int(base)]]);
-            let out = ok(neighbors(State(s.clone()), Query(NeighborQuery { band: None, range: Some(30 * 86400), links_only: false, neighbors_only: true })).await);
+            let out = body(neighbors(State(s.clone()), Query(NeighborQuery { band: None, range: Some(30 * 86400), links_only: false, neighbors_only: true })).await).await;
             let names: Vec<&str> = out["neighbors"].as_array().unwrap().iter().map(|n| n["essid"].as_str().unwrap()).collect();
             assert_eq!(names, ["Once close", "Neighbour", "Other", "Far"]);
             // "Far" heard by A2 too, stronger, under another name on another channel, but long ago: what
@@ -1826,7 +1844,7 @@ mod tests {
             insert(&c, "neighbors", &["bssid", "ap_mac", "radio", "essid", "channel", "signal", "best_signal", "first_seen", "last_seen"], vec![row]);
             c.execute("UPDATE neighbors SET best_signal = -45 WHERE bssid = '02:aa:00:00:00:03' AND ap_mac = ?1", [A1]).unwrap();
             let far = || async {
-                let out = ok(neighbors(State(s.clone()), Query(NeighborQuery { band: None, range: Some(30 * 86400), links_only: false, neighbors_only: true })).await);
+                let out = body(neighbors(State(s.clone()), Query(NeighborQuery { band: None, range: Some(30 * 86400), links_only: false, neighbors_only: true })).await).await;
                 assert_eq!(out["neighbors"][0]["bssid"], "02:aa:00:00:00:03", "sorted on its best signal over all rows");
                 let n = &out["neighbors"][0];
                 (n["nearest_ap"].clone(), n["signal"].clone(), n["best_signal"].clone(), n["last_seen"].clone(), n["essid"].clone(), n["channel"].clone(), n["security"].clone())
@@ -1854,18 +1872,18 @@ mod tests {
             let row = vec![text("02:00:00:00:03:a3"), text(A1), text("na"), text("Home"), int(36), int(80), int(5210), int(-55), int(base - 60), int(base)];
             insert(&t.db(Db::Config), "neighbors", &["bssid", "ap_mac", "radio", "essid", "channel", "bw", "center_freq", "signal", "first_seen", "last_seen"], vec![row]);
             let q = |links_only, neighbors_only| Query(NeighborQuery { band: None, range: Some(30 * 86400), links_only, neighbors_only });
-            let out = ok(neighbors(State(s.clone()), q(false, true)).await);
+            let out = body(neighbors(State(s.clone()), q(false, true)).await).await;
             assert!(out["neighbors"].as_array().unwrap().iter().all(|n| n["bssid"] != "02:00:00:00:03:a3"), "{out}");
-            let out = ok(neighbors(State(s.clone()), q(true, false)).await);
+            let out = body(neighbors(State(s.clone()), q(true, false)).await).await;
             let link = out["own_links"].as_array().unwrap().iter().find(|l| l["to"] == A3).cloned();
             assert_eq!(link.map(|l| (l["from"].clone(), l["radio"].clone(), l["signal"].clone(), l["to_name"].clone())), Some((json!(A1), json!("na"), json!(-55), Value::Null)));
             // Named as the other views name it, from what is stored of it; an AP without a name by its MAC.
             let known = crate::engine::KnownDevice { hostname: Some("Garage".into()), ..Default::default() };
             s.live.write().unwrap().known_devices.insert(A3.parse().unwrap(), known);
             s.live.write().unwrap().devices.get_mut(&A1.parse().unwrap()).unwrap().snapshot.ap.hostname = None;
-            let out = ok(neighbors(State(s.clone()), q(true, false)).await);
+            let out = body(neighbors(State(s.clone()), q(true, false)).await).await;
             assert_eq!(out["own_links"].as_array().unwrap().iter().find(|l| l["to"] == A3).map(|l| l["to_name"].clone()), Some(json!("Garage")));
-            let out = ok(neighbors(State(s), q(false, true)).await);
+            let out = body(neighbors(State(s), q(false, true)).await).await;
             let heard_by_a1 = out["neighbors"].as_array().unwrap().iter().find(|n| n["nearest_ap"] == A1);
             assert_eq!(heard_by_a1.map(|n| n["nearest_ap"].clone()), Some(json!(A1)), "{out}");
         }
