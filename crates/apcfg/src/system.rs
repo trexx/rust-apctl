@@ -59,7 +59,7 @@ pub fn render(ctx: &Ctx) -> Result<(String, Value)> {
             c.set(format_args!("mark.{i}.location"), location);
         }
     }
-    qos(&mut c, ctx, &radios, &vaps);
+    qos(&mut c, ctx, &radios, &vaps, &net);
     net::render_netconf(&mut c, ctx, &net, &radios, &vaps, &mut meta);
     mac_acl(&mut c, ctx, &vaps);
     addressing(&mut c, ctx);
@@ -756,7 +756,11 @@ fn radio_max_mbps(r: &Radio) -> i64 {
 /// anything: each VAP is shaped to its WLAN's group (the default group when
 /// it has none), downlink on the VAP and uplink on each wired uplink. Per-client
 /// limits are not here: they go to the AP as `rate-update` commands.
-fn qos(c: &mut Cfg, ctx: &Ctx, radios: &[Radio], vaps: &[Vap]) {
+///
+/// The wired uplinks are the AP's Ethernet devices (`net.eth`). As the official controller writes them, their own
+/// `qos.if` entries come in the order of a Java map of their names (`eth1` before `eth0`), each VAP's `uplink` list in
+/// the list's own, and a VAP's `qos.if` entry is followed directly by its `qos.vap` block.
+fn qos(c: &mut Cfg, ctx: &Ctx, radios: &[Radio], vaps: &[Vap], net: &Net) {
     c.header("qos");
     if !ctx.site_docs("usergroup").any(|g| usergroup_limits(g) != (-1, -1)) || vaps.is_empty() {
         c.set("qos.status", "disabled");
@@ -764,35 +768,27 @@ fn qos(c: &mut Cfg, ctx: &Ctx, radios: &[Radio], vaps: &[Vap]) {
     }
     c.set("qos.status", "enabled");
     c.set("qos.mode", 1);
-    // Wired uplinks: the AP's ports, else the interface it reports as its uplink.
-    let mut uplinks: Vec<&str> =
-        ctx.inform.and_then(|p| p["port_table"].as_array()).into_iter().flatten().filter_map(|p| str_of(p, "ifname")).collect();
-    if uplinks.is_empty() {
-        uplinks.push(ctx.inform_str("uplink").filter(|u| u.starts_with("eth")).unwrap_or("eth0"));
-    }
     let mut k = 0;
-    for u in &uplinks {
+    for u in hash_set_order(net.eth.iter().copied()) {
         k += 1;
         c.set(format_args!("qos.if.{k}.devname"), u);
         c.set(format_args!("qos.if.{k}.devspeed"), 1000);
         c.set(format_args!("qos.if.{k}.type"), "uplink");
     }
-    for v in vaps {
-        k += 1;
-        c.set(format_args!("qos.if.{k}.devname"), v.dev());
-        c.set(format_args!("qos.if.{k}.devspeed"), radio_max_mbps(&radios[v.radio]));
-    }
     for (i, v) in vaps.iter().enumerate() {
+        k += 1;
         let m = i + 1;
         let (down, up) = ssid_usergroup(ctx.state, ctx.site_id, &v.w).map_or((-1, -1), usergroup_limits);
         let ceiling = radio_max_mbps(&radios[v.radio]);
+        c.set(format_args!("qos.if.{k}.devname"), v.dev());
+        c.set(format_args!("qos.if.{k}.devspeed"), ceiling);
         c.set(format_args!("qos.vap.{m}.id"), m);
         c.set(format_args!("qos.vap.{m}.devname"), v.dev());
         c.set(format_args!("qos.vap.{m}.dwnlink.minspeed"), if down > 0 { down } else { ceiling });
         if down > 0 {
             c.set(format_args!("qos.vap.{m}.dwnlink.maxspeed"), down);
         }
-        for (j, u) in uplinks.iter().enumerate() {
+        for (j, u) in net.eth.iter().enumerate() {
             let j = j + 1;
             c.set(format_args!("qos.vap.{m}.uplink.{j}.devname"), u);
             c.set(format_args!("qos.vap.{m}.uplink.{j}.minspeed"), if up > 0 { up } else { ceiling });
@@ -981,6 +977,41 @@ mod tests {
         // A WLAN on two 5 GHz radios is no pair: neither of them is "the" 5 GHz VAP.
         let three = json!({ "bandsteering_mode": "equal", "radio_table": [{ "name": "wifi0", "radio": "ng" }, { "name": "wifi1", "radio": "na" }, { "name": "wifi2", "radio": "na" }] });
         assert_eq!(steering(by_pair, three, vec![wlan("2", both())], true), ["status=disabled"]);
+    }
+
+    /// Speed limits as the official generator writes them (no capture has them on): the Ethernet devices are the
+    /// uplinks, whatever the inform names as its uplink or ports, listed in a Java map's order (`eth1` first) as
+    /// interfaces and in their own order under each VAP; each VAP's interface is followed by its block.
+    #[test]
+    fn speed_limits_list_the_ethernet_uplinks_and_each_vap_with_its_block() {
+        let wlan = |id: &str, bands: Value, group: Value| json!({ "_id": id, "name": id, "security": "open", "wlan_bands": bands, "usergroup_id": group });
+        let qos = |inform: Value| {
+            let mut state = sample::state(json!({}), vec![wlan("a", json!(["2g", "5g"]), json!("slow")), wlan("b", json!(["2g"]), Value::Null)]);
+            state["usergroup"] = json!([{ "_id": "default", "attr_hidden_id": "Default", "qos_rate_max_down": -1, "qos_rate_max_up": -1 }, { "_id": "slow", "qos_rate_max_down": 5000, "qos_rate_max_up": 1000 }]);
+            let lines = sample::system_cfg(&state, Some(&inform));
+            let at = lines.iter().position(|l| l == "# qos").unwrap();
+            lines[at + 1..].iter().take_while(|l| !l.starts_with('#')).map(|l| l.strip_prefix("qos.").unwrap().to_string()).collect::<Vec<_>>()
+        };
+        let two_ports = qos(json!({ "has_eth1": true }));
+        assert_eq!(two_ports, [
+            "status=enabled", "mode=1",
+            "if.1.devname=eth1", "if.1.devspeed=1000", "if.1.type=uplink", "if.2.devname=eth0", "if.2.devspeed=1000", "if.2.type=uplink",
+            "if.3.devname=ath0", "if.3.devspeed=300",
+            "vap.1.id=1", "vap.1.devname=ath0", "vap.1.dwnlink.minspeed=5000", "vap.1.dwnlink.maxspeed=5000",
+            "vap.1.uplink.1.devname=eth0", "vap.1.uplink.1.minspeed=1000", "vap.1.uplink.1.maxspeed=1000",
+            "vap.1.uplink.2.devname=eth1", "vap.1.uplink.2.minspeed=1000", "vap.1.uplink.2.maxspeed=1000",
+            "if.4.devname=ath1", "if.4.devspeed=300",
+            "vap.2.id=2", "vap.2.devname=ath1", "vap.2.dwnlink.minspeed=300", "vap.2.uplink.1.devname=eth0", "vap.2.uplink.1.minspeed=300", "vap.2.uplink.2.devname=eth1", "vap.2.uplink.2.minspeed=300",
+            "if.5.devname=ath2", "if.5.devspeed=866",
+            "vap.3.id=3", "vap.3.devname=ath2", "vap.3.dwnlink.minspeed=5000", "vap.3.dwnlink.maxspeed=5000",
+            "vap.3.uplink.1.devname=eth0", "vap.3.uplink.1.minspeed=1000", "vap.3.uplink.1.maxspeed=1000",
+            "vap.3.uplink.2.devname=eth1", "vap.3.uplink.2.minspeed=1000", "vap.3.uplink.2.maxspeed=1000",
+        ]);
+        // What the inform says of its uplink and ports is not read: the second port is listed while the first is in use.
+        assert_eq!(qos(json!({ "has_eth1": true, "uplink": "eth0", "port_table": [{ "ifname": "eth0" }] })), two_ports);
+        let one_port = qos(json!({ "uplink": "eth1", "port_table": [{ "ifname": "eth0" }, { "ifname": "eth1" }] }));
+        assert_eq!(one_port[..7], ["status=enabled", "mode=1", "if.1.devname=eth0", "if.1.devspeed=1000", "if.1.type=uplink", "if.2.devname=ath0", "if.2.devspeed=300"]);
+        assert!(!one_port.iter().any(|l| l.contains("eth1") || l.contains("uplink.2")), "{one_port:?}");
     }
 
     #[test]

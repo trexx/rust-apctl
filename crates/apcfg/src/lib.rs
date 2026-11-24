@@ -124,12 +124,14 @@ pub const DEVICE_KEYS: &[&str] = &[
 ];
 
 /// The top-level inform fields a render reads: the capability bits ([`Caps`]; until the
-/// first inform they come from the device document), `has_eth1` (net.rs), `inform_ip`
-/// and `uplink` (system.rs). [`INFORM_TABLE_KEYS`] lists what it reads from the tables.
+/// first inform they come from the device document), `has_eth1` (net.rs) and `inform_ip`
+/// (system.rs). `uplink` is compared too, though no render reads it. [`INFORM_TABLE_KEYS`]
+/// lists what it reads from the tables.
 pub const INFORM_KEYS: &[&str] = &["fw_caps", "fw2_caps", "fw3_caps", "wifi_caps", "wifi_caps2", "hw_caps", "has_eth1", "inform_ip", "uplink"];
 
 /// The inform tables a render reads, each with the one field it reads from their rows:
-/// the VAP names (net.rs) and the port interface names (system.rs).
+/// the VAP names (net.rs). The port interface names are compared too, though no render
+/// reads them.
 pub const INFORM_TABLE_KEYS: &[(&str, &str)] = &[("vap_table", "name"), ("port_table", "ifname")];
 
 /// The parts of an inform a render reads ([`INFORM_KEYS`], [`INFORM_TABLE_KEYS`]).
@@ -763,7 +765,9 @@ mod tests {
                 read.extend(statement.split('"').skip(1).step_by(2));
             }
         }
-        assert!(read.len() > 10, "the patterns still find the reads: {read:?}");
+        for key in ["inform_ip", "has_eth1", "vap_table", "name"] {
+            assert!(read.contains(&key), "the patterns still find the read of {key}: {read:?}");
+        }
         for key in read {
             assert!(known(key), "`{key}` is read from the inform but missing from INFORM_KEYS / INFORM_TABLE_KEYS");
         }
