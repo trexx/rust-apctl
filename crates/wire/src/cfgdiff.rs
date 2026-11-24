@@ -39,7 +39,7 @@ impl Diff<'_> {
     }
 
     /// How many keys were added, removed and changed.
-    pub fn counts(&self) -> [usize; 3] {
+    pub(crate) fn counts(&self) -> [usize; 3] {
         [self.added.len(), self.removed.len(), self.changed.len()]
     }
 

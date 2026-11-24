@@ -26,7 +26,7 @@ pub fn decode(body: &[u8], keys: &KeyStore) -> Result<Decoded> {
 }
 
 /// [`decode`] for a packet already split.
-pub fn decode_packet(pkt: Packet<'_>, keys: &KeyStore) -> Result<Decoded> {
+pub(crate) fn decode_packet(pkt: Packet<'_>, keys: &KeyStore) -> Result<Decoded> {
     let flags = pkt.header.flags;
     let encrypted = flags.contains(Flags::ENCRYPTED);
     // An unencrypted packet needs no key; otherwise the key of the device its header

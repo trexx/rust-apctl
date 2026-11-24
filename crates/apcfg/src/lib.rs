@@ -131,14 +131,14 @@ pub const DEVICE_KEYS: &[&str] = &[
 /// first inform they come from the device document), `has_eth1` (net.rs) and `inform_ip`
 /// (system.rs). `uplink` is compared too, though no render reads it. [`INFORM_TABLE_KEYS`]
 /// lists what it reads from the tables.
-pub const INFORM_KEYS: &[&str] = &["fw_caps", "fw2_caps", "fw3_caps", "wifi_caps", "wifi_caps2", "hw_caps", "has_eth1", "inform_ip", "uplink"];
+const INFORM_KEYS: &[&str] = &["fw_caps", "fw2_caps", "fw3_caps", "wifi_caps", "wifi_caps2", "hw_caps", "has_eth1", "inform_ip", "uplink"];
 
 /// The inform tables a render reads, each with the one field it reads from their rows:
-/// the VAP names (net.rs). The port interface names are compared too, though no render
-/// reads them.
-pub const INFORM_TABLE_KEYS: &[(&str, &str)] = &[("vap_table", "name"), ("port_table", "ifname")];
+/// the VAP names (net.rs).
+const INFORM_TABLE_KEYS: &[(&str, &str)] = &[("vap_table", "name")];
 
-/// The parts of an inform a render reads ([`INFORM_KEYS`], [`INFORM_TABLE_KEYS`]).
+/// The parts of an inform a render reads: the capability bits, `has_eth1`, `inform_ip`
+/// and the VAP names (with `uplink`, which none reads).
 /// Informs that agree on these render the same config from the same settings, so the
 /// rest (counters, uptime, clients) need not cause a new render. Raw values are
 /// compared, which is stricter than what a render makes of them.
