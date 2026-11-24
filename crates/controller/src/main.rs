@@ -124,7 +124,7 @@ struct ServeArgs {
     pub emulate_version: String,
     /// Active mode: answer the APs' informs and push config. Off by default;
     /// cannot be combined with shadow mode.
-    #[arg(long, env = "APCTL_ACTIVE", conflicts_with_all = ["shadow", "shadow_cmd"])]
+    #[arg(long, env = "APCTL_ACTIVE")]
     pub active: bool,
     /// IEEE MAC prefix registry (oui.csv) for manufacturer names; optional.
     #[arg(long, env = "APCTL_OUI_FILE", default_value = "/usr/share/apctl/oui.csv")]
@@ -154,6 +154,17 @@ struct ServeArgs {
     /// session cookie's Secure flag) believed; by default they are ignored.
     #[arg(long, env = "APCTL_TRUSTED_PROXIES", value_delimiter = ',')]
     pub trusted_proxies: Vec<String>,
+}
+
+impl ServeArgs {
+    /// What the arguments rule out between them. Active and shadow mode are checked
+    /// here, on the parsed values, not by clap: to clap a flag set in the environment
+    /// is given whatever its value, so `APCTL_ACTIVE=false` beside a shadow source
+    /// would be refused.
+    fn check(&self) -> Result<()> {
+        anyhow::ensure!(!(self.active && (self.shadow.is_some() || self.shadow_cmd.is_some())), "--active cannot be combined with shadow mode (--shadow, --shadow-cmd)");
+        Ok(())
+    }
 }
 
 #[tokio::main]
@@ -194,6 +205,7 @@ async fn main() -> Result<()> {
 
 /// Runs the controller until a signal or a requested exit (`api::Exit`); returns the exit status.
 async fn serve(args: ServeArgs) -> Result<u8> {
+    args.check()?;
     let ServeArgs {
         data_dir, keys, shadow, shadow_cmd, inform_ports, listen, syslog_listen, users_file, emulate_version, active, inform_listen,
         oui_file, backup_key, inform_url, stun_listen, trusted_proxies,
@@ -667,6 +679,22 @@ mod tests {
         };
         assert_eq!(ports(&["--inform-port", "8080,8443"]), [8080, 8443]);
         assert_eq!(ports(&["--inform-port", "8080", "--inform-port", "8443"]), [8080, 8443]);
+    }
+
+    #[test]
+    fn active_mode_is_checked_against_a_shadow_source_as_parsed() {
+        let serve = |args: &[&str]| match Cli::try_parse_from([&["apctl", "serve"], args].concat()).map(|c| c.cmd) {
+            Ok(Cmd::Serve(a)) => a,
+            _ => panic!("{args:?} does not parse"),
+        };
+        // Active mode off (as `APCTL_ACTIVE=false` leaves it) beside a shadow source is shadow mode.
+        for source in [["--shadow", "-"], ["--shadow-cmd", "tcpdump"]] {
+            let args = serve(&source);
+            assert!(!args.active && args.check().is_ok(), "{source:?}");
+            let e = serve(&[&["--active"], &source[..]].concat()).check().unwrap_err();
+            assert!(e.to_string().starts_with("--active cannot be combined with shadow mode"), "{source:?}: {e}");
+        }
+        assert!(serve(&["--active"]).check().is_ok());
     }
 
     #[tokio::test]
