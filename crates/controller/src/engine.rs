@@ -32,6 +32,20 @@ pub const OFFLINE_INTERVALS: Ts = 4;
 /// Nor sooner than this after its last inform, however short its interval.
 const MIN_OFFLINE_SECS: Ts = 60;
 const DEFAULT_INTERVAL: Ts = 15;
+/// How often the engine is ticked by the wall clock (`Input::Tick`).
+pub const TICK_SECS: Ts = 5;
+/// The wall clock found more than this far past where a tick's period puts it has
+/// jumped ahead (see [`clock_jump`]). Well over what a busy engine or runtime delays
+/// a tick by, under the shortest silence that counts (`MIN_OFFLINE_SECS`).
+const CLOCK_JUMP_SECS: Ts = 30;
+
+/// How far the wall clock jumped ahead between two ticks, from the times it gave at
+/// each: the host or VM was suspended, the process frozen, or the clock stepped.
+/// None while it is within [`CLOCK_JUMP_SECS`] of where the period puts it.
+pub fn clock_jump(last: Ts, now: Ts) -> Option<Ts> {
+    let by = now.saturating_sub(last).saturating_sub(TICK_SECS);
+    (by > CLOCK_JUMP_SECS).then_some(by)
+}
 
 /// A change to the settings, applied by the engine: it edits, then says what
 /// it changed in words (for the event and the config history).
@@ -53,6 +67,9 @@ pub enum Input {
     Datagram { ts: Ts, src_ip: String, payload: Vec<u8> },
     Reply { ts: Ts, mac: Mac, payload: Value },
     Tick(Ts),
+    /// The wall clock jumped ahead `by` seconds (see [`clock_jump`]), as the tick at
+    /// `now` found; sent before that tick.
+    ClockJumped { now: Ts, by: Ts },
     DecodeError,
     /// A suspicious network found for the first time: record it, and report it
     /// as an event unless it was already acknowledged.
@@ -531,6 +548,8 @@ pub struct Engine {
     alerts: Option<crate::alerts::Sink>,
     /// The time of this run's first tick (the capture's time in shadow mode).
     first_tick: Option<Ts>,
+    /// When the wall clock last jumped ahead (see `clock_jumped`); `Ts::MIN` if it never did.
+    resumed: Ts,
     /// Each AP's last push as stored before this run (its secrets masked): what
     /// the pushes to it are compared with, each field until a push carries it.
     stored_config: HashMap<Mac, PushedConfig>,
@@ -552,7 +571,7 @@ impl Engine {
             writer, keys, renderer: None, live, counters, tx, radios: HashMap::new(), mcast_prev: HashMap::new(), bss_prev: HashMap::new(),
             logevents: Default::default(), isolated: HashMap::new(), last_prune: 0, written: Default::default(), syslog_unknown: HashMap::new(),
             syslog_ciphers: Default::default(), logs_announced: HashMap::new(), lines_dropped: (0, 0), alerts: None, first_tick: None,
-            stored_config: HashMap::new(),
+            resumed: Ts::MIN, stored_config: HashMap::new(),
         }
     }
 
@@ -659,6 +678,7 @@ impl Engine {
             Input::SetConfigMeta { mac, meta } => self.set_config_meta(mac, meta),
             Input::Datagram { ts, src_ip, payload } => self.datagram(ts, &src_ip, &payload),
             Input::Tick(now) => self.tick(now),
+            Input::ClockJumped { now, by } => self.clock_jumped(now, by),
             Input::DecodeError => bump(&self.counters.decode_errors),
             Input::SetAliases { ts, entries } => self.set_aliases(ts, entries, false),
             Input::SetState { ts, state } => self.set_state(ts, state),
@@ -746,7 +766,7 @@ impl Engine {
             let prev = live.devices.get(&mac);
             let known = if prev.is_none() { live.known_devices.get(&mac) } else { None };
             self.write_device_if_due(ts, &snap.ap, prev);
-            (lifecycle_events(ts, &snap.ap, prev, known), prev.is_none_or(|p| !p.online))
+            (lifecycle_events(ts, &snap.ap, prev, known, self.resumed), prev.is_none_or(|p| !p.online))
         };
         if snap.has_vap_table {
             self.radio_events(ts, &snap, &mut events);
@@ -1636,6 +1656,19 @@ impl Engine {
         }
     }
 
+    /// The wall clock jumped ahead by `by` seconds, at `now`. While it did nothing was
+    /// heard because nothing was listening (or no time passed at all), so the moment
+    /// counts as a start of the run does: `tick` counts the silence of the APs and the
+    /// clients from it, an AP's uptime is compared over the time since it
+    /// (`lifecycle_events`), and an upgrade under way gets the time back.
+    fn clock_jumped(&mut self, now: Ts, by: Ts) {
+        tracing::warn!("the clock jumped {by}s ahead (suspended, or set): the APs' and the clients' silence is counted from now");
+        self.resumed = now;
+        if let Some(expires) = self.live.write().unwrap().firmware.current.as_mut().and_then(|j| j.expires.as_mut()) {
+            *expires += by;
+        }
+    }
+
     /// Time-based transitions: APs going quiet and clients disappearing.
     fn tick(&mut self, now: Ts) {
         // A previous multicast sample is only used up to MCAST_GAP old; the margin is for
@@ -1667,11 +1700,14 @@ impl Engine {
             let data = json!({ "reason": "timed out", "detail": why });
             events.push(Event::device(now, EventKind::ApUpgradeFailed, mac, data));
         }
-        let started = *self.first_tick.get_or_insert(now);
+        // Silence is counted from where the clock last jumped ahead, if it did (see
+        // `clock_jumped`); for what is known from before this run, from its start too.
+        let resumed = self.resumed;
+        let started = (*self.first_tick.get_or_insert(now)).max(resumed);
         let mut offline = Vec::new();
         for (mac, d) in live.devices.iter_mut() {
             let limit = (d.interval.max(5) * OFFLINE_INTERVALS).max(MIN_OFFLINE_SECS);
-            if d.online && now - d.last_seen > limit {
+            if d.online && now - d.last_seen.max(resumed) > limit {
                 d.online = false;
                 offline.push(*mac);
                 events.push(Event::device(now, EventKind::ApOffline, *mac, json!({ "last_seen": d.last_seen })));
@@ -1707,7 +1743,7 @@ impl Engine {
                 // APs get time to inform before their clients are written off.
                 None => (now - c.last_seen.max(started) > 3600).then_some("stale"),
                 Some(d) if !d.online => Some("ap_offline"),
-                Some(d) => (now - c.last_seen > CLIENT_GRACE_SECS && d.last_full_inform > c.last_seen).then_some("not_seen"),
+                Some(d) => (now - c.last_seen.max(resumed) > CLIENT_GRACE_SECS && d.last_full_inform > c.last_seen).then_some("not_seen"),
             };
             let Some(reason) = reason else { return true };
             changed = true;
@@ -1971,8 +2007,9 @@ pub(crate) fn section_labels(cfg: &str, radios: &[crate::model::RadioSample]) ->
 }
 
 /// An AP's comings and goings, from its inform and what was known of it:
-/// `prev` from this run, else `known` from the database.
-fn lifecycle_events(ts: Ts, a: &crate::model::ApSample, prev: Option<&DeviceView>, known: Option<&KnownDevice>) -> Vec<Event> {
+/// `prev` from this run, else `known` from the database. `resumed`: when the
+/// wall clock last jumped ahead (see `Engine::clock_jumped`).
+fn lifecycle_events(ts: Ts, a: &crate::model::ApSample, prev: Option<&DeviceView>, known: Option<&KnownDevice>, resumed: Ts) -> Vec<Event> {
     let mac = a.mac;
     let mut events = Vec::new();
     // What was last known of the AP: its uptime and when it reported it, and its version.
@@ -1997,9 +2034,11 @@ fn lifecycle_events(ts: Ts, a: &crate::model::ApSample, prev: Option<&DeviceView
     };
     // Only what can be proved to have changed, in this run or while apctl was
     // away: up for less than it was then plus the time since (with a minute's
-    // slack), and a version other than a known one.
+    // slack), and a version other than a known one. The time since is counted
+    // from a jump of the clock at the earliest: what the clock skipped, the AP's
+    // uptime need not have.
     if let (Some((old, at)), Some(up)) = (uptime, a.uptime)
-        && up.saturating_add(60) < old.saturating_add(ts - at)
+        && up.saturating_add(60) < old.saturating_add(ts - at.max(resumed))
     {
         events.push(Event::device(ts, EventKind::ApRestarted, mac, json!({ "uptime": up })));
     }
@@ -2488,6 +2527,90 @@ mod tests {
         let mut h = h.restarted();
         feed(&mut h, 2000);
         assert_eq!(events(&mut h), [("ap_online", None)]);
+    }
+
+    #[test]
+    fn a_clock_that_jumped_ahead_counts_as_a_start_not_as_everything_going_silent() {
+        let mut h = harness();
+        let (ap1, ap2): (Mac, Mac) = (AP1.parse().unwrap(), AP2.parse().unwrap());
+        h.engine.handle(Input::Inform { ts: 0, payload: inform(AP1, 1000, &[(C1, "b1")]) });
+        h.engine.handle(Input::Inform { ts: 2, payload: inform(AP2, 2000, &[]) });
+        h.engine.handle(Input::Tick(5));
+        events(&mut h);
+        // An upgrade under way, with some five minutes left.
+        h.live.write().unwrap().firmware.current = Some(crate::firmware::Job {
+            mac: ap1, name: None, from: None, target: "6.8.2".into(), url: String::new(), md5: None, sha256: None,
+            state: crate::firmware::JobState::Sent, sent_at: Some(1), expires: Some(300),
+        });
+        // Ten minutes on at the next tick: the host was suspended, or its clock set.
+        let jumped = 10 + 600;
+        h.engine.handle(Input::ClockJumped { now: jumped, by: 600 });
+        h.engine.handle(Input::Tick(jumped));
+        assert_eq!(events(&mut h), [], "no AP offline, no client disconnected, no upgrade timed out");
+        {
+            let live = h.live.read().unwrap();
+            assert!(live.devices[&ap1].online && live.devices[&ap2].online && live.clients[&C1.parse().unwrap()].connected);
+            assert_eq!(live.firmware.current.as_ref().and_then(|j| j.expires), Some(900), "the upgrade has its time back");
+        }
+        // The clock was set: the AP's uptime did not move with it. That is no restart.
+        h.engine.handle(Input::Inform { ts: jumped + 3, payload: inform(AP1, 1013, &[(C1, "b1")]) });
+        assert_eq!(events(&mut h), []);
+        // Silence is counted from the jump: AP2, not heard since, has the time any AP has.
+        let limit = (DEFAULT_INTERVAL * OFFLINE_INTERVALS).max(MIN_OFFLINE_SECS);
+        h.engine.handle(Input::Inform { ts: jumped + limit - 5, payload: inform(AP1, 1000 + limit, &[(C1, "b1")]) });
+        h.engine.handle(Input::Tick(jumped + limit));
+        assert_eq!(events(&mut h), []);
+        h.engine.handle(Input::Tick(jumped + limit + 1));
+        assert_eq!(events(&mut h), [("ap_offline", None)]);
+        // One that did restart is still found out, over the time since the jump.
+        h.engine.handle(Input::Inform { ts: jumped + 200, payload: inform(AP2, 30, &[]) });
+        assert_eq!(events(&mut h), [("ap_online", None), ("ap_restarted", None)]);
+
+        // After a restart of apctl, what it knows from before is given its time from the jump too.
+        h.engine.handle(Input::Inform { ts: jumped + 210, payload: inform(AP1, 1210, &[(C1, "b1")]) });
+        let mut h = h.restarted();
+        let start = jumped + 300;
+        h.engine.handle(Input::Tick(start));
+        let jumped = start + 5 + 7200;
+        h.engine.handle(Input::ClockJumped { now: jumped, by: 7200 });
+        let limit = crate::active::MAX_INFORM_INTERVAL * OFFLINE_INTERVALS;
+        h.engine.handle(Input::Tick(jumped + limit));
+        assert_eq!(events(&mut h), [], "neither the APs known from the database nor their clients");
+        h.engine.handle(Input::Tick(jumped + limit + 1));
+        assert_eq!(events(&mut h), [("ap_offline", None), ("ap_offline", None), ("client_disconnected", Some(C1.into()))]);
+        // A client whose AP is not known at all (forgotten): an hour from the jump.
+        let mut h = harness();
+        h.engine.handle(Input::Inform { ts: 0, payload: inform(AP1, 1000, &[(C1, "b1")]) });
+        let mut h = h.restarted();
+        h.engine.live.write().unwrap().known_devices.clear();
+        h.engine.handle(Input::Tick(100));
+        h.engine.handle(Input::ClockJumped { now: 9000, by: 8895 });
+        h.engine.handle(Input::Tick(9000 + 3600));
+        assert_eq!(events(&mut h), []);
+        h.engine.handle(Input::Tick(9000 + 3601));
+        assert_eq!(events(&mut h), [("client_disconnected", Some(C1.into()))]);
+    }
+
+    #[test]
+    fn a_client_its_ap_stopped_listing_before_a_jump_has_the_grace_period_from_it() {
+        let mut h = harness();
+        h.engine.handle(Input::Inform { ts: 0, payload: inform(AP1, 1000, &[(C1, "b1")]) });
+        h.engine.handle(Input::Inform { ts: 2, payload: inform(AP2, 2000, &[]) });
+        // AP1 no longer lists it (it may be moving to AP2), then the clock jumps.
+        h.engine.handle(Input::Inform { ts: 10, payload: inform(AP1, 1010, &[]) });
+        h.engine.handle(Input::Tick(12));
+        events(&mut h);
+        h.engine.handle(Input::ClockJumped { now: 617, by: 600 });
+        let at = |h: &mut Harness, ts: Ts| {
+            for (ap, uptime) in [(AP1, 1000), (AP2, 2000)] {
+                h.engine.handle(Input::Inform { ts, payload: inform(ap, uptime + ts, &[]) });
+            }
+            h.engine.handle(Input::Tick(ts));
+            events(h)
+        };
+        assert_eq!(at(&mut h, 617), [], "not gone on the strength of the time the clock skipped");
+        assert_eq!(at(&mut h, 617 + CLIENT_GRACE_SECS), []);
+        assert_eq!(at(&mut h, 618 + CLIENT_GRACE_SECS), [("client_disconnected", Some(C1.into()))]);
     }
 
     #[test]
