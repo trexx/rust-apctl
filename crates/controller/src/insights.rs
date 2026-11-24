@@ -584,19 +584,9 @@ pub async fn multicast(State(s): State<AppState>, Query(q): Query<RangeQuery>) -
     let ap = q.mac.map(|m| m.to_string());
     let of = ap.clone();
     let got = memo_read(&s, Db::Metrics, "multicast", &q.read_by(true), tier, move |c| {
-        let (suffix, step) = (TIERS[tier].suffix, TIERS[tier].step);
+        let step = TIERS[tier].step;
         // From a little before the window: what each sample covers starts before it.
-        let (one, mut params) = (if of.is_some() { " AND mac = ?3" } else { "" }, vec![Sql::Integer(from - if step > 0 { step } else { MCAST_GAP }), Sql::Integer(to)]);
-        params.extend(of.map(Sql::Text));
-        let mut stmt = c.prepare_cached(&format!(
-            "SELECT mac, type, ts, tx_pps, rx_pps FROM mcast_stats{suffix} WHERE ts >= ?1 AND ts <= ?2{one} ORDER BY mac, type, ts"
-        ))?;
-        let rows = stmt
-            .query_map(params_from_iter(params), |r| {
-                let rate = |i: usize| r.get::<_, Option<f64>>(i).map(|v| v.unwrap_or(0.0));
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Ts>(2)?, [rate(3)?, rate(4)?]))
-            })?
-            .collect::<rusqlite::Result<Vec<McastRow>>>()?;
+        let rows = mcast_rows(c, tier, of.as_deref(), from - if step > 0 { step } else { MCAST_GAP }, to)?;
         Ok(mcast_types(&rows, from, to, bucket, step))
     })
     .await?;
@@ -626,6 +616,54 @@ use crate::engine::MCAST_GAP;
 
 /// One AP's multicast sample of one type: (AP, type, time, [tx pps, rx pps]).
 type McastRow = (String, String, Ts, [f64; 2]);
+
+/// The statements [`mcast_rows`] reads a tier of `mcast_stats` with: the APs it
+/// holds, the types it holds of the AP `?1` (each a step through the table's key
+/// per name, as [`bssids_of`] walks the BSSIDs), and the samples of the AP `?3`
+/// and type `?4` from `?1` to `?2`, oldest first.
+fn mcast_sql(suffix: &str) -> [String; 3] {
+    let t = format!("mcast_stats{suffix}");
+    [
+        format!(
+            "WITH RECURSIVE a(mac) AS (
+                SELECT (SELECT MIN(mac) FROM {t})
+                UNION ALL SELECT (SELECT MIN(mac) FROM {t} WHERE mac > a.mac) FROM a WHERE a.mac IS NOT NULL)
+             SELECT mac FROM a WHERE mac IS NOT NULL"
+        ),
+        format!(
+            "WITH RECURSIVE k(type) AS (
+                SELECT (SELECT MIN(type) FROM {t} WHERE mac = ?1)
+                UNION ALL SELECT (SELECT MIN(type) FROM {t} WHERE mac = ?1 AND type > k.type) FROM k WHERE k.type IS NOT NULL)
+             SELECT type FROM k WHERE type IS NOT NULL"
+        ),
+        format!("SELECT ts, tx_pps, rx_pps FROM {t} WHERE mac = ?3 AND type = ?4 AND ts >= ?1 AND ts <= ?2 ORDER BY ts"),
+    ]
+}
+
+/// The multicast samples of a tier from `from` to `to`, of one AP or of all,
+/// ordered by AP, type and time. Each AP's types are named to SQLite, so that it
+/// searches the table's whole key (AP, type, time) and reads the window's rows
+/// only, already in order: asked for an AP alone it steps through every row the
+/// tier keeps of that AP, and for the window alone it sorts what it finds.
+fn mcast_rows(c: &Connection, tier: usize, ap: Option<&str>, from: Ts, to: Ts) -> rusqlite::Result<Vec<McastRow>> {
+    let [aps, types, samples] = mcast_sql(TIERS[tier].suffix);
+    let aps: Vec<String> = match ap {
+        Some(ap) => vec![ap.to_string()],
+        None => c.prepare_cached(&aps)?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?,
+    };
+    let (mut types, mut samples) = (c.prepare_cached(&types)?, c.prepare_cached(&samples)?);
+    let mut rows = Vec::new();
+    for mac in aps {
+        for kind in types.query_map([&mac], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()? {
+            let mut found = samples.query(rusqlite::params![from, to, mac, kind])?;
+            while let Some(r) = found.next()? {
+                let rate = |i: usize| r.get::<_, Option<f64>>(i).map(|v| v.unwrap_or(0.0));
+                rows.push((mac.clone(), kind.clone(), r.get(0)?, [rate(1)?, rate(2)?]));
+            }
+        }
+    }
+    Ok(rows)
+}
 
 /// The bucket times, and per type the packet rates each way per bucket (the
 /// average per AP within the bucket, summed over APs) and the packets over
@@ -1209,6 +1247,32 @@ mod tests {
         let (ts, types) = mcast_types(&rows, 1000, 1600, 300, 300);
         assert_eq!(ts, [1200, 1500]);
         assert_eq!((types["mdns"]["tx_pps"].clone(), types["mdns"]["tx_pkts"].as_f64()), (json!([2.0, 4.0]), Some(200.0 + 600.0 + 400.0)));
+    }
+
+    #[test]
+    fn multicast_samples_are_read_through_the_whole_key() {
+        let t = TestStore::new("mcast-plan");
+        let c = t.db(Db::Metrics);
+        for (tier, suffix) in TIERS.iter().map(|t| t.suffix).enumerate() {
+            // How SQLite finds the rows of the table, in each statement.
+            let searches = |sql: &str, params: &[&str]| -> Vec<String> {
+                let plan: Vec<String> = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap().query_map(params_from_iter(params), |r| r.get(3)).unwrap().map(Result::unwrap).collect();
+                plan.into_iter().filter(|step| step.contains("mcast_stats")).collect()
+            };
+            let (table, [aps, types, samples]) = (format!("mcast_stats{suffix}"), mcast_sql(suffix));
+            assert_eq!(searches(&aps, &[]), [format!("SEARCH {table} USING PRIMARY KEY"), format!("SEARCH {table} USING PRIMARY KEY (mac>?)")]);
+            assert_eq!(searches(&types, &["a"]), [format!("SEARCH {table} USING PRIMARY KEY (mac=?)"), format!("SEARCH {table} USING PRIMARY KEY (mac=? AND type>?)")]);
+            assert_eq!(searches(&samples, &["0", "9", "a", "mdns"]), [format!("SEARCH {table} USING PRIMARY KEY (mac=? AND type=? AND ts>? AND ts<?)")]);
+            // The window's rows of every AP and type, or of one AP, by AP, type and time.
+            for (mac, kind, ts) in [("b", "mdns", 50), ("a", "ssdp", 20), ("a", "mdns", 30), ("a", "mdns", 10), ("b", "", 40), ("a", "mdns", 99), ("b", "arp", 5)] {
+                c.execute(&format!("INSERT INTO {table} (mac, type, ts, tx_pps) VALUES (?1, ?2, ?3, 1.5)"), rusqlite::params![mac, kind, ts]).unwrap();
+            }
+            let read = |ap| mcast_rows(&c, tier, ap, 10, 50).unwrap().into_iter().map(|(mac, kind, ts, rates)| (mac, kind, ts, rates[0] + rates[1])).collect::<Vec<_>>();
+            let row = |mac: &str, kind: &str, ts| (mac.to_string(), kind.to_string(), ts, 1.5);
+            assert_eq!(read(None), [row("a", "mdns", 10), row("a", "mdns", 30), row("a", "ssdp", 20), row("b", "", 40), row("b", "mdns", 50)]);
+            assert_eq!(read(Some("a")), [row("a", "mdns", 10), row("a", "mdns", 30), row("a", "ssdp", 20)]);
+            assert!(read(Some("c")).is_empty());
+        }
     }
 
     #[test]
