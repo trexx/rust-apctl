@@ -10,10 +10,11 @@
 //! the like ([`PASS`], [`PASS_AT`], `--keep`), or when its value is a number or a bare
 //! identifier. Any other value is replaced whole as text people wrote (`text-N`), and
 //! the run lists those fields. Everything under a secret key is a secret, however
-//! deeply nested; host names in URLs are replaced unless `--domain` covers them; object
-//! keys that are identifiers are rewritten like values, and a key that does not look like
-//! a field name is replaced whole: as a secret under a secret key, otherwise as text,
-//! listed like a field off the allow-list.
+//! deeply nested; host names in URLs and in address fields (the syslog server's `ip`)
+//! are replaced unless `--domain` covers them; object keys that are identifiers are
+//! rewritten like values, and a key that does not look like a field name is replaced
+//! whole: as a secret under a secret key, otherwise as text, listed like a field off
+//! the allow-list.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -476,6 +477,7 @@ impl Sanitizer {
         let names = Names::new(parent, key);
         let kept = self.kept_field(&names);
         let secret = self.is_secret_field(&names, under_secret);
+        let address = is_address_field(&names);
         let Names { key: k, last, at } = names;
         if at == "sshd.auth.key.n.value" || at == "x_ssh_keys.key" {
             // The administrator's SSH public keys.
@@ -515,6 +517,7 @@ impl Sanitizer {
         } else if PASS_SET.contains(last.as_str()) || PASS_AT_SET.contains(at.as_str()) {
             self.remember_kept(value);
             let value = self.url_hosts(value);
+            let value = if address { self.address_hosts(&value) } else { value };
             self.scrub(&value)
         } else if !TEXT_SET.contains(last.as_str()) && (self.is_plain(value) || self.kept.contains(&value.to_lowercase())) {
             self.scrub(value)
@@ -576,22 +579,52 @@ impl Sanitizer {
                 Some(c) if !authority.starts_with('[') || authority[..c].ends_with(']') => authority.split_at(c),
                 _ => (authority, ""),
             };
-            let lower = host.to_ascii_lowercase();
-            let covered = |d: &str| lower == d || lower.strip_suffix(d).is_some_and(|sub| sub.ends_with('.'));
-            let harmless = host.is_empty()
-                || host.starts_with('[')
-                || host.parse::<Ipv4Addr>().is_ok()
-                || HARMLESS_HOSTS.contains(&lower.as_str())
-                || HARMLESS_DOMAINS.iter().copied().chain(self.domains.iter().map(String::as_str)).any(covered);
-            if harmless {
-                out.push_str(host);
-            } else {
-                out.push_str(&self.fakes.get(Kind::Domain, &lower, |n| format!("host-{n}.example.net")));
-            }
+            out.push_str(&self.host(host));
             out.push_str(port);
             rest = after;
         }
         out.push_str(rest);
+        out
+    }
+
+    /// A host as it is written out: its fake (`host-N.example.net`), or itself when it
+    /// says nothing about the network (an address, a harmless name) or `--domain` covers
+    /// it, which [`Self::scrub`] then replaces.
+    fn host(&mut self, host: &str) -> String {
+        let lower = host.to_ascii_lowercase();
+        let covered = |d: &str| lower == d || lower.strip_suffix(d).is_some_and(|sub| sub.ends_with('.'));
+        let harmless = host.is_empty()
+            || host.starts_with('[')
+            || host.parse::<Ipv4Addr>().is_ok()
+            || HARMLESS_HOSTS.contains(&lower.as_str())
+            || HARMLESS_DOMAINS.iter().copied().chain(self.domains.iter().map(String::as_str)).any(covered);
+        if harmless { host.to_string() } else { self.fakes.get(Kind::Domain, &lower, |n| format!("host-{n}.example.net")) }
+    }
+
+    /// Replaces the host names in the value of an address field ([`is_address_field`]),
+    /// as [`Self::url_hosts`] replaces a URL's (and after it has: such a field can hold a
+    /// URL too): the syslog server's `ip` may be a name. Each part between commas,
+    /// semicolons and spaces that is a dotted name and nothing [`Self::is_plain`] (an
+    /// address, a number) is one, without its final dot; anything else is left to
+    /// [`Self::scrub`].
+    fn address_hosts(&mut self, value: &str) -> String {
+        let mut out = String::with_capacity(value.len());
+        let mut rest = value;
+        while !rest.is_empty() {
+            let separator = |c: char| matches!(c, ',' | ';') || c.is_whitespace();
+            let (part, tail) = rest.split_at(rest.find(separator).unwrap_or(rest.len()));
+            if !self.is_plain(part) && is_dotted_name(part) {
+                // The name is learned without the root's dot, as it is written elsewhere.
+                let name = part.strip_suffix('.').unwrap_or(part);
+                out.push_str(&self.host(name));
+                out.push_str(&part[name.len()..]);
+            } else {
+                out.push_str(part);
+            }
+            let (separator, after) = tail.split_at(tail.chars().next().map_or(0, char::len_utf8));
+            out.push_str(separator);
+            rest = after;
+        }
         out
     }
 
@@ -786,6 +819,22 @@ impl LeakCheck {
         }
         Ok(())
     }
+}
+
+/// Whether an allow-listed field holds an address, where a host name can stand instead:
+/// `ip` and the `*_ip` keys, `nameserver`, and the DNS server keys (`primary_dns_server`,
+/// `dns_assistance_servers`, a config's `dns_bypass.servers`).
+fn is_address_field(names: &Names) -> bool {
+    let last = names.last.as_str();
+    last == "ip" || last.ends_with("_ip") || last == "nameserver" || (last.contains("dns") && last.contains("server")) || names.at.ends_with("dns_bypass.servers")
+}
+
+/// Whether `s` is a dotted host name and no number: two or more labels of letters,
+/// digits, `-` and `_` (one final dot aside), the last one not all digits.
+fn is_dotted_name(s: &str) -> bool {
+    let s = s.strip_suffix('.').unwrap_or(s);
+    let label = |l: &str| !l.is_empty() && l.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'));
+    s.contains('.') && s.split('.').all(label) && s.rsplit('.').next().is_some_and(|last| !last.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// A key holding a secret. A bare `key` field names a settings document (`"key":
@@ -1296,6 +1345,46 @@ mod tests {
         let out = s.json(&json!({ "last_error_str": "Smith family router", "new_words": "Smith family router", "mode": "auto", "new_mode": "auto" }));
         assert_eq!((&out["new_words"], &out["new_mode"]), (&json!("text-1"), &json!("auto")));
         assert!(s.check_clean(&out.to_string(), "fail closed").is_err());
+    }
+
+    /// The syslog server's `ip` may be a host name (the official controller takes any
+    /// string there): in an address field a dotted name gets a URL host's fake, in the
+    /// settings as in the pushed config, and is looked for afterwards.
+    #[test]
+    fn a_host_name_in_an_address_field_is_replaced_like_a_url_host() {
+        let mut s = Sanitizer::new(vec!["home.example.org".into()], Vec::new());
+        let v = json!({
+            "setting": [{ "key": "rsyslogd", "ip": "Logs.smith.lan", "netconsole_host": "logs.smith.lan", "port": "514" }, { "key": "other", "ip": "tcp://logs.smith.lan:514" }],
+            "system_cfg": "syslog.remote.ip=logs.smith.lan\nsyslog.remote.port=514\nresolv.nameserver.1.ip=dns.smith.lan.\nwireless.1.dns_bypass.servers=192.168.1.1,resolver.isp.example.de 9.9.9.9\n",
+            "gateway_ip": "192.168.1.1", "inform_ip": "unifi.home.example.org", "ip": "81.2.69.160", "primary_dns_server": "ns.smith.lan", "dns_assistance_servers": ["192.168.1.2", "ns.smith.lan", "fd00::1"],
+            "group_ip": "syslog.example.net", "nameserver": "localhost.localdomain", "netmask": "255.255.255.0", "version": "8.8.11.smith", "model": "U6M",
+        });
+        let out = s.json(&v);
+        // host-1 is the --domain.
+        assert_eq!((&out["setting"][0]["ip"], &out["setting"][1]["ip"]), (&json!("host-2.example.net"), &json!("tcp://host-2.example.net:514")), "also inside a URL");
+        assert_eq!(out["system_cfg"], "syslog.remote.ip=host-2.example.net\nsyslog.remote.port=514\nresolv.nameserver.1.ip=host-3.example.net.\nwireless.1.dns_bypass.servers=192.168.1.1,host-4.example.net 192.0.2.1\n");
+        assert_eq!((&out["gateway_ip"], &out["ip"], &out["netmask"]), (&json!("192.168.1.1"), &json!("192.0.2.2"), &json!("255.255.255.0")), "addresses as before");
+        assert_eq!(out["inform_ip"], "unifi.example.net", "--domain covers it");
+        assert_eq!((&out["primary_dns_server"], &out["dns_assistance_servers"]), (&json!("host-5.example.net"), &json!(["192.168.1.2", "host-5.example.net", "2001:db8::1"])));
+        assert_eq!((&out["group_ip"], &out["nameserver"]), (&json!("syslog.example.net"), &json!("host-6.example.net")), "only a harmless host stays");
+        assert_eq!((&out["version"], &out["model"]), (&json!("8.8.11.smith"), &json!("U6M")), "only address fields");
+        s.check_clean(&out.to_string(), "test").unwrap();
+        for leak in ["to logs.smith.lan", "LOGS.SMITH.LAN", "ip=resolver.isp.example.de"] {
+            assert!(s.check_clean(leak, "leak").is_err(), "{leak}");
+        }
+        assert_eq!(s.scrub("cannot reach logs.smith.lan"), "cannot reach host-2.example.net", "learned: replaced wherever it shows up");
+        // A URL in an address field: its host is replaced and looked for, in the settings as in a config.
+        let out = s.json(&json!({ "ip": "udp://only.smith.lan:514", "system_cfg": "syslog.remote.ip=tcp://Only.smith.lan:514\n" }));
+        assert_eq!((&out["ip"], &out["system_cfg"]), (&json!("udp://host-7.example.net:514"), &json!("syslog.remote.ip=tcp://host-7.example.net:514\n")));
+        assert!(s.check_clean("on only.smith.lan", "leak").is_err());
+        // A name written with the root's dot is learned without it.
+        assert!(s.check_clean("ask dns.smith.lan now", "leak").is_err());
+        assert_eq!(s.scrub("ask dns.smith.lan now"), "ask host-3.example.net now");
+        let names = [("a.b", true), ("ns.smith.lan.", true), ("müller.example", true), ("x_1.y-2", true), ("1.2.3.4", false), ("8.8.11", false)];
+        let no_names = [("host", false), ("a..b", false), (".a", false), ("a.b/24", false), ("a b.c", false), ("tcp://a.b", false), ("a.b:514", false), ("", false)];
+        for (name, dotted) in names.into_iter().chain(no_names) {
+            assert_eq!(is_dotted_name(name), dotted, "{name}");
+        }
     }
 
     #[test]

@@ -3,10 +3,14 @@
 //!
 //! The output follows the official UniFi Network Application (10.6.x) line for line,
 //! including key order, section comments and duplicate keys, so a rendered config can be
-//! compared byte for byte with a captured one. The one deliberate exception: for an AP
+//! compared byte for byte with a captured one. The deliberate exceptions: for an AP
 //! without the schedule invert capability, a blackout running to the end of the day
 //! makes the official write that day's last on-time line twice; it is written once here
-//! (`wlan::schedule`).
+//! (`wlan::schedule`). With speed limits on, a radio's top speed (`qos.if.K.devspeed` and
+//! the `minspeed` of an unlimited direction) is estimated from its streams and an
+//! Ethernet port's is taken as 1000, where the official reads both from its model table
+//! (`system::radio_max_mbps`, `system::qos`). And a time server whose name is not ASCII
+//! is left out (`system::is_domain_name`).
 //!
 //! The input is a snapshot of the official controller's settings (the shape of
 //! `informdump import`, with the collections in [`COLLECTIONS`]) plus the AP's latest
@@ -37,7 +41,7 @@ pub mod tz;
 
 pub use json::{as_int, bool_of, flag, int_of, oid, override_of};
 pub use net::ssid_vlan;
-pub use system::{MDNS_SERVICES, is_dfs_channel, is_domain_name, is_ntp_server, ssid_usergroup, usergroup_limits};
+pub use system::{MDNS_SERVICES, airtime_fairness, is_dfs_channel, is_domain_name, is_ntp_server, ssid_usergroup, usergroup_limits};
 pub use wlan::{Security, blacklisted_channels, capable_width, configured_width, has_hard_noise_floor, is_owe, network_vlan, radio_ai_na_dfs, radio_off, radio_width, wlan_bands, wpa_mode};
 mod wlan;
 
@@ -111,7 +115,7 @@ pub struct Input<'a> {
 /// `radio_table`; `table.field` is that field of each of a table's rows). Whatever
 /// imports device documents must keep at least these.
 pub const DEVICE_KEYS: &[&str] = &[
-    "mac", "site_id", "type", "name", "disabled", "radio_table", "inform_url", "migrate_inform_url", "x_authkey",
+    "mac", "site_id", "type", "name", "model", "disabled", "radio_table", "inform_url", "migrate_inform_url", "x_authkey",
     "syslog_key", "config_network", "mgmt_network_id", "led_override", "led_override_color", "led_override_color_brightness",
     "outdoor_mode_override", "bandsteering_mode", "atf_enabled", "green_ap_enabled", "resetbtn_enabled", "jumboframe_enabled",
     "switch_vlan_enabled", "ethernet_table", "port_overrides", "snmp_location", "snmp_contact", "mesh_uplink_1", "mesh_uplink_2",
@@ -124,15 +128,17 @@ pub const DEVICE_KEYS: &[&str] = &[
 ];
 
 /// The top-level inform fields a render reads: the capability bits ([`Caps`]; until the
-/// first inform they come from the device document), `has_eth1` (net.rs), `inform_ip`
-/// and `uplink` (system.rs). [`INFORM_TABLE_KEYS`] lists what it reads from the tables.
-pub const INFORM_KEYS: &[&str] = &["fw_caps", "fw2_caps", "fw3_caps", "wifi_caps", "wifi_caps2", "hw_caps", "has_eth1", "inform_ip", "uplink"];
+/// first inform they come from the device document), `has_eth1` (net.rs) and `inform_ip`
+/// (system.rs). `uplink` is compared too, though no render reads it. [`INFORM_TABLE_KEYS`]
+/// lists what it reads from the tables.
+const INFORM_KEYS: &[&str] = &["fw_caps", "fw2_caps", "fw3_caps", "wifi_caps", "wifi_caps2", "hw_caps", "has_eth1", "inform_ip", "uplink"];
 
 /// The inform tables a render reads, each with the one field it reads from their rows:
-/// the VAP names (net.rs) and the port interface names (system.rs).
-pub const INFORM_TABLE_KEYS: &[(&str, &str)] = &[("vap_table", "name"), ("port_table", "ifname")];
+/// the VAP names (net.rs).
+const INFORM_TABLE_KEYS: &[(&str, &str)] = &[("vap_table", "name")];
 
-/// The parts of an inform a render reads ([`INFORM_KEYS`], [`INFORM_TABLE_KEYS`]).
+/// The parts of an inform a render reads: the capability bits, `has_eth1`, `inform_ip`
+/// and the VAP names (with `uplink`, which none reads).
 /// Informs that agree on these render the same config from the same settings, so the
 /// rest (counters, uptime, clients) need not cause a new render. Raw values are
 /// compared, which is stricter than what a render makes of them.
@@ -572,6 +578,40 @@ impl<'a> Ctx<'a> {
     }
 }
 
+/// A made-up site for the unit tests of what no capture has: one AP, in the site's
+/// default AP group.
+#[cfg(test)]
+pub(crate) mod sample {
+    use serde_json::{Value, json};
+
+    use crate::{Controller, Ctx, Input, system};
+
+    pub const MAC: &str = "02:00:00:00:00:01";
+
+    /// The site's settings with `wlans` on the AP, whose document is `device` plus what
+    /// it leaves out of its MAC, site, type and radios (`wifi0` on 2.4 GHz, `wifi1` on
+    /// 5 GHz).
+    pub fn state(device: Value, wlans: Vec<Value>) -> Value {
+        let mut device = device;
+        let radios = json!([{ "name": "wifi0", "radio": "ng" }, { "name": "wifi1", "radio": "na" }]);
+        for (key, value) in [("mac", json!(MAC)), ("site_id", json!("s")), ("type", json!("uap")), ("radio_table", radios)] {
+            device.as_object_mut().unwrap().entry(key).or_insert(value);
+        }
+        let wlans: Vec<Value> = wlans.into_iter().map(|mut w| { w["ap_group_ids"] = json!(["g"]); w }).collect();
+        json!({
+            "sites": [{ "_id": "s" }], "devices": [device], "wlanconf": wlans, "apgroup": [{ "_id": "g", "attr_hidden_id": "default" }],
+            "setting": [{ "key": "mgmt", "x_ssh_md5passwd": "hash", "x_ssh_sha512passwd": "hash" }],
+        })
+    }
+
+    /// The lines of the `system_cfg` the AP is sent.
+    pub fn system_cfg(state: &Value, inform: Option<&Value>) -> Vec<String> {
+        let controller = Controller::default();
+        let ctx = Ctx::new(&Input { state, device_mac: MAC, inform, cfgversion: "1", controller: &controller }).unwrap();
+        system::render(&ctx).unwrap().0.lines().map(str::to_string).collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -732,7 +772,9 @@ mod tests {
                 read.extend(statement.split('"').skip(1).step_by(2));
             }
         }
-        assert!(read.len() > 10, "the patterns still find the reads: {read:?}");
+        for key in ["inform_ip", "has_eth1", "vap_table", "name"] {
+            assert!(read.contains(&key), "the patterns still find the read of {key}: {read:?}");
+        }
         for key in read {
             assert!(known(key), "`{key}` is read from the inform but missing from INFORM_KEYS / INFORM_TABLE_KEYS");
         }

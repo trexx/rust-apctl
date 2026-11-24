@@ -16,8 +16,8 @@ pub fn source(collection: &str) -> &str {
     }
 }
 
-/// Device fields kept besides the ones rendering reads ([`apcfg::DEVICE_KEYS`]). The
-/// controller reads: the model (shown), the address (which AP an SSH host key belongs
+/// Device fields kept besides the ones rendering reads ([`apcfg::DEVICE_KEYS`], the
+/// model among them). The controller reads: the address (which AP an SSH host key belongs
 /// to), whether the AP pins AES-GCM, the fingerprint of its SSH host key
 /// (`SHA256:<base64>`, a public key's), which adopting it over SSH checks, `cfgversion`
 /// (the config version the other controller expected, which the dry run compares with
@@ -25,7 +25,7 @@ pub fn source(collection: &str) -> &str {
 /// `adopted` are read by nothing, but apctl writes them into the records of the APs it
 /// adopts, so an imported record has the same fields. The rest (stats caches, SSH
 /// credentials, `x_fingerprint`) is left out.
-const DEVICE_FIELDS: &[&str] = &["model", "version", "serial", "ip", "adopted", "x_aes_gcm", "x_ssh_hostkey_fingerprint", "cfgversion", "wlangroup_id_na", "wlangroup_id_ng"];
+const DEVICE_FIELDS: &[&str] = &["version", "serial", "ip", "adopted", "x_aes_gcm", "x_ssh_hostkey_fingerprint", "cfgversion", "wlangroup_id_na", "wlangroup_id_ng"];
 
 /// Client fields kept besides the ones rendering reads ([`apcfg::CLIENT_KEYS`]): the
 /// names and notes people gave their devices (an import into apctl takes them as the

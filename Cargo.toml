@@ -30,7 +30,7 @@ inform = { version = "0.1.0", path = "crates/inform" }
 memchr = "2.8.3"
 mongodb = "2.8"
 pcap-parser = "0.17.0"
-regex = "1.13.1"
+regex = { version = "1.13.1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
 serde = "1.0.229"
 serde_json = "1.0.154"
 snap = "1.1.2"
