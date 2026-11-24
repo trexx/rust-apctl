@@ -572,6 +572,37 @@ impl<'a> Ctx<'a> {
     }
 }
 
+/// A made-up site for the unit tests of what no capture has: one AP, in the site's default AP group.
+#[cfg(test)]
+pub(crate) mod sample {
+    use serde_json::{Value, json};
+
+    use crate::{Controller, Ctx, Input, system};
+
+    pub const MAC: &str = "02:00:00:00:00:01";
+
+    /// The site's settings with `wlans` on the AP, whose document is `device` plus what it leaves out of its MAC, site,
+    /// type and radios (`wifi0` on 2.4 GHz, `wifi1` on 5 GHz).
+    pub fn state(device: Value, wlans: Vec<Value>) -> Value {
+        let mut device = device;
+        for (key, value) in [("mac", json!(MAC)), ("site_id", json!("s")), ("type", json!("uap")), ("radio_table", json!([{ "name": "wifi0", "radio": "ng" }, { "name": "wifi1", "radio": "na" }]))] {
+            device.as_object_mut().unwrap().entry(key).or_insert(value);
+        }
+        let wlans: Vec<Value> = wlans.into_iter().map(|mut w| { w["ap_group_ids"] = json!(["g"]); w }).collect();
+        json!({
+            "sites": [{ "_id": "s" }], "devices": [device], "wlanconf": wlans, "apgroup": [{ "_id": "g", "attr_hidden_id": "default" }],
+            "setting": [{ "key": "mgmt", "x_ssh_md5passwd": "hash", "x_ssh_sha512passwd": "hash" }],
+        })
+    }
+
+    /// The lines of the `system_cfg` the AP is sent.
+    pub fn system_cfg(state: &Value, inform: Option<&Value>) -> Vec<String> {
+        let controller = Controller::default();
+        let ctx = Ctx::new(&Input { state, device_mac: MAC, inform, cfgversion: "1", controller: &controller }).unwrap();
+        system::render(&ctx).unwrap().0.lines().map(str::to_string).collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
