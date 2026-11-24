@@ -390,8 +390,10 @@ fn open_ro(path: &Path) -> Result<Connection> {
 /// Columns added to config tables after their first release.
 const CONFIG_COLUMNS: [(&str, &str, &str); 2] = [("connections", "detail", "TEXT"), ("devices", "offline", "INTEGER NOT NULL DEFAULT 0")];
 
-fn migrate(dir: &Path) -> Result<()> {
-    let config = open_rw(&dir.join(Db::Config.file()))?;
+/// Brings a config.db's tables, indexes and columns up to date: the live one's at
+/// every start, and a settings-only backup's before a restore copies the current
+/// history into it (see `backup::keep_history`).
+pub fn update_config_schema(config: &Connection) -> Result<()> {
     config.execute_batch(CONFIG_SCHEMA)?;
     for (table, col, ty) in CONFIG_COLUMNS {
         let has: bool = config.query_row(&format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = ?1"), [col], |r| r.get::<_, i64>(0))? > 0;
@@ -399,6 +401,12 @@ fn migrate(dir: &Path) -> Result<()> {
             config.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} {ty}"))?;
         }
     }
+    Ok(())
+}
+
+fn migrate(dir: &Path) -> Result<()> {
+    let config = open_rw(&dir.join(Db::Config.file()))?;
+    update_config_schema(&config)?;
     // Upgrade events carry no firmware link (a custom one may hold a credential, and the
     // event log is open to read-only users): it goes from those stored before.
     config.execute(

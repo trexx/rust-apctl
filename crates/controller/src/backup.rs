@@ -445,9 +445,7 @@ fn built(name: &str, src: &Path, dst: &Path, t: Ts, take: impl Fn(&str) -> Take)
     // every attached database's).
     let mut c = Connection::open(dst)?;
     c.execute_batch("PRAGMA main.journal_mode=OFF; PRAGMA main.synchronous=OFF; PRAGMA temp_store=MEMORY; PRAGMA busy_timeout=10000;")?;
-    // Read only, through a URI: `?` and `#` in the path are escaped.
-    let path = src.to_string_lossy().replace('%', "%25").replace('?', "%3f").replace('#', "%23");
-    c.execute("ATTACH DATABASE ?1 AS live", [format!("file:{path}?mode=ro")]).with_context(|| format!("opening {}", src.display()))?;
+    c.execute("ATTACH DATABASE ?1 AS live", [read_only_uri(src)]).with_context(|| format!("opening {}", src.display()))?;
     // One transaction: one consistent read of the live database.
     let tx = c.transaction()?;
     // The tables and their indexes as stored, then the rows, then the rest (a
@@ -780,7 +778,11 @@ fn valid_id(id: &str) -> bool {
 /// Applies a staged restore, if any, before the databases are opened: saves
 /// the databases it replaces as a pre-restore backup, then swaps the staged
 /// files in. A settings-only backup leaves the current statistics and logs
-/// in place (and out of the pre-restore backup).
+/// in place (and out of the pre-restore backup), and what the config.db it
+/// replaces holds besides the settings is kept too: its history (events,
+/// connections, neighbours, scans, dry runs), the clients without a name and
+/// the alerts no longer open are copied into the staged file first (see
+/// [`keep_history`]).
 ///
 /// A restore that fails before any file has left staging is logged and set
 /// aside (`pending.failed`, shown on the backups page) and apctl starts with
@@ -889,6 +891,11 @@ fn apply(b: &Backups, id: &str, under_way: &mut bool) -> Result<()> {
             tracing::info!("saved the state before the restore as {}", pre.name);
             prune(b, Kind::PreRestore, KEEP_PRE_RESTORE);
         }
+        // Before the restore has begun: if this fails, nothing has left staging
+        // and the current data is as it was.
+        if settings_only(&manifest) && replaced.contains(&"config.db") {
+            keep_history(&staged.join("config.db"), &b.data_dir.join("config.db")).context("keeping the current history through a settings-only restore")?;
+        }
         write_synced(&started, b"")?;
         sync_dir(&staged)?;
     }
@@ -921,6 +928,63 @@ fn apply(b: &Backups, id: &str, under_way: &mut bool) -> Result<()> {
         File::open(b.data_dir.join(n))?.sync_all()?;
     }
     sync_dir(&b.data_dir)
+}
+
+/// Whether a backup holds the settings alone: config.db, without its history.
+fn settings_only(m: &Manifest) -> bool {
+    m.days == 0 && m.files.keys().eq(["config.db"])
+}
+
+/// config.db's tables that a settings-only restore fills from the database it
+/// replaces: its history, and the two that a backup without history holds only in
+/// part (the clients with a name, the alerts still open).
+fn kept_tables() -> impl Iterator<Item = &'static str> {
+    store::CONFIG_HISTORY.iter().map(|h| h.table).chain(["clients", "alerts"])
+}
+
+/// Copies into a settings-only backup's staged config.db what it left out and the
+/// config.db it replaces (`live`) holds: the history tables' rows, and the
+/// clients and alerts it does not have. The restore then puts the settings back
+/// and keeps the event log, the connection history, the neighbours and the
+/// clients as they are; a row the backup does hold (a named client, an alert open
+/// when it was made) stays the backup's.
+///
+/// One transaction on the staged file, synced when it commits; `live` is only
+/// read. Rows are told apart by their keys, so a copy cut off after its commit
+/// (before the restore is marked as begun) can be made again.
+fn keep_history(staged: &Path, live: &Path) -> Result<()> {
+    let mut c = Connection::open_with_flags(staged, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI)
+        .with_context(|| format!("opening {}", staged.display()))?;
+    // EXTRA: the journal's removal at the commit is synced too.
+    c.execute_batch("PRAGMA synchronous=EXTRA; PRAGMA temp_store=MEMORY; PRAGMA busy_timeout=10000;")?;
+    c.execute("ATTACH DATABASE ?1 AS live", [read_only_uri(live)]).with_context(|| format!("opening {}", live.display()))?;
+    let tx = c.transaction()?;
+    // A backup made by an older apctl may lack a table or a column added since.
+    store::update_config_schema(&tx)?;
+    for table in kept_tables() {
+        // By name: a column added to an older database comes last in it, and the
+        // replaced one (brought up to date by the apctl that ran last) may lack one.
+        let columns = |db: &str| -> Result<Vec<String>> {
+            Ok(tx.prepare("SELECT name FROM pragma_table_info(?1, ?2)")?.query_map([table, db], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+        };
+        let (ours, theirs) = (columns("main")?, columns("live")?);
+        let shared: Vec<String> = ours.iter().filter(|c| theirs.contains(c)).map(|c| format!("\"{c}\"")).collect();
+        // Not in the replaced database: nothing of it to keep.
+        if shared.is_empty() {
+            continue;
+        }
+        let columns = shared.join(", ");
+        tx.execute(&format!("INSERT OR IGNORE INTO main.\"{table}\" ({columns}) SELECT {columns} FROM live.\"{table}\""), []).with_context(|| format!("copying {table}"))?;
+    }
+    tx.commit()?;
+    c.execute_batch("DETACH DATABASE live;")?;
+    Ok(())
+}
+
+/// A database file as a URI that opens it read only (`?` and `#` in the path are escaped).
+fn read_only_uri(path: &Path) -> String {
+    let path = path.to_string_lossy().replace('%', "%25").replace('?', "%3f").replace('#', "%23");
+    format!("file:{path}?mode=ro")
 }
 
 /// In the backups directory, when the newest automatic backup was made (seconds
@@ -1775,6 +1839,155 @@ mod tests {
         assert_eq!(saved.files.keys().collect::<Vec<_>>(), ["config.db"], "only what the restore replaced");
         assert_eq!(count(&out.join("config.db"), "SELECT COUNT(*) FROM events"), 2, "with all of its history");
         assert_eq!(count(&out.join("config.db"), "SELECT COUNT(*) FROM client_aliases"), 0, "as it was before the restore");
+    }
+
+    /// A data directory as [`data`] makes it, with settings and a row in every history table;
+    /// a settings-only backup of it; then a day's changes: new settings, more history, a client
+    /// renamed and a new one, the open alert resolved and another raised. The backup is staged
+    /// and marked to be restored.
+    fn settings_only_restore(name: &str) -> (TestDir, Backups, String) {
+        let src = data(name);
+        let c = Connection::open(src.join("config.db")).unwrap();
+        c.execute_batch(
+            "INSERT INTO controller_state (id, json, imported_at) VALUES (1, '{\"as\": \"backed up\"}', 1);
+             INSERT INTO connections (ts, ap_mac, client_mac, event_type, detail) VALUES (10, 'ap', 'aa:aa:aa:aa:aa:01', 'success', '{\"a\": 1}');
+             INSERT INTO neighbors (bssid, ap_mac, first_seen, last_seen) VALUES ('n1', 'ap', 10, 10);
+             INSERT INTO spectrum (ap_mac, radio, channel, ts) VALUES ('ap', 'na', 36, 10);
+             INSERT INTO dryrun_results (ts, mac, matches, comparison) VALUES (10, 'ap', 1, '{}');",
+        )
+        .unwrap();
+        let b = Backups::new(src.to_path_buf(), None);
+        let m = create(&b, &src, Kind::Manual, 0).unwrap();
+        c.execute_batch(
+            "UPDATE controller_state SET json = '{\"as\": \"changed since\"}';
+             DELETE FROM client_aliases;
+             INSERT INTO events (ts, kind, data) VALUES (20, 'later', '{}');
+             INSERT INTO connections (ts, ap_mac, client_mac, event_type) VALUES (20, 'ap', 'aa:aa:aa:aa:aa:04', 'failure');
+             INSERT INTO neighbors (bssid, ap_mac, first_seen, last_seen) VALUES ('n2', 'ap', 20, 20);
+             INSERT INTO clients (mac, hostname, last_seen) VALUES ('aa:aa:aa:aa:aa:04', 'later', 20);
+             UPDATE clients SET hostname = 'renamed since' WHERE mac = 'aa:aa:aa:aa:aa:02';
+             UPDATE alerts SET resolved_ts = 20 WHERE id = 'open';
+             INSERT INTO alerts (id, ts, key, category, severity, entity, title, message, tag) VALUES ('later', 20, 'k4', 'c', 'warning', 'e', 't', 'm', 'g');",
+        )
+        .unwrap();
+        drop(c);
+        let (id, _) = stage(&b, &b.dir().join(&m.name)).unwrap();
+        fs::write(b.staging().join("pending"), &id).unwrap();
+        (src, b, id)
+    }
+
+    /// Every row of what a settings-only restore keeps, table by table, each row as text.
+    fn kept(config: &Path) -> Vec<(&'static str, Vec<String>)> {
+        let c = Connection::open(config).unwrap();
+        let rows = |table: &'static str| {
+            let n: usize = c.prepare(&format!("SELECT * FROM {table}")).unwrap().column_count();
+            let all = (0..n).map(|i| format!("quote(c{i})")).collect::<Vec<_>>().join(" || ',' || ");
+            let named = (0..n).map(|i| format!("c{i}")).collect::<Vec<_>>().join(", ");
+            let sql = format!("WITH t({named}) AS (SELECT * FROM {table}) SELECT {all} FROM t ORDER BY 1");
+            (table, c.prepare(&sql).unwrap().query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<Vec<String>>>().unwrap())
+        };
+        kept_tables().map(rows).collect()
+    }
+
+    #[test]
+    fn a_settings_only_restore_keeps_the_history_the_backup_left_out() {
+        let (src, b, id) = settings_only_restore("keep-history");
+        let config = src.join("config.db");
+        let before = kept(&config);
+        assert_eq!(before.iter().map(|(t, rows)| (*t, rows.len())).collect::<Vec<_>>(), [("events", 3), ("connections", 2), ("neighbors", 2), ("spectrum", 1), ("dryrun_results", 1), ("clients", 4), ("alerts", 4)]);
+        let staged = kept(&b.staging().join(&id).join("config.db"));
+        assert_eq!(staged.iter().map(|(_, rows)| rows.len()).collect::<Vec<_>>(), [0, 0, 0, 0, 0, 1, 1], "the backup: no history, the named client and the open alert");
+        apply_pending(&b);
+        assert_eq!(marked(&b), (false, false));
+        assert!(!b.staging().join(&id).exists(), "the staged files are removed");
+        schema(&config);
+        // The settings are the backup's.
+        let text = |sql: &str| Connection::open(&config).unwrap().query_row(sql, [], |r| r.get::<_, String>(0)).unwrap();
+        assert_eq!(text("SELECT json FROM controller_state"), "{\"as\": \"backed up\"}");
+        assert_eq!(text("SELECT alias FROM client_aliases"), "Printer");
+        // The rest is as it was: the event log, the connections (ids and all), the neighbours,
+        // the scans, the dry runs, the clients without a name and the alerts not open then.
+        let after = kept(&config);
+        for ((table, was), (_, is)) in before.iter().zip(&after) {
+            match *table {
+                // What the backup held is the backup's: the named client, and the alert as open as it was.
+                "clients" => assert_eq!(is.iter().filter(|row| !was.contains(row)).collect::<Vec<_>>(), [&staged[5].1[0]], "{is:?}"),
+                "alerts" => assert_eq!(is.iter().filter(|row| !was.contains(row)).collect::<Vec<_>>(), [&staged[6].1[0]], "{is:?}"),
+                _ => assert_eq!(is, was, "{table}"),
+            }
+            assert_eq!(is.len(), was.len(), "{table}");
+        }
+        assert_eq!(count(&config, "SELECT COUNT(*) FROM sessions"), 0, "a restore ends every session, as before");
+        // What it replaced is saved whole, as before.
+        let pre = list(&b).into_iter().find(|x| x.kind == Kind::PreRestore).unwrap();
+        let out = dir("keep-history-pre");
+        unpack(&b.dir().join(&pre.name), None, &out).unwrap();
+        assert_eq!(kept(&out.join("config.db")), before);
+        assert_eq!(count(&out.join("config.db"), "SELECT COUNT(*) FROM controller_state WHERE json LIKE '%changed since%'"), 1);
+    }
+
+    #[test]
+    fn history_is_kept_once_however_often_it_is_copied_and_whatever_made_the_backup() {
+        let (src, b, id) = settings_only_restore("keep-twice");
+        let (staged, live) = (b.staging().join(&id).join("config.db"), src.join("config.db"));
+        // A backup from an apctl that had neither the alerts nor a connection's detail yet,
+        // and a replaced database whose spectrum table is gone.
+        let before = kept(&live);
+        Connection::open(&staged).unwrap().execute_batch("DROP TABLE alerts; ALTER TABLE connections DROP COLUMN detail;").unwrap();
+        Connection::open(&live).unwrap().execute_batch("DROP TABLE spectrum;").unwrap();
+        keep_history(&staged, &live).unwrap();
+        let once = kept(&staged);
+        // Cut off after its commit, it is made again at the next start.
+        keep_history(&staged, &live).unwrap();
+        assert_eq!(kept(&staged), once);
+        schema(&staged);
+        assert!(!staged.with_file_name("config.db-journal").exists());
+        let rows = |all: &[(&str, Vec<String>)], table: &str| all.iter().find(|(t, _)| *t == table).unwrap().1.clone();
+        for table in ["events", "connections", "neighbors", "dryrun_results", "alerts"] {
+            assert_eq!(rows(&once, table), rows(&before, table), "{table}");
+        }
+        assert_eq!((rows(&once, "spectrum").len(), rows(&once, "clients").len()), (0, 4));
+        assert_eq!(count(&staged, "SELECT COUNT(*) FROM connections WHERE detail = '{\"a\": 1}'"), 1, "by name, into the column made for it");
+    }
+
+    #[test]
+    fn the_replaced_database_is_read_with_the_journal_a_crash_left_beside_it() {
+        let (src, b, id) = settings_only_restore("keep-wal");
+        // Rows only in the write-ahead log, and the files as a crash would leave them: no -shm.
+        let crashed = dir("keep-wal-crashed");
+        {
+            let c = Connection::open(src.join("config.db")).unwrap();
+            c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; INSERT INTO events (ts, kind, data) VALUES (30, 'in the log', '{}');").unwrap();
+            for n in ["config.db", "config.db-wal"] {
+                fs::copy(src.join(n), crashed.join(n)).unwrap();
+            }
+            assert!(fs::metadata(crashed.join("config.db-wal")).unwrap().len() > 0);
+        }
+        let staged = b.staging().join(&id).join("config.db");
+        keep_history(&staged, &crashed.join("config.db")).unwrap();
+        assert_eq!(count(&staged, "SELECT COUNT(*) FROM events WHERE kind = 'in the log'"), 1);
+        assert_eq!(count(&staged, "SELECT COUNT(*) FROM events"), 4);
+    }
+
+    #[test]
+    fn a_settings_only_restore_whose_history_cannot_be_kept_is_set_aside() {
+        let (src, b, id) = settings_only_restore("keep-fails");
+        let config = src.join("config.db");
+        let before = kept(&config);
+        // The staged file is no database any more (it was checked when it was staged).
+        let staged = b.staging().join(&id).join("config.db");
+        fs::write(&staged, vec![7u8; 8192]).unwrap();
+        apply_pending(&b);
+        assert_eq!(marked(&b), (false, true), "set aside, as a restore that cannot begin");
+        let why = fs::read_to_string(b.staging().join("pending.failed")).unwrap();
+        assert!(why.starts_with("keeping the current history through a settings-only restore"), "{why}");
+        assert!(staged.exists() && !b.staging().join(&id).join("started").exists(), "nothing has left staging, and it is not begun");
+        // The current data is as it was, settings and all.
+        schema(&config);
+        assert_eq!(kept(&config), before);
+        assert_eq!(count(&config, "SELECT COUNT(*) FROM controller_state WHERE json LIKE '%changed since%'"), 1);
+        assert_eq!(aliases(&src), 0);
+        assert!(DATABASES.iter().all(|n| !src.join(format!("{n}.restoring")).exists()));
     }
 
     #[test]
