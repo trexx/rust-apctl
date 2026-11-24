@@ -613,6 +613,12 @@ impl Writer {
         self.health.behind(mono_ms())
     }
 
+    /// As the writer thread ending raises it.
+    #[cfg(test)]
+    pub(crate) fn mark_stopped(&self) {
+        self.health.stopped.store(true, Ordering::Relaxed);
+    }
+
     /// As the writer thread taking `n` writes off its queue would lower the backlog.
     #[cfg(test)]
     pub(crate) fn taken(&self, n: usize) {

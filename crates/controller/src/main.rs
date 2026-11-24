@@ -204,7 +204,8 @@ async fn main() -> Result<()> {
     }
 }
 
-/// Runs the controller until a signal or a requested exit (`api::Exit`); returns the exit status.
+/// Runs the controller until a signal, a requested exit (`api::Exit`) or the end of
+/// its engine or writer thread ([`core_stopped`]); returns the exit status.
 async fn serve(args: ServeArgs) -> Result<u8> {
     args.check()?;
     let ServeArgs {
@@ -390,6 +391,10 @@ async fn serve(args: ServeArgs) -> Result<u8> {
         tokio::select! {
             () = shutdown() => {}
             status = state.exit.requested() => tracing::info!("exiting with status {status}"),
+            what = core_stopped(&drain, &writer) => {
+                tracing::error!("{what} has stopped, so nothing more is processed or stored: exiting with status {EXIT_CORE_STOPPED}, to be started again");
+                state.exit.request(EXIT_CORE_STOPPED);
+            }
         }
         let _ = stop.send(());
         tokio::time::sleep(SHUTDOWN_GRACE).await;
@@ -466,6 +471,32 @@ impl Drain {
             let left = self.queue.max_capacity() - self.queue.capacity();
             tracing::warn!("the engine did not get through its queue before exit: {left} input(s) not handled");
         }
+    }
+}
+
+/// The exit status when the engine or the writer thread ended by itself (sysexits'
+/// EX_SOFTWARE): a failure, so that a restart policy starts apctl again.
+const EXIT_CORE_STOPPED: u8 = 70;
+
+/// Resolves once the engine thread or the writer thread has ended, with which: a
+/// panic (the engine's also after one under the live view's lock, which poisons
+/// it), or databases the writer could not open. Without either, apctl would run on
+/// answering 503 with only /healthz to say so: it exits instead, the usual way.
+/// Never resolves before `Drain::start`, which ends the engine at an exit, unless
+/// one of them stopped by itself.
+async fn core_stopped(drain: &Drain, writer: &store::Writer) -> &'static str {
+    let mut drained = drain.drained.clone();
+    let writer_stopped = async {
+        // The writer thread is no task: its flag is looked at once a second.
+        let mut every = tokio::time::interval(Duration::from_secs(1));
+        while !writer.stopped() {
+            every.tick().await;
+        }
+    };
+    tokio::select! {
+        // Done, or closed by a panic.
+        _ = drained.wait_for(|d| *d) => "the engine",
+        () = writer_stopped => "the database writer",
     }
 }
 
@@ -806,6 +837,34 @@ mod tests {
         drain.wait().await;
         engine.join().unwrap();
         assert_eq!(handled.load(Ordering::Relaxed), 50);
+    }
+
+    #[tokio::test]
+    async fn the_end_of_the_engine_or_the_writer_thread_is_noticed() {
+        let dir = model::tests::TestDir::new("core-stopped");
+        let (_store, writer) = store::Store::open(&dir).unwrap();
+        let engine = |handle: fn(Input)| {
+            let (tx, rx) = mpsc::channel::<Input>(8);
+            let (drain, closing, drained) = Drain::new(tx.clone());
+            let thread = std::thread::spawn(move || engine_loop(rx, &closing, &drained, handle));
+            (tx, drain, thread)
+        };
+        // Both at work: nothing to notice.
+        let (tx, drain, thread) = engine(|_| {});
+        tx.try_send(Input::DecodeError).unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(1200), core_stopped(&drain, &writer)).await.is_err());
+        // The engine panics on an input.
+        let (tx, panicked, panicking) = engine(|_| panic!("in a test: the engine thread panics"));
+        tx.try_send(Input::DecodeError).unwrap();
+        assert_eq!(core_stopped(&panicked, &writer).await, "the engine");
+        assert!(panicking.join().is_err());
+        // The writer thread has ended (as on a panic, or databases it could not open).
+        writer.mark_stopped();
+        assert_eq!(core_stopped(&drain, &writer).await, "the database writer");
+        // At an exit the engine ends too: by then nothing waits on this any more.
+        drain.start();
+        thread.join().unwrap();
+        assert_eq!(EXIT_CORE_STOPPED, 70);
     }
 
     #[tokio::test]
