@@ -231,26 +231,36 @@ pub fn airtime_fairness(device: &Value) -> bool {
     flag(device, "atf_enabled", !off_unless_set)
 }
 
+/// Band steering, as the official controller decides it. A pair is a WLAN with exactly one VAP on 2.4 GHz and exactly
+/// one on 5 GHz. Without a pair it is off; an AP that cannot steer by pair ([`Cap::BandSteeringPairs`]) steers only when
+/// every WLAN on it is a pair. The pairs are numbered in the order of the official's set of the WLANs' ids.
 fn bandsteering(c: &mut Cfg, ctx: &Ctx, radios: &[Radio], vaps: &[Vap]) {
     c.header("bandsteering");
     let mode = str_of(ctx.device, "bandsteering_mode").unwrap_or("off");
-    if !flag(ctx.mgmt, "advanced_feature_enabled", false) || mode == "off" {
+    let (mut wlans, mut pairs): (Vec<&str>, Vec<(&Vap, &Vap)>) = Default::default();
+    if flag(ctx.mgmt, "advanced_feature_enabled", false) && mode != "off" {
+        let only = |id: &str, band: Band| {
+            let mut on_band = vaps.iter().filter(|v| v.id == id && radios[v.radio].band == band);
+            on_band.next().filter(|_| on_band.next().is_none())
+        };
+        wlans = hash_set_order(vaps.iter().map(|v| v.id));
+        pairs = wlans.iter().filter_map(|id| Some((only(id, Band::Ng)?, only(id, Band::Na)?))).collect();
+    }
+    let by_pair = ctx.caps.has(Cap::BandSteeringPairs);
+    if pairs.is_empty() || !by_pair && pairs.len() != wlans.len() {
         c.set("bandsteering.status", "disabled");
         return;
     }
     c.set("bandsteering.status", "enabled");
     c.set("bandsteering.mode", mode);
-    if !ctx.caps.has(Cap::BandSteeringPairs) {
+    if !by_pair {
         return;
     }
-    let mut k = 0;
-    for ng in vaps.iter().filter(|v| radios[v.radio].band == Band::Ng) {
-        if let Some(na) = vaps.iter().find(|v| radios[v.radio].band == Band::Na && v.id == ng.id) {
-            k += 1;
-            c.set(format_args!("bandsteering.{k}.status"), "enabled");
-            c.set(format_args!("bandsteering.{k}.vap.1.devname"), ng.dev());
-            c.set(format_args!("bandsteering.{k}.vap.2.devname"), na.dev());
-        }
+    for (k, (ng, na)) in pairs.iter().enumerate() {
+        let k = k + 1;
+        c.set(format_args!("bandsteering.{k}.status"), "enabled");
+        c.set(format_args!("bandsteering.{k}.vap.1.devname"), ng.dev());
+        c.set(format_args!("bandsteering.{k}.vap.2.devname"), na.dev());
     }
 }
 
@@ -934,6 +944,43 @@ mod tests {
         assert_eq!(atf(json!({ "wifi_caps": cap, "model": "UFLHD" }), true).as_deref(), Some("atf.status=enabled atf.mode=disabled"));
         assert_eq!(atf(json!({ "wifi_caps": cap, "model": "UFLHD", "atf_enabled": true }), true).as_deref(), Some("atf.status=enabled atf.mode=enabled"));
         assert_eq!(atf(json!({ "wifi_caps": 1 }), true), None, "no section without the capability");
+    }
+
+    /// Band steering as the official generator decides it (the fixture APs have it off): off without a 2.4/5 GHz
+    /// pair; an AP that cannot steer by pair steers only when every WLAN on it is a pair; the pairs are numbered in
+    /// the order of a Java set of the WLAN ids ("12" before "2"), not in deploy order.
+    #[test]
+    fn band_steering_needs_pairs_and_numbers_them_in_the_official_order() {
+        let wlan = |id: &str, bands: Value| json!({ "_id": id, "name": id, "security": "open", "wlan_bands": bands });
+        let steering = |wifi_caps: u64, device: Value, wlans: Vec<Value>, advanced: bool| {
+            let mut device = device;
+            device["wifi_caps"] = json!(wifi_caps);
+            let mut state = sample::state(device, wlans);
+            state["setting"][0]["advanced_feature_enabled"] = json!(advanced);
+            let lines = sample::system_cfg(&state, None);
+            let at = lines.iter().position(|l| l == "# bandsteering").unwrap();
+            lines[at + 1..].iter().take_while(|l| !l.starts_with('#')).map(|l| l.strip_prefix("bandsteering.").unwrap().to_string()).collect::<Vec<_>>()
+        };
+        let (steers, by_pair) = (1 << 2, 1 << 2 | 1 << 3);
+        let on = json!({ "bandsteering_mode": "prefer_5g" });
+        let both = || json!(["2g", "5g"]);
+        // VAPs in deploy order: ath0 "2" and ath1 "12" on 2.4 GHz, then ath2 "2", ath3 "12" and ath4 "5" on 5 GHz.
+        let mixed = || vec![wlan("2", both()), wlan("12", both()), wlan("5", json!(["5g"]))];
+        assert_eq!(steering(by_pair, on.clone(), mixed(), true), [
+            "status=enabled", "mode=prefer_5g", "1.status=enabled", "1.vap.1.devname=ath1", "1.vap.2.devname=ath3", "2.status=enabled", "2.vap.1.devname=ath0", "2.vap.2.devname=ath2",
+        ]);
+        assert_eq!(steering(steers, on.clone(), mixed(), true), ["status=disabled"], "not every WLAN is a pair");
+        assert_eq!(steering(steers, on.clone(), vec![wlan("2", both()), wlan("12", both())], true), ["status=enabled", "mode=prefer_5g"]);
+        for caps in [steers, by_pair] {
+            assert_eq!(steering(caps, on.clone(), vec![wlan("2", json!(["2g"])), wlan("5", json!(["5g"]))], true), ["status=disabled"], "no pair at all");
+            assert_eq!(steering(caps, on.clone(), vec![], true), ["status=disabled"], "no WLAN");
+            assert_eq!(steering(caps, on.clone(), mixed(), false), ["status=disabled"], "not without the advanced features");
+            assert_eq!(steering(caps, json!({ "bandsteering_mode": "off" }), mixed(), true), ["status=disabled"]);
+            assert_eq!(steering(caps, json!({}), mixed(), true), ["status=disabled"]);
+        }
+        // A WLAN on two 5 GHz radios is no pair: neither of them is "the" 5 GHz VAP.
+        let three = json!({ "bandsteering_mode": "equal", "radio_table": [{ "name": "wifi0", "radio": "ng" }, { "name": "wifi1", "radio": "na" }, { "name": "wifi2", "radio": "na" }] });
+        assert_eq!(steering(by_pair, three, vec![wlan("2", both())], true), ["status=disabled"]);
     }
 
     #[test]
