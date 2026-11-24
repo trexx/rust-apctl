@@ -1030,7 +1030,8 @@ mod tests {
         assert_eq!(sections(json!({ "wifi_caps": caps, "radio_table": [] })), "# wlans (radio)|# no wlan provisioned as no radio found|radio.status=disabled");
         let with_radios = sections(json!({ "wifi_caps": caps }));
         assert!(with_radios.starts_with("# wlans (radio)|radio.status=enabled|radio.countrycode=840|aaa.status=enabled|wireless.status=enabled|radio.outdoor=disabled|radio.1.phyname=wifi0|"), "{with_radios}");
-        assert!(with_radios.ends_with("|# mesh|mesh.status=enabled|mesh.version=3|# bandsteering|bandsteering.status=disabled|# airtime fairness|atf.status=enabled|atf.mode=disabled|# stamgr|stamgr.status=disabled"), "{with_radios}");
+        let sections_of_an_ap = "|# mesh|mesh.status=enabled|mesh.version=3|# bandsteering|bandsteering.status=disabled|# airtime fairness|atf.status=enabled|atf.mode=disabled|# stamgr|stamgr.status=disabled";
+        assert!(with_radios.ends_with(sections_of_an_ap), "{with_radios}");
     }
 
     /// The mesh uplinks as the official generator writes them: an empty first one is none, and without a first there

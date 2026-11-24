@@ -2,7 +2,7 @@
 //! the render does: checked on their own and against a render.
 
 use apcfg::{
-    Controller, DEFAULT_COUNTRY, Input, as_int, bool_of, capable_width, configured_width, country_code, flag, int_of, is_dfs_channel, override_of, radio_ai_na_dfs, radio_width, render, ssh_username,
+    Controller, DEFAULT_COUNTRY, Input, airtime_fairness, as_int, bool_of, capable_width, configured_width, country_code, flag, int_of, is_dfs_channel, override_of, radio_ai_na_dfs, radio_width, render, ssh_username,
     ssid_usergroup, ssid_vlan, usergroup_limits, wlan_bands,
 };
 use serde_json::{Value, json};
@@ -228,4 +228,30 @@ fn the_render_treats_dfs_as_the_exports_do() {
         assert_eq!(dfs_reset, is_dfs_channel(ch), "channel {ch}");
     }
     assert_eq!([36, 48, 52, 100, 144, 149, 165].map(is_dfs_channel), [false, false, true, true, true, false, false]);
+}
+
+/// Airtime fairness as the export reads it is what the render sends an AP with the
+/// capability, while the site's advanced features are on: on for an AP that never had it
+/// set, unless it is one of the models the official controller leaves it off on.
+#[test]
+fn the_render_reads_airtime_fairness_as_the_export_does() {
+    let devices = [
+        (json!({}), true),
+        (json!({ "atf_enabled": false }), false),
+        (json!({ "atf_enabled": "true", "model": "UDMB" }), true),
+        (json!({ "model": "UDMB" }), false),
+        (json!({ "model": "uhdiw" }), false),
+        (json!({ "model": "U6M" }), true),
+    ];
+    for (fields, on) in devices {
+        let mut s = state(json!([]), json!([]));
+        s["setting"][1]["advanced_feature_enabled"] = json!(true);
+        // The bit (wifi_caps bit 5) of APs with airtime fairness.
+        s["devices"][0]["wifi_caps"] = json!(1 << 5);
+        for (key, value) in fields.as_object().unwrap() {
+            s["devices"][0][key] = value.clone();
+        }
+        assert_eq!(airtime_fairness(&s["devices"][0]), on, "{fields}");
+        assert_eq!(line(&system_cfg(&s), "atf.mode"), Some(if on { "enabled" } else { "disabled" }), "{fields}");
+    }
 }
