@@ -207,6 +207,8 @@ macro_rules! counters {
     };
 }
 
+// `syslog_dropped`: datagrams not taken (the engine's queue was full), and lines of
+// taken ones not stored (past `SYSLOG_LINES_MAX`, or with the writer behind: see `Engine::log`).
 counters!(informs, notifications, log_errors, replies, config_pushes, decode_errors, logs, events, syslog_dropped);
 
 fn bump(counter: &AtomicU64) {
@@ -507,6 +509,9 @@ pub struct Engine {
     /// Per AP: the second its stored syslog lines were last announced, and
     /// whether more came in that second (see `log`).
     logs_announced: HashMap<Option<Mac>, (Ts, bool)>,
+    /// The syslog lines the engine dropped since it last said so in its own log (see
+    /// `drop_lines`), and when that was.
+    lines_dropped: (u64, Ts),
     /// Where alert-worthy events go: the alert watcher's own channel.
     alerts: Option<crate::alerts::Sink>,
     /// The time of this run's first tick (the capture's time in shadow mode).
@@ -520,6 +525,10 @@ pub struct Engine {
 const SYSLOG_RETRY_SECS: Ts = 300;
 /// At most this many such hash_ids remembered; past it, new ones are not tried.
 const SYSLOG_UNKNOWN_MAX: usize = 10_000;
+/// At most this many lines are taken from one syslog datagram: an AP's carry one,
+/// netconsole's and multi-line messages a handful, and anyone on the network can
+/// send one that is all line ends.
+const SYSLOG_LINES_MAX: usize = 64;
 
 impl Engine {
     pub fn new(writer: Writer, keys: Arc<KeyStore>, live: SharedLive, tx: broadcast::Sender<LiveMsg>) -> Self {
@@ -527,7 +536,8 @@ impl Engine {
         Engine {
             writer, keys, renderer: None, live, counters, tx, radios: HashMap::new(), mcast_prev: HashMap::new(), bss_prev: HashMap::new(),
             logevents: Default::default(), isolated: HashMap::new(), last_prune: 0, written: Default::default(), syslog_unknown: HashMap::new(),
-            syslog_ciphers: Default::default(), logs_announced: HashMap::new(), alerts: None, first_tick: None, stored_config: HashMap::new(),
+            syslog_ciphers: Default::default(), logs_announced: HashMap::new(), lines_dropped: (0, 0), alerts: None, first_tick: None,
+            stored_config: HashMap::new(),
         }
     }
 
@@ -1482,14 +1492,17 @@ impl Engine {
                     self.syslog_ciphers.refresh(state.as_ref(), &self.keys);
                     self.syslog_ciphers.get(&m).is_some()
                 });
-                // Netconsole and multi-line messages can carry several lines.
-                for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                // Netconsole and multi-line messages can carry several lines; those
+                // past `SYSLOG_LINES_MAX` are counted as dropped.
+                let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+                for line in lines.by_ref().take(SYSLOG_LINES_MAX) {
                     let mut l = crate::syslog::parse(ts, src_ip, mac.or(by_ip.filter(|_| !keyed)), line);
                     if l.device_mac.is_none() && l.facility.is_none() {
                         l.device_mac = by_ip;
                     }
                     self.log(l);
                 }
+                self.drop_lines(lines.count() as u64);
             }
             Err(e) => {
                 tracing::debug!("syslog from {src_ip}: {e:#}");
@@ -1564,7 +1577,21 @@ impl Engine {
         }
     }
 
+    /// Counts `n` syslog lines as dropped; `tick` says so in apctl's own log.
+    fn drop_lines(&mut self, n: u64) {
+        self.counters.syslog_dropped.fetch_add(n, Ordering::Relaxed);
+        self.lines_dropped.0 += n;
+    }
+
     fn log(&mut self, line: LogLine) {
+        // The writer's queue has no bound, and syslog is the one input any host on the
+        // network can send without limit. While the writer is this far behind, a line
+        // is dropped and counted, unread (no event is made of it), so that the queue
+        // stays for the metrics, events and settings, which are never dropped.
+        if self.writer.backlog() > store::BACKLOG_LIMIT {
+            self.drop_lines(1);
+            return;
+        }
         for e in self.logevents.feed(&line) {
             self.emit(e);
         }
@@ -1607,6 +1634,12 @@ impl Engine {
             now - *at < 60
         });
         self.bss_prev.retain(|_, (ts, _)| *ts > stale);
+        // At most once a minute, however many were dropped.
+        let (dropped, said) = &mut self.lines_dropped;
+        if *dropped > 0 && (now - *said).abs() >= 60 {
+            tracing::warn!("dropped {dropped} syslog line(s): past the {SYSLOG_LINES_MAX} taken from one datagram, or while the database writer was over {} writes behind", store::BACKLOG_LIMIT);
+            (*dropped, *said) = (0, now);
+        }
         for e in self.logevents.tick(now) {
             self.emit(e);
         }
@@ -2638,6 +2671,58 @@ mod tests {
         assert_eq!(events(&mut h, 2, "192.0.2.1", "[ 12.3] Kernel panic - not syncing: Fatal exception"), [(EventKind::ApCrash, AP1.parse().ok())]);
         // An AP without a key logs in plain text: its address names it.
         assert_eq!(events(&mut h, 3, "192.0.2.2", "<14>stamgr: kick-sta-on 6c:ac:c2:00:00:02 wifi1ap1 (reason:Low RSSI rssi:19)"), [(EventKind::ClientKicked, Some(ap2))]);
+    }
+
+    #[test]
+    fn a_datagram_gives_no_more_lines_than_a_real_one_carries() {
+        let mut h = harness();
+        let count = |h: &Harness, c: fn(&Counters) -> &AtomicU64| c(&h.live.read().unwrap().counters).load(Ordering::Relaxed);
+        let send = |h: &mut Harness, ts: Ts, lines: usize| {
+            // Blank lines are not lines.
+            let text: String = (0..lines).map(|i| format!("<14>hostapd: line {i}\n\n")).collect();
+            h.engine.handle(Input::Datagram { ts, src_ip: "192.0.2.7".into(), payload: text.into_bytes() });
+        };
+        send(&mut h, 1, SYSLOG_LINES_MAX);
+        assert_eq!((count(&h, |c| &c.logs), count(&h, |c| &c.syslog_dropped)), (SYSLOG_LINES_MAX as u64, 0));
+        send(&mut h, 2, SYSLOG_LINES_MAX + 36);
+        assert_eq!((count(&h, |c| &c.logs), count(&h, |c| &c.syslog_dropped)), (2 * SYSLOG_LINES_MAX as u64, 36), "the first lines are taken, the rest counted");
+        flushed(&h.writer);
+        let stored: (i64, String) = h.store.read(Db::Logs, |c| Ok(c.query_row("SELECT COUNT(*), MAX(msg) FROM logs WHERE ts = 2", [], |r| Ok((r.get(0)?, r.get(1)?)))?)).unwrap();
+        assert_eq!(stored, (SYSLOG_LINES_MAX as i64, "line 9".into()));
+    }
+
+    #[test]
+    fn log_lines_are_dropped_while_the_writer_is_far_behind_and_nothing_else_is() {
+        let mut h = harness();
+        // A writer that takes nothing off its queue (a volume that hangs).
+        let (writer, _kept) = store::capture();
+        h.engine.writer = writer.clone();
+        let count = |h: &Harness, c: fn(&Counters) -> &AtomicU64| c(&h.live.read().unwrap().counters).load(Ordering::Relaxed);
+        // A line that makes an event, of a client of its own each time.
+        let kick = |h: &mut Harness, ts: Ts| {
+            let text = format!("<14>stamgr: kick-sta-on 6c:ac:c2:00:00:0{ts} wifi1ap1 (reason:Low RSSI rssi:19)");
+            h.engine.handle(Input::Datagram { ts, src_ip: "192.0.2.7".into(), payload: text.into_bytes() });
+        };
+        for _ in 0..store::BACKLOG_LIMIT - 2 {
+            writer.exec(Db::Logs, "SELECT 1", vec![]);
+        }
+        // The line and its event: at the limit, not over it.
+        kick(&mut h, 1);
+        assert_eq!((writer.backlog(), count(&h, |c| &c.logs), count(&h, |c| &c.events), count(&h, |c| &c.syslog_dropped)), (store::BACKLOG_LIMIT, 1, 1, 0));
+        kick(&mut h, 2);
+        assert_eq!((writer.backlog(), count(&h, |c| &c.logs), count(&h, |c| &c.events), count(&h, |c| &c.syslog_dropped)), (store::BACKLOG_LIMIT + 2, 2, 2, 0));
+        // Over it: the line is dropped unread, so no event is made of it either.
+        kick(&mut h, 3);
+        kick(&mut h, 4);
+        assert_eq!((writer.backlog(), count(&h, |c| &c.logs), count(&h, |c| &c.events), count(&h, |c| &c.syslog_dropped)), (store::BACKLOG_LIMIT + 2, 2, 2, 2));
+        // Everything else is still queued: an inform's rows and events.
+        h.engine.handle(Input::Inform { ts: 5, payload: inform(AP1, 1000, &[(C1, "b1")]) });
+        assert!(writer.backlog() > store::BACKLOG_LIMIT + 6, "{}", writer.backlog());
+        assert_eq!(count(&h, |c| &c.events), 4, "ap_seen and client_connected");
+        // The writer catches up: lines are stored again.
+        writer.taken(writer.backlog() - store::BACKLOG_LIMIT);
+        kick(&mut h, 6);
+        assert_eq!((count(&h, |c| &c.logs), count(&h, |c| &c.syslog_dropped)), (3, 2));
     }
 
     #[test]

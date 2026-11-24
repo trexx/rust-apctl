@@ -436,13 +436,18 @@ async fn status(State(s): State<AppState>) -> ApiResult {
 }
 
 /// For Kubernetes probes. Fails once nothing can be stored or processed any more,
-/// and while every write batch is rolled back (e.g. a file system remounted read-only).
+/// while every write batch is rolled back (e.g. a file system remounted read-only),
+/// and while the writer's backlog stays over its limit (`Writer::behind`).
 async fn healthz(State(s): State<AppState>) -> Response {
     if s.writer.stopped() {
         return (StatusCode::SERVICE_UNAVAILABLE, "database writer stopped").into_response();
     }
     if s.writer.failing() {
         return (StatusCode::SERVICE_UNAVAILABLE, "database writes failing").into_response();
+    }
+    // Neither stopped nor failing, but not getting through its queue: a volume that hangs.
+    if s.writer.behind() {
+        return (StatusCode::SERVICE_UNAVAILABLE, "database writer behind").into_response();
     }
     // The engine thread drops its end of the queue however it ends, a panic
     // included; a panic under the live view's lock poisons it for every reader.
@@ -2177,6 +2182,26 @@ pub(crate) mod tests {
         assert_eq!(exit.status(), None);
         exit.request(75);
         assert_eq!((exit.requested().await, exit.status()), (75, Some(75)));
+    }
+
+    #[tokio::test]
+    async fn healthz_fails_while_the_writers_backlog_stays_over_its_limit() {
+        let (mut s, _engine, _dir) = state();
+        // A writer that takes nothing off its queue (a volume that hangs).
+        let (writer, _kept) = store::capture();
+        s.get_mut().writer = writer.clone();
+        let app = router(s);
+        for _ in 0..=store::BACKLOG_LIMIT {
+            writer.exec(Db::Logs, "SELECT 1", vec![]);
+        }
+        assert_eq!(get(&app, "/healthz").await.status(), StatusCode::OK, "over the limit just now: a burst");
+        writer.age_backlog(std::time::Duration::from_secs(61));
+        let res = get(&app, "/healthz").await;
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(axum::body::to_bytes(res.into_body(), 1 << 10).await.unwrap(), "database writer behind");
+        // Back at the limit: it gets through its queue again.
+        writer.taken(1);
+        assert_eq!(get(&app, "/healthz").await.status(), StatusCode::OK);
     }
 
     #[tokio::test]
