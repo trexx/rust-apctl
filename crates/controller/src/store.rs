@@ -876,7 +876,8 @@ pub fn stored_pushes(c: &Connection, of: Option<&[inform::Mac]>) -> rusqlite::Re
 /// Each step runs on its own: one that fails is logged and the rest still run.
 /// The retention of a year of clients, of alerts and of sessions only runs
 /// when `hourly`: an hour's delay is nothing to them, and the clients' (by
-/// `last_seen`, which has no index) reads the whole table.
+/// `last_seen`, which has no index) reads the whole table. After it, once a
+/// day, the logs' full-text index is merged.
 ///
 /// Both go by the wall clock. A capture replayed from the past writes raw rows
 /// that are older than the roll-up's progress mark (or than the raw tier's
@@ -916,7 +917,27 @@ fn maintenance(conns: &mut Conns, now: Ts, hourly: bool) {
     step("expiring sessions", config.execute("DELETE FROM sessions WHERE expires < ?1", [now]).map(drop).map_err(Into::into));
     step("retention of clients", config.execute(&format!("DELETE FROM clients WHERE {}", old_clients("main")), [now - CLIENT_RETENTION]).map(drop).map_err(Into::into));
     step("retention of alerts", config.execute(&format!("DELETE FROM alerts WHERE {OLD_ALERTS}"), [now - ALERT_RETENTION]).map(drop).map_err(Into::into));
+    // Once a day the logs' full-text index is merged into one segment. Every expired
+    // line leaves a delete marker in it, and FTS5 drops a line's entries and its marker
+    // only when it merges the index's oldest segments: left to do that when it comes to
+    // it, the index swings between its merged size and about six times that. When it
+    // was last merged is kept with the roll-ups' marks (one past now was made while the
+    // clock was ahead, and counts for nothing).
+    let merge = || -> Result<()> {
+        let merged = read_state(metrics, LOG_INDEX_MERGED)?;
+        if (0..LOG_INDEX_MERGE_SECS).contains(&(now - merged)) {
+            return Ok(());
+        }
+        logs.execute("INSERT INTO logs_fts (logs_fts) VALUES ('optimize')", [])?;
+        write_state(metrics, LOG_INDEX_MERGED, now)
+    };
+    step("merging the log index", merge());
 }
+
+/// How often the logs' full-text index is merged (see `maintenance`), and the
+/// name its mark is kept under.
+const LOG_INDEX_MERGE_SECS: Ts = 86400;
+const LOG_INDEX_MERGED: &str = "merged:logs_fts";
 
 /// How long after a bucket ends it is rolled up: rows still queued in the
 /// engine or the writer, or from a shadow capture running a little behind, are
@@ -968,7 +989,8 @@ fn rollup(metrics: &mut Connection, t: &Table, src: &Tier, dst: &Tier, now: Ts) 
     Ok(ahead)
 }
 
-/// How far a roll-up has got; 0 before its first run.
+/// A mark of the maintenance's: how far a roll-up has got, or when the log
+/// index was last merged; 0 before its first run.
 fn read_state(conn: &Connection, key: &str) -> Result<Ts> {
     match conn.query_row("SELECT upto FROM rollup_state WHERE name = ?1", [key], |r| r.get(0)) {
         Err(rusqlite::Error::QueryReturnedNoRows) => Ok(0),
@@ -1530,6 +1552,51 @@ mod tests {
         maintenance(&mut conns, now, true);
         assert_eq!(ids(&conns, "SELECT mac FROM clients ORDER BY mac"), ["named", "recent"]);
         assert_eq!(ids(&conns, "SELECT id FROM alerts ORDER BY id"), ["new", "open"]);
+    }
+
+    #[test]
+    fn the_log_index_is_merged_once_a_day_and_still_finds_the_lines_left() {
+        let dir = temp_dir("log-index");
+        std::fs::create_dir_all(&dir).unwrap();
+        migrate(&dir).unwrap();
+        let mut conns = open_all(&dir).unwrap();
+        let now = 1_800_000_000;
+        // Two lines a day, each stored on its own (a segment of the index each), from `since`.
+        let lines = |conns: &Conns, since: Ts, n: i64| {
+            for i in 0..n {
+                let (ts, msg) = (since + i * 43_200, format!("at{} station associated", since + i * 43_200));
+                conns[Db::Logs as usize].execute("INSERT INTO logs (ts, program, msg) VALUES (?1, 'hostapd', ?2)", rusqlite::params![ts, msg]).unwrap();
+            }
+        };
+        let segments = |conns: &Conns| -> i64 { conns[Db::Logs as usize].query_row("SELECT COUNT(DISTINCT segid) FROM logs_fts_idx", [], |r| r.get(0)).unwrap() };
+        let found = |conns: &Conns, words: &str| -> Vec<Ts> {
+            let logs = &conns[Db::Logs as usize];
+            logs.prepare("SELECT ts FROM logs WHERE id IN (SELECT rowid FROM logs_fts WHERE logs_fts MATCH ?1) ORDER BY ts").unwrap().query_map([words], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+        };
+        let merged = |conns: &Conns| read_state(&conns[Db::Metrics as usize], LOG_INDEX_MERGED).unwrap();
+        // Twenty days of lines: the first six days' have expired.
+        lines(&conns, now - 20 * 86400, 40);
+        maintenance(&mut conns, now, false);
+        let kept: Vec<Ts> = (12..40).map(|i| now - 20 * 86400 + i * 43_200).collect();
+        assert!(segments(&conns) > 1 && merged(&conns) == 0, "left alone by a run that is not the hourly one");
+        assert_eq!(found(&conns, "associated"), kept);
+        maintenance(&mut conns, now, true);
+        assert_eq!((segments(&conns), merged(&conns)), (1, now));
+        // Every line left is found, none of the expired, and the index agrees with the table.
+        assert_eq!((found(&conns, "station associated"), found(&conns, &format!("at{}", kept[0])), found(&conns, &format!("at{}", kept[0] - 43_200))), (kept.clone(), vec![kept[0]], vec![]));
+        conns[Db::Logs as usize].execute("INSERT INTO logs_fts (logs_fts, rank) VALUES ('integrity-check', 1)", []).unwrap();
+        // Not again within the day, whatever comes; then again, and once the mark is found past now.
+        lines(&conns, now, 3);
+        maintenance(&mut conns, now + 86400 - 300, true);
+        assert!(segments(&conns) > 1 && merged(&conns) == now);
+        maintenance(&mut conns, now + 86400, true);
+        assert_eq!((segments(&conns), merged(&conns)), (1, now + 86400));
+        lines(&conns, now + 2 * 86400, 3);
+        write_state(&conns[Db::Metrics as usize], LOG_INDEX_MERGED, now + 30 * 86400).unwrap();
+        maintenance(&mut conns, now + 86400 + 3600, true);
+        assert_eq!((segments(&conns), merged(&conns)), (1, now + 86400 + 3600));
+        assert_eq!(found(&conns, "associated").len(), 28 + 3 + 3 - 3, "three more have expired");
+        conns[Db::Logs as usize].execute("INSERT INTO logs_fts (logs_fts, rank) VALUES ('integrity-check', 1)", []).unwrap();
     }
 
     #[test]
