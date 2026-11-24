@@ -44,6 +44,13 @@ while [ $# -gt 0 ]; do
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
+# Made absolute before the cd below, as --pin's file is: a relative path means the
+# caller's directory, and cargo runs each test from its package's directory, where
+# it would name another place and the capture-based tests would skip.
+if [ -n "${APCTL_TESTDATA:-}" ]; then
+  APCTL_TESTDATA=$(realpath -m -- "$APCTL_TESTDATA")
+  export APCTL_TESTDATA
+fi
 cd "$(dirname "$0")/.."
 
 if [ -n "$pin" ] && ! grep -Eq "image: ${IMAGE}:[^@ ]+@sha256:[0-9a-f]+" "$pin"; then
