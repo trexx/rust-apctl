@@ -15,16 +15,23 @@
 #
 # The version must match crates/controller/Cargo.toml, and README.md must name its
 # image. Stops at the first failure.
+#
+# The checks need the capture fixtures ($APCTL_TESTDATA/2026-10-12-u6m-8.8.11, see
+# docs/captures.md): the tests built on them, the rendered-config goldens among them,
+# return early as passed without them, and CI never has them, so this is the one place
+# they run before a release. Without the fixtures the script stops before the checks;
+# --no-fixtures goes on without them, with a note. --no-test runs no checks at all.
 set -euo pipefail
 
 IMAGE=${APCTL_IMAGE:-ghcr.io/trexx/rust-apctl}
 # How long --pin waits for CI to publish and check the image, in seconds.
 WAIT=${APCTL_PIN_WAIT:-3600}
 
-version=${1:?usage: scripts/release.sh <version> [--pin <manifest>] [--no-test]}
+version=${1:?usage: scripts/release.sh <version> [--pin <manifest>] [--no-test] [--no-fixtures]}
 shift
 pin=""
 test=1
+fixtures=1
 while [ $# -gt 0 ]; do
   case $1 in
     --pin)
@@ -33,6 +40,7 @@ while [ $# -gt 0 ]; do
       pin=$(realpath -e -- "$2" 2>/dev/null) || { echo "--pin: no such file: $2" >&2; exit 2; }
       shift 2 ;;
     --no-test) test=0; shift ;;
+    --no-fixtures) fixtures=0; shift ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -87,6 +95,15 @@ else
 fi
 
 if [ $test = 1 ]; then
+  # The capture-based tests return early, as passed, without their fixtures.
+  if [ -z "${APCTL_TESTDATA:-}" ] || [ ! -d "$APCTL_TESTDATA/2026-10-12-u6m-8.8.11" ]; then
+    if [ $fixtures = 1 ]; then
+      echo "the capture fixtures are not there: set APCTL_TESTDATA to the directory that holds 2026-10-12-u6m-8.8.11 (docs/captures.md)," >&2
+      echo "or pass --no-fixtures to run the checks without them (the capture-based tests, the rendered-config goldens among them, then check nothing)" >&2
+      exit 1
+    fi
+    echo "note: --no-fixtures: no capture fixtures (APCTL_TESTDATA), so the capture-based tests, the rendered-config goldens among them, check nothing"
+  fi
   # The same checks as CI: scripts/check.sh lists the Rust ones and runs the web one;
   # run here one by one to keep each one's output and say which failed.
   mapfile -t checks < <(scripts/check.sh --list)

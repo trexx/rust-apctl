@@ -155,7 +155,11 @@ sidecar; nothing else pushes them.
 (with `APCTL_ENGINE`, else docker, else podman; the files it writes are yours either way).
 `scripts/release.sh 0.15.1` runs them all and builds and checks both images locally before
 the tag goes out (crates/controller/Cargo.toml and the Kubernetes example above must name
-that version), and `scripts/release.sh 0.15.1 --pin <manifest>` afterwards waits for
+that version). It stops before the checks unless the capture fixtures are there
+(`APCTL_TESTDATA`, [docs/captures.md](docs/captures.md)): the tests built on them, which
+compare the rendered config with the official controller's, pass without checking anything
+when they are missing, as they do in CI. `--no-fixtures` runs the checks without them all
+the same. `scripts/release.sh 0.15.1 --pin <manifest>` afterwards waits for
 CI's image and for the tag's Build run to pass, then pins the image's digest in a manifest.
 The Build run is checked with `gh`, which must be logged in; without `gh` installed it pins
 without that check, with a note.
