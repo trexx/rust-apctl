@@ -184,12 +184,12 @@ impl Table {
         let read = |r: &rusqlite::Row, at: usize| -> rusqlite::Result<(Ts, Vec<Option<f64>>)> { Ok((r.get(at)?, (0..n).map(|i| r.get(at + 1 + i)).collect::<rusqlite::Result<_>>()?)) };
         // A series' last row before the bucket (one step back through the table's key).
         let before = |table: &str| format!("SELECT ts, {counters} FROM {table} WHERE {} AND ts < ?1 ORDER BY ts DESC LIMIT 1", where_keys(2));
-        let (mut before_src, mut before_dst) = (c.prepare(&before(src))?, c.prepare(&before(dst))?);
+        let (mut before_src, mut before_dst) = (c.prepare_cached(&before(src))?, c.prepare_cached(&before(dst))?);
         let sets = self.counters.iter().enumerate().map(|(i, k)| format!("{k} = ?{}", i + 1)).collect::<Vec<_>>().join(", ");
-        let mut update = c.prepare(&format!("UPDATE {dst} SET {sets} WHERE ts = ?{} AND {}", n + 1, where_keys(n + 2)))?;
+        let mut update = c.prepare_cached(&format!("UPDATE {dst} SET {sets} WHERE ts = ?{} AND {}", n + 1, where_keys(n + 2)))?;
         // The bucket's source rows, series by series, each oldest first.
         let rows: Vec<(Vec<String>, Ts, Vec<Option<f64>>)> = c
-            .prepare(&format!("SELECT {keys}, ts, {counters} FROM {src} WHERE ts >= ?1 AND ts < ?2 ORDER BY {keys}, ts"))?
+            .prepare_cached(&format!("SELECT {keys}, ts, {counters} FROM {src} WHERE ts >= ?1 AND ts < ?2 ORDER BY {keys}, ts"))?
             .query_map([bucket, bucket + step], |r| {
                 let (ts, values) = read(r, self.keys.len())?;
                 Ok(((0..self.keys.len()).map(|i| r.get(i)).collect::<rusqlite::Result<_>>()?, ts, values))
