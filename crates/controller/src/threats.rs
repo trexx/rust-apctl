@@ -123,7 +123,7 @@ pub struct Finding {
     /// What it imitates or relates to: our network name, AP or client.
     pub target: Option<String>,
     pub detail: String,
-    /// When it was first reported (its event, raised once); `None` until then.
+    /// When it was first reported (its event, raised once while it stands); `None` until then.
     #[serde(skip_serializing)]
     pub first_reported: Option<Ts>,
     /// As it was when the finding was worked out; `list` sends it as it is now.
@@ -387,7 +387,7 @@ pub fn assess(a: &Assessment) -> Vec<Finding> {
         if let Some(o) = own.get(bssid) {
             // Our own BSSID: only suspicious when it shows up looking unlike our AP,
             // in a scan taken after our AP last changed channel or name.
-            let fresh: Vec<&Heard> = rows.iter().copied().filter(|h| h.ap_mac != o.ap_mac && h.last_seen > o.changed_at + 60).collect();
+            let fresh: Vec<&Heard> = rows.iter().copied().filter(|h| h.ap_mac != o.ap_mac && h.last_seen > o.changed_at + CHANGE_SLACK).collect();
             let odd_channel: Vec<&Heard> = fresh.iter().copied().filter(|h| matches!((h.channel, o.channel), (Some(x), Some(y)) if x != y)).collect();
             let odd_name: Vec<&Heard> = fresh
                 .iter()
@@ -484,6 +484,15 @@ pub fn assess(a: &Assessment) -> Vec<Finding> {
     out.sort_by(|x, y| x.severity.cmp(&y.severity).then(y.best_signal.cmp(&x.best_signal)));
     out
 }
+
+/// How long after our AP last changed channel or name another AP may still
+/// hear the old ones in its scans and be counted as hearing them: our AP reports
+/// the change at its next inform, up to the longest interval later, and the
+/// write takes a few seconds more.
+const CHANGE_SLACK: Ts = crate::active::MAX_INFORM_INTERVAL + 5;
+
+/// How far back the sightings of neighbouring networks are assessed.
+const HEARD_SECS: Ts = 7 * 86400;
 
 /// How long the BSSIDs our APs used, and when each last changed, are reused
 /// before they are read from the metrics again (the checks run every minute).
@@ -673,7 +682,7 @@ pub fn gather(store: &Store, state: &ThreatState, live: &SharedLive, now: Ts) ->
             "SELECT bssid, ap_mac, radio, essid, channel, security, signal, best_signal, first_seen, last_seen FROM neighbors WHERE last_seen >= ?1",
         )?;
         a.heard = stmt
-            .query_map([now - 7 * 86400], |r| {
+            .query_map([now - HEARD_SECS], |r| {
                 Ok(Heard {
                     bssid: r.get(0)?,
                     ap_mac: r.get(1)?,
@@ -991,13 +1000,57 @@ fn prune(writer: &Writer) {
     writer.exec(Db::Config, "DELETE FROM network_threats WHERE bssid NOT IN (SELECT bssid FROM neighbors)", vec![]);
 }
 
-/// Re-assesses every minute and reports each new, unacknowledged finding once.
+/// The (kind, BSSID) of the findings reported over [`HEARD_SECS`] ago that
+/// `found` no longer has: forgotten, so each is announced again if it returns
+/// (at most once in that time).
+fn gone(a: &Assessment, found: &[Finding]) -> Vec<(Kind, String)> {
+    let found: HashSet<(Kind, &str)> = found.iter().map(|f| (f.kind, f.bssid.as_str())).collect();
+    let mut gone = Vec::new();
+    for (&k, m) in &a.reported {
+        for (b, &t) in m {
+            if t < a.now - HEARD_SECS && !found.contains(&(k, b.as_str())) {
+                gone.push((k, b.clone()));
+            }
+        }
+    }
+    gone
+}
+
+/// Deletes what [`gone`] found, still only as reported before `before`.
+fn forget(writer: &Writer, gone: Vec<(Kind, String)>, before: Ts) {
+    for (k, b) in gone {
+        let sql = "DELETE FROM network_threats WHERE kind = ?1 AND bssid = ?2 AND first_reported < ?3";
+        writer.exec(Db::Config, sql, vec![Sql::Text(k.as_str().into()), Sql::Text(b), Sql::Integer(before)]);
+    }
+}
+
+/// The unreported findings of the last assessment. One is announced when the
+/// next assessment finds it again, so one that stands for a single assessment
+/// (a scan that crossed our AP's change of channel) is listed but raises nothing.
+#[derive(Default)]
+struct Standing(HashSet<(Kind, String)>);
+
+impl Standing {
+    /// The indices of `list`'s unreported findings that the last assessment
+    /// found too; remembers this assessment's for the next.
+    fn due(&mut self, list: &[Finding]) -> Vec<usize> {
+        let unreported = || list.iter().enumerate().filter(|(_, f)| f.first_reported.is_none());
+        let due = unreported().filter(|(_, f)| self.0.contains(&(f.kind, f.bssid.clone()))).map(|(i, _)| i).collect();
+        self.0 = unreported().map(|(_, f)| (f.kind, f.bssid.clone())).collect();
+        due
+    }
+}
+
+/// Re-assesses every minute and reports each new finding (its event only when
+/// unacknowledged) once it has stood for two assessments running; forgets the
+/// reported ones gone (see [`gone`]).
 pub fn watch(store: Arc<Store>, state: Arc<ThreatState>, live: SharedLive, engine: tokio::sync::mpsc::Sender<Input>, writer: Writer) {
     tokio::spawn(async move {
         // Give the APs a few informs to report their networks first.
         tokio::time::sleep(Duration::from_secs(90)).await;
         let mut every = tokio::time::interval(Duration::from_secs(60));
         let mut pruned: Ts = 0;
+        let mut standing = Standing::default();
         loop {
             every.tick().await;
             if clock::now_ts() - pruned >= 3600 {
@@ -1005,8 +1058,15 @@ pub fn watch(store: Arc<Store>, state: Arc<ThreatState>, live: SharedLive, engin
                 pruned = clock::now_ts();
             }
             let (st, th, lv, now) = (store.clone(), state.clone(), live.clone(), clock::now_ts());
-            let found = tokio::task::spawn_blocking(move || gather(&st, &th, &lv, now).map(|a| (assess(&a), a.watching_since))).await;
-            let (mut list, watching_since) = match found {
+            let found = tokio::task::spawn_blocking(move || {
+                gather(&st, &th, &lv, now).map(|a| {
+                    let list = assess(&a);
+                    let gone = gone(&a, &list);
+                    (list, a.watching_since, gone)
+                })
+            })
+            .await;
+            let (mut list, watching_since, gone) = match found {
                 Ok(Ok(l)) => l,
                 Ok(Err(e)) => {
                     tracing::warn!("network threat check failed: {e:#}");
@@ -1017,7 +1077,11 @@ pub fn watch(store: Arc<Store>, state: Arc<ThreatState>, live: SharedLive, engin
                     continue;
                 }
             };
-            for f in list.iter_mut().filter(|f| f.first_reported.is_none()) {
+            if !gone.is_empty() {
+                forget(&writer, gone, now - HEARD_SECS);
+            }
+            for i in standing.due(&list) {
+                let f = &mut list[i];
                 let device = f.heard_by.first().and_then(|h| h.mac.parse().ok());
                 let notify = f.acknowledged.is_none();
                 let data = json!({
@@ -1328,6 +1392,65 @@ mod tests {
             writer.exec(Db::Config, sql, vec![rusqlite::types::Value::Text(kind.into()), rusqlite::types::Value::Text(bssid.into())]);
         }
         prune(&writer);
+        flushed(&writer);
+        let left: Vec<String> = store
+            .read(Db::Config, |c| Ok(c.prepare("SELECT kind FROM network_threats ORDER BY kind")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?))
+            .unwrap();
+        assert_eq!(left, ["bridged", "lookalike"]);
+    }
+
+    #[test]
+    fn a_finding_is_announced_once_it_stands_for_a_second_assessment() {
+        let mut a = site();
+        a.heard.push(heard("02:aa:bb:cc:dd:ee", UP, "H0me", 36, "Open", -70));
+        let mut standing = Standing::default();
+        assert_eq!(assess(&a).len(), 1, "listed at once");
+        assert!(standing.due(&assess(&a)).is_empty(), "but not announced");
+        assert_eq!(standing.due(&assess(&a)), [0]);
+        // Missed by one assessment: two more before it is announced.
+        assert!(standing.due(&assess(&site())).is_empty());
+        assert!(standing.due(&assess(&a)).is_empty());
+        assert_eq!(standing.due(&assess(&a)), [0]);
+        // Reported: not again.
+        a.reported.entry(Kind::Lookalike).or_default().insert("02:aa:bb:cc:dd:ee".into(), a.now);
+        assert!(standing.due(&assess(&a)).is_empty());
+        assert!(standing.due(&assess(&a)).is_empty());
+    }
+
+    #[test]
+    fn our_bssid_heard_on_its_old_channel_within_an_inform_interval_of_the_move_is_not_spoofing() {
+        let mut a = site();
+        a.heard.retain(|h| h.bssid != "02:00:00:3c:52:be");
+        // Heard on 149 until 80 s after the last row on it: our AP reports the move at its next inform.
+        a.heard.push(Heard { last_seen: 10_080, ..heard("02:00:00:3c:52:be", UP, "Home", 149, "WPA2-Personal (AES/CCMP)", -60) });
+        a.own.iter_mut().find(|o| o.bssid == "02:00:00:3c:52:be").unwrap().changed_at = 10_000;
+        assert!(kinds(&a).is_empty());
+        a.heard.last_mut().unwrap().last_seen = 10_000 + CHANGE_SLACK + 1;
+        assert_eq!(kinds(&a), vec![(Kind::SpoofedBssid, Severity::High, "02:00:00:3c:52:be".into())]);
+    }
+
+    #[test]
+    fn a_reported_finding_gone_a_week_after_it_was_reported_is_forgotten() {
+        let dir = TestDir::new("threats-gone");
+        let (store, writer) = Store::open(&dir).unwrap();
+        let mut a = site();
+        a.heard.push(heard("02:aa:bb:cc:dd:ee", UP, "H0me", 36, "Open", -70));
+        let old = a.now - HEARD_SECS - 1;
+        for (k, b, t) in [
+            (Kind::Lookalike, "02:aa:bb:cc:dd:ee", old),
+            (Kind::Impersonation, "02:aa:bb:cc:dd:ee", old),
+            (Kind::SpoofedBssid, "02:00:00:3c:52:be", old),
+            (Kind::Bridged, "02:00:00:00:00:09", a.now - HEARD_SECS + 1),
+        ] {
+            a.reported.entry(k).or_default().insert(b.into(), t);
+            let sql = "INSERT INTO network_threats (kind, bssid, first_reported) VALUES (?1, ?2, ?3)";
+            writer.exec(Db::Config, sql, vec![Sql::Text(k.as_str().into()), Sql::Text(b.into()), Sql::Integer(t)]);
+        }
+        let mut g = gone(&a, &assess(&a));
+        g.sort_by_key(|(k, _)| k.as_str());
+        // Still found, or reported less than a week ago: kept.
+        assert_eq!(g, [(Kind::Impersonation, "02:aa:bb:cc:dd:ee".to_string()), (Kind::SpoofedBssid, "02:00:00:3c:52:be".to_string())]);
+        forget(&writer, g, a.now - HEARD_SECS);
         flushed(&writer);
         let left: Vec<String> = store
             .read(Db::Config, |c| Ok(c.prepare("SELECT kind FROM network_threats ORDER BY kind")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?))
