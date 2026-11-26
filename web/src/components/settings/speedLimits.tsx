@@ -17,10 +17,13 @@ const mbpsField = (k: number | undefined) =>
 const kbps = (v: string) =>
   v.trim() === "" ? -1 : Math.round(Number(v) * 1000);
 
-/** A limit the server refuses: it takes 2 to 100000 kbps, or none (-1). */
+/**
+ * A limit the server refuses: it takes 2 to 100000 kbps, or none (-1). A
+ * negative number typed is refused too, also one that rounds to -1 kbps.
+ */
 const outOfRange = (v: string) => {
   const k = kbps(v);
-  return k !== -1 && !(k >= 2 && k <= 100_000);
+  return Number(v) < 0 || (k !== -1 && !(k >= 2 && k <= 100_000));
 };
 
 function SpeedLimitEditor({
