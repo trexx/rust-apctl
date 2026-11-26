@@ -18,6 +18,22 @@ const WEEK_LABEL: Record<(typeof WEEK)[number], string> = {
 const withinDay = (start: number, end: number) =>
   (end - start + 1440) % 1440 || 1440;
 
+/** The day of a period's end, counted from its start's day: an end at midnight counts as the day before. */
+const endDay = (start: number, duration: number) =>
+  Math.floor((start + duration - 1) / 1440);
+
+/** The duration after the end's time of day changes to `t`: a period over a day keeps its end on its day, a shorter one ends within a day of its start. */
+const withEnd = (start: number, duration: number, t: number) =>
+  duration > 1440
+    ? endDay(start, duration) * 1440 + t - start
+    : withinDay(start, t);
+
+/** The duration after the start's time of day changes to `s`: a period over a day keeps its end where it is, a shorter one its end's time of day. */
+const withStart = (start: number, duration: number, s: number) =>
+  duration > 1440
+    ? start + duration - s
+    : withinDay(s, (start + duration) % 1440);
+
 /** Blackout periods: when the SSID is off. An end at or before the start runs past midnight. */
 export function ScheduleEditor({
   value,
@@ -47,10 +63,7 @@ export function ScheduleEditor({
       {list.map((e, i) => {
         const start = e.start_hour * 60 + e.start_minute;
         const end = (start + e.duration_minutes) % 1440;
-        const days = Math.floor((start + e.duration_minutes - 1) / 1440);
-        // A period can last up to a week: its whole days beyond the part
-        // within a day of its start are kept when a time changes.
-        const extra = Math.max(0, e.duration_minutes - withinDay(start, end));
+        const days = endDay(start, e.duration_minutes);
         return (
           <div key={i} className="form-row">
             <div className="form-label">
@@ -83,7 +96,7 @@ export function ScheduleEditor({
                     update(i, {
                       start_hour: Math.floor(s / 60),
                       start_minute: s % 60,
-                      duration_minutes: extra + withinDay(s, end),
+                      duration_minutes: withStart(start, e.duration_minutes, s),
                     });
                   }}
                 />
@@ -94,7 +107,11 @@ export function ScheduleEditor({
                   value={time(end)}
                   onChange={(t) =>
                     update(i, {
-                      duration_minutes: extra + withinDay(start, minutesOf(t)),
+                      duration_minutes: withEnd(
+                        start,
+                        e.duration_minutes,
+                        minutesOf(t),
+                      ),
                     })
                   }
                 />
