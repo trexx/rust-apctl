@@ -743,8 +743,10 @@ const onlySpanDiffers = (a: QueryKey, b: QueryKey) => hashKey([a[0], ...a.slice(
 /**
  * A query over a time span, keyed `family(span, ...choices)`: refreshes while the span is live, and keeps the old data on screen
  * (`isPlaceholderData`) while another span loads. Another choice (a band, an AP) shows as loading instead, unless `keepAcrossChoices`,
- * for a caller that dims the old data while it shows it. The server keeps a view's answer for a window longer than 8 days for 5 minutes,
- * so such a window is asked again only that often, unless the view is `unmemoised`. `C`: the family's choices, after the span.
+ * for a caller that dims the old data while it shows it. It refreshes every minute, and every 5 minutes where an answer changes only
+ * that often: a view of the metric tables (`metrics`) over a window longer than 6 h, which it reads from the roll-ups, written every
+ * 5 minutes; and any view over a window longer than 8 days, whose read of the hourly tier the server reuses for 5 minutes, unless the
+ * view is `unmemoised` (it reads rows that change at any time). `C`: the family's choices, after the span.
  */
 function useSpanQuery<T, C extends unknown[] = []>(
   family: (span: TimeSpan, ...choices: C) => QueryKey,
@@ -752,13 +754,15 @@ function useSpanQuery<T, C extends unknown[] = []>(
   choices: C,
   path: string,
   extra: Record<string, string | number | undefined> = {},
-  opts: { keepAcrossChoices?: boolean; unmemoised?: boolean; structuralSharing?: (prev: unknown, next: unknown) => unknown } = {},
+  opts: { keepAcrossChoices?: boolean; metrics?: boolean; unmemoised?: boolean; structuralSharing?: (prev: unknown, next: unknown) => unknown } = {},
 ) {
   const key = family(span, ...choices);
+  const len = spanLength(span);
+  const slow = (opts.metrics && len > 6 * 3600) || (!opts.unmemoised && len > 8 * 86400);
   return useQuery<T>({
     queryKey: key,
     queryFn: getting<T>(`${path}${qs({ ...spanParams(span), ...extra })}`),
-    refetchInterval: () => refreshFor(span, !opts.unmemoised && spanLength(span) > 8 * 86400 ? 300_000 : 60_000),
+    refetchInterval: () => refreshFor(span, slow ? 300_000 : 60_000),
     ...freshFor(span),
     placeholderData: (prev, prevQuery) => (prevQuery && (opts.keepAcrossChoices || onlySpanDiffers(prevQuery.queryKey, key)) ? prev : undefined),
     ...(opts.structuralSharing && { structuralSharing: opts.structuralSharing }),
@@ -766,21 +770,21 @@ function useSpanQuery<T, C extends unknown[] = []>(
 }
 
 export const useSiteActivity = (span: TimeSpan, band: string) =>
-  useSpanQuery<SiteActivity, [string]>(keys.siteActivity, span, [band], "/api/site/activity", { band: bandParam(band) });
+  useSpanQuery<SiteActivity, [string]>(keys.siteActivity, span, [band], "/api/site/activity", { band: bandParam(band) }, { metrics: true });
 
 /** One radio's client activity alone (`parts=activity`), with its packet rates and dropped share: the server skips the airtime, which its radio's own series chart. */
 export const useRadioActivity = (span: TimeSpan, band: string, mac: Mac) =>
-  useSpanQuery<{ activity: Activity & { tx_pps: number[]; rx_pps: number[]; tx_dropped_pct: (number | null)[] } }, [string, Mac]>(keys.radioActivity, span, [band, mac], "/api/site/activity", { band: bandParam(band), mac, parts: "activity" });
+  useSpanQuery<{ activity: Activity & { tx_pps: number[]; rx_pps: number[]; tx_dropped_pct: (number | null)[] } }, [string, Mac]>(keys.radioActivity, span, [band, mac], "/api/site/activity", { band: bandParam(band), mac, parts: "activity" }, { metrics: true });
 
 /** The busiest APs and clients by traffic: the server lists 15 clients site-wide, 10 on an AP's page (`mac`). */
 export const useSiteTop = (span: TimeSpan, mac?: Mac) =>
-  useSpanQuery<{ aps: TopEntry[]; clients: TopEntry[] }, [Mac | undefined]>(keys.siteTop, span, [mac], "/api/site/top", { mac });
+  useSpanQuery<{ aps: TopEntry[]; clients: TopEntry[] }, [Mac | undefined]>(keys.siteTop, span, [mac], "/api/site/top", { mac }, { metrics: true });
 
 export const useConnectivity = (span: TimeSpan) => useSpanQuery<{ bands: Record<string, Connectivity> }>(keys.connectivity, span, [], "/api/site/connectivity");
 
-export const useRetries = (span: TimeSpan) => useSpanQuery<RadioRetries[]>(keys.retries, span, [], "/api/site/retries");
+export const useRetries = (span: TimeSpan) => useSpanQuery<RadioRetries[]>(keys.retries, span, [], "/api/site/retries", {}, { metrics: true });
 
-export const useDensity = (span: TimeSpan) => useSpanQuery<{ aps: DensityAp[] }>(keys.density, span, [], "/api/site/density");
+export const useDensity = (span: TimeSpan) => useSpanQuery<{ aps: DensityAp[] }>(keys.density, span, [], "/api/site/density", {}, { metrics: true });
 
 /** Milliseconds each stage of joining took. */
 export interface Timings {
@@ -942,7 +946,7 @@ export const useConnections = (span: TimeSpan, opts: { client?: Mac; failed?: bo
 
 export const useRoaming = (span: TimeSpan) => useSpanQuery<Roaming>(keys.roaming, span, [], "/api/roaming", {}, { structuralSharing: sharingRows<Roaming>({ roams: roamKey }) });
 
-export const useWlans = (span: TimeSpan) => useSpanQuery<{ wlans: Wlan[] }>(keys.wlans, span, [], "/api/wlans");
+export const useWlans = (span: TimeSpan) => useSpanQuery<{ wlans: Wlan[] }>(keys.wlans, span, [], "/api/wlans", {}, { metrics: true });
 
 export interface BackupSettings {
   enabled: boolean;
@@ -1055,10 +1059,10 @@ export const upgradeFirmwareUrl = (mac: Mac, url: string) => send<{ queued: numb
 export const cancelFirmware = () => send<{ cancelled: number }>("POST", "/api/firmware/cancel", {});
 export const resumeFirmware = () => send<{ resumed: boolean }>("POST", "/api/firmware/resume", {});
 
-export const useMulticast = (span: TimeSpan, mac?: Mac) => useSpanQuery<SiteMulticast, [Mac | undefined]>(keys.multicast, span, [mac], "/api/site/multicast", { mac });
+export const useMulticast = (span: TimeSpan, mac?: Mac) => useSpanQuery<SiteMulticast, [Mac | undefined]>(keys.multicast, span, [mac], "/api/site/multicast", { mac }, { metrics: true });
 
 // The RF views cover the last `range` seconds.
-export const useRadios = (range: number) => useSpanQuery<RadioOverview[]>(keys.rfRadios, { last: range }, [], "/api/rf/radios");
+export const useRadios = (range: number) => useSpanQuery<RadioOverview[]>(keys.rfRadios, { last: range }, [], "/api/rf/radios", {}, { metrics: true });
 
 export const useNeighbors = (range: number, band: string) =>
   useSpanQuery<{ neighbors: Neighbor[] }, [string]>(keys.rfNeighbors, { last: range }, [band], "/api/rf/neighbors", { band: bandParam(band), neighbors_only: "true" }, { unmemoised: true });
