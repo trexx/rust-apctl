@@ -177,19 +177,12 @@ impl Table {
         if n == 0 {
             return Ok(());
         }
-        let (keys, counters) = (self.keys.join(", "), self.counters.join(", "));
-        // The series' keys, as parameters from `first` on.
-        let where_keys = |first: usize| self.keys.iter().enumerate().map(|(i, k)| format!("{k} = ?{}", first + i)).collect::<Vec<_>>().join(" AND ");
         // A row's time and counters, from column `at` on.
         let read = |r: &rusqlite::Row, at: usize| -> rusqlite::Result<(Ts, Vec<Option<f64>>)> { Ok((r.get(at)?, (0..n).map(|i| r.get(at + 1 + i)).collect::<rusqlite::Result<_>>()?)) };
-        // A series' last row before the bucket (one step back through the table's key).
-        let before = |table: &str| format!("SELECT ts, {counters} FROM {table} WHERE {} AND ts < ?1 ORDER BY ts DESC LIMIT 1", where_keys(2));
-        let (mut before_src, mut before_dst) = (c.prepare_cached(&before(src))?, c.prepare_cached(&before(dst))?);
-        let sets = self.counters.iter().enumerate().map(|(i, k)| format!("{k} = ?{}", i + 1)).collect::<Vec<_>>().join(", ");
-        let mut update = c.prepare_cached(&format!("UPDATE {dst} SET {sets} WHERE ts = ?{} AND {}", n + 1, where_keys(n + 2)))?;
-        // The bucket's source rows, series by series, each oldest first.
+        let [before_src, before_dst, update, rows] = self.totals_sql(src, dst);
+        let (mut before_src, mut before_dst, mut update) = (c.prepare_cached(&before_src)?, c.prepare_cached(&before_dst)?, c.prepare_cached(&update)?);
         let rows: Vec<(Vec<String>, Ts, Vec<Option<f64>>)> = c
-            .prepare_cached(&format!("SELECT {keys}, ts, {counters} FROM {src} WHERE ts >= ?1 AND ts < ?2 ORDER BY {keys}, ts"))?
+            .prepare_cached(&rows)?
             .query_map([bucket, bucket + step], |r| {
                 let (ts, values) = read(r, self.keys.len())?;
                 Ok(((0..self.keys.len()).map(|i| r.get(i)).collect::<rusqlite::Result<_>>()?, ts, values))
@@ -219,6 +212,25 @@ impl Table {
             }
         }
         Ok(())
+    }
+
+    /// The statements of `total_counters`: a series' last row before the bucket in
+    /// `src`, and in `dst` (`?1` the bucket, the keys from `?2`: one step back through
+    /// the table's key); the update of a series' row in `dst` (the counters, then its
+    /// time and keys); and the bucket's rows in `src` (`?1` to `?2`), series by series,
+    /// each oldest first.
+    fn totals_sql(&self, src: &str, dst: &str) -> [String; 4] {
+        let (n, keys, counters) = (self.counters.len(), self.keys.join(", "), self.counters.join(", "));
+        // The series' keys, as parameters from `first` on.
+        let where_keys = |first: usize| self.keys.iter().enumerate().map(|(i, k)| format!("{k} = ?{}", first + i)).collect::<Vec<_>>().join(" AND ");
+        let before = |table: &str| format!("SELECT ts, {counters} FROM {table} WHERE {} AND ts < ?1 ORDER BY ts DESC LIMIT 1", where_keys(2));
+        let sets = self.counters.iter().enumerate().map(|(i, k)| format!("{k} = ?{}", i + 1)).collect::<Vec<_>>().join(", ");
+        [
+            before(src),
+            before(dst),
+            format!("UPDATE {dst} SET {sets} WHERE ts = ?{} AND {}", n + 1, where_keys(n + 2)),
+            format!("SELECT {keys}, ts, {counters} FROM {src} WHERE ts >= ?1 AND ts < ?2 ORDER BY {keys}, ts"),
+        ]
     }
 }
 
@@ -1242,7 +1254,7 @@ mod tests {
     /// - `steady` never starts again;
     /// - `restarts` does inside five-minute buckets (once twice in one), and once only
     ///   steps back a little, so that it is past its old value before the bucket ends,
-    ///   and once starts again with an hour's last report;
+    ///   once starts again with a bucket's first report and once with an hour's last;
     /// - `roamer` moves to another AP and back within the hour, starting again each time;
     /// - `away` is gone for over two hours and `back` too, the first counting on
     ///   meanwhile, the second starting again; `brief` is gone for an hour and a half;
@@ -1252,7 +1264,7 @@ mod tests {
         type Client = (&'static str, Ts, std::ops::Range<Ts>, &'static [(Ts, f64)]);
         const CLIENTS: [Client; 7] = [
             ("steady", 3, 0..0, &[]),
-            ("restarts", 7, 0..0, &[(4350, 0.0), (10_830, 0.99), (18_240, 0.0), (18_270, 0.0), (25_170, 0.0)]),
+            ("restarts", 7, 0..0, &[(4350, 0.0), (10_830, 0.99), (18_240, 0.0), (18_270, 0.0), (21_000, 0.0), (25_170, 0.0)]),
             ("roamer", 11, 0..0, &[(4830, 0.0), (7830, 0.0)]),
             ("away", 13, 6000..15_630, &[]),
             ("back", 17, 3000..12_630, &[(12_630, 0.0)]),
@@ -1301,12 +1313,14 @@ mod tests {
     }
 
     /// The roll-up as it was before counters were kept as totals, up to `upto`
-    /// seconds into the run: each bucket's last values and nothing more.
+    /// seconds into the run: each bucket's last values and nothing more, each
+    /// tier's whole buckets only.
     fn roll_up_last_values(conns: &Conns, upto: Ts) {
         let m = &conns[Db::Metrics as usize];
         for (src, dst, step) in [("client_stats", "client_stats_5m", 300), ("client_stats_5m", "client_stats_1h", 3600)] {
-            m.execute(&CLIENT.rollup_sql(src, dst, step), [RUN.0, RUN.0 + upto]).unwrap();
-            write_state(m, &format!("rollup:{dst}"), RUN.0 + upto).unwrap();
+            let upto = RUN.0 + upto / step * step;
+            m.execute(&CLIENT.rollup_sql(src, dst, step), [RUN.0, upto]).unwrap();
+            write_state(m, &format!("rollup:{dst}"), upto).unwrap();
         }
     }
 
@@ -1435,6 +1449,87 @@ mod tests {
         for hour in 1..8 {
             let key = ("steady".to_string(), hour);
             assert_eq!(five[&key], raw[&key], "hour {hour}");
+        }
+    }
+
+    #[test]
+    fn totals_go_on_from_rows_rolled_up_as_last_values_in_the_same_hour() {
+        // An upgrade at 2 h 35: that hour's 1h row is made of 5m rows of both rules.
+        let switch = 9300;
+        let (_dir, mut conns) = with_clients("totals-mid-hour");
+        roll_up_last_values(&conns, switch);
+        maintain(&mut conns, switch + 300);
+        let (_dir, old) = with_clients("totals-mid-hour-old");
+        roll_up_last_values(&old, RUN.1);
+        // No jump: the hours after it count as the raw tier does.
+        assert_tiers_agree(&conns, 3..8);
+        let none = |_: &str, _: Ts| false;
+        let (raw, five, hourly, old_hourly) = (risen(&conns, 0, none), risen(&conns, 1, none), risen(&conns, 2, none), risen(&old, 2, none));
+        // On 5m that hour counts the old rule's steps up to the switch and the raw tier's after it.
+        let (old_part, new_part) = (risen(&old, 1, |_, ts| ts >= RUN.0 + switch), risen(&conns, 0, |_, ts| ts < RUN.0 + switch));
+        for mac in ["steady", "restarts", "roamer"] {
+            let key = (mac.to_string(), 2);
+            assert_eq!(five[&key], [old_part[&key][0] + new_part[&key][0], old_part[&key][1] + new_part[&key][1]], "{mac}");
+            // On 1h it loses what the old rule lost (the roamer's restart before the switch), and no more.
+            assert_eq!(hourly[&key], old_hourly[&key], "{mac}");
+        }
+        let at = |sums: &BTreeMap<(String, Ts), [f64; 2]>, mac: &str| sums[&(mac.to_string(), 2)][0];
+        assert!(at(&hourly, "roamer") < at(&raw, "roamer") && at(&hourly, "steady") == at(&raw, "steady"));
+    }
+
+    #[test]
+    fn a_two_key_tables_totals_go_on_through_restarts() {
+        // Two APs' two radios every 30 s for three hours, each radio's counters starting
+        // again at its own time: inside a bucket, with a bucket's first report, with its last, never.
+        const RADIOS: [(&str, &str, Ts); 4] = [("02:00:00:00:00:01", "ng", 4350), ("02:00:00:00:00:01", "na", 4500), ("02:00:00:00:00:02", "ng", 7470), ("02:00:00:00:00:02", "na", -1)];
+        let mut rows = Vec::new();
+        for (n, (mac, radio, at)) in RADIOS.into_iter().enumerate() {
+            let (mut packets, mut retries) = (9_000_000.0 + n as f64, 400_000.0);
+            for t in (0..3 * 3600).step_by(30) {
+                (packets, retries) = if t == at { (0.0, 0.0) } else { (packets + 900.0 + (t * 7919 % 600) as f64, retries + 40.0) };
+                let mut values = vec![Value::Text(mac.into()), Value::Text(radio.into())];
+                values.extend(std::iter::repeat_n(Value::Null, RADIO.width() - values.len() - RADIO.counters.len()));
+                values.extend([Value::Real(packets), Value::Real(retries)]);
+                rows.push(Write::Metric { table: &RADIO, ts: RUN.0 + t + 3 + n as Ts, values });
+            }
+        }
+        let (_dir, mut conns) = with_rows("totals-radio", rows);
+        maintain(&mut conns, 300);
+        let risen = |tier| {
+            let spec = crate::series::Spec { table: "radio_stats", key: "mac || ' ' || radio", extra: &[], cols: RADIO.counters, only: None };
+            risen_of(&crate::series::load(&conns[Db::Metrics as usize], spec, tier, RUN.0, RUN.0 + RUN.1).unwrap(), |_, _| false)
+        };
+        // Each radio counts the same on every tier after the first hour (a series' first bucket counts nothing).
+        let raw: BTreeMap<_, _> = risen(0).into_iter().filter(|((_, hour), _)| *hour > 0).collect();
+        assert_eq!(raw.len(), 4 * 2);
+        for tier in [1, 2] {
+            let got: BTreeMap<_, _> = risen(tier).into_iter().filter(|((_, hour), _)| *hour > 0).collect();
+            assert_eq!(got, raw, "{}", TIERS[tier].name);
+        }
+    }
+
+    #[test]
+    fn the_totals_read_and_write_a_series_through_its_key() {
+        let dir = temp_dir("totals-plan");
+        std::fs::create_dir_all(&dir).unwrap();
+        migrate(&dir).unwrap();
+        let conns = open_all(&dir).unwrap();
+        let m = &conns[Db::Metrics as usize];
+        // How SQLite finds the rows: the first step of its plan.
+        let plan = |sql: &str| -> String {
+            let mut stmt = m.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let unbound = vec![Value::Null; stmt.parameter_count()];
+            stmt.query_row(params_from_iter(unbound), |r| r.get(3)).unwrap()
+        };
+        for t in TABLES.iter().filter(|t| !t.counters.is_empty()) {
+            let (src, dst) = (t.name.to_string(), format!("{}_5m", t.name));
+            let keys: Vec<String> = t.keys.iter().map(|k| format!("{k}=?")).collect();
+            let keys = keys.join(" AND ");
+            let [before_src, before_dst, update, rows] = t.totals_sql(&src, &dst);
+            assert_eq!(plan(&before_src), format!("SEARCH {src} USING PRIMARY KEY ({keys} AND ts<?)"));
+            assert_eq!(plan(&before_dst), format!("SEARCH {dst} USING PRIMARY KEY ({keys} AND ts<?)"));
+            assert_eq!(plan(&update), format!("SEARCH {dst} USING PRIMARY KEY ({keys} AND ts=?)"));
+            assert_eq!(plan(&rows), format!("SEARCH {src} USING INDEX {src}_ts (ts>? AND ts<?)"));
         }
     }
 
