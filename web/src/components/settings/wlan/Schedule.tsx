@@ -18,9 +18,9 @@ const WEEK_LABEL: Record<(typeof WEEK)[number], string> = {
 const withinDay = (start: number, end: number) =>
   (end - start + 1440) % 1440 || 1440;
 
-/** The day of a period's end, counted from its start's day: an end at midnight counts as the day before. */
+/** The day of a period's end, counted from its start's day: a period of a day or less that ends at midnight ends the same day. */
 const endDay = (start: number, duration: number) =>
-  Math.floor((start + duration - 1) / 1440);
+  Math.floor((start + duration - (duration > 1440 ? 0 : 1)) / 1440);
 
 /** The duration after the end's time of day changes to `t`: a period over a day keeps its end on its day, a shorter one ends within a day of its start. */
 const withEnd = (start: number, duration: number, t: number) =>
