@@ -414,11 +414,12 @@ function Environment() {
   const r = useRadios(86400);
   const now = useNow();
 
-  const shapes = occupancy(n.data?.neighbors ?? [], r.data ?? [], band);
-  const term = q.trim().toLowerCase();
   // One row per network, strongest first (the server merges what our APs
   // heard, leaves out our own BSSIDs and sorts them).
-  const list = (n.data?.neighbors ?? []).filter(
+  const heard = n.data?.neighbors ?? [];
+  const shapes = occupancy(heard, r.data ?? [], band);
+  const term = q.trim().toLowerCase();
+  const list = heard.filter(
     (x) =>
       !term ||
       [x.essid, x.bssid, x.vendor, x.nearest_ap].some((v) =>
@@ -450,7 +451,9 @@ function Environment() {
       <div className="panel">
         <div className="panel-head">
           <b>Neighbouring networks</b>
-          <span className="muted small">{list.length} seen</span>
+          <span className="muted small">
+            {term ? `${list.length} of ${heard.length}` : heard.length} seen
+          </span>
           <span className="spacer" />
           <TextField
             aria-label="Filter neighbouring networks"
@@ -463,7 +466,9 @@ function Environment() {
           {() =>
             list.length === 0 ? (
               <div className="muted small">
-                Nothing heard yet on {bandName(band)}.
+                {heard.length === 0
+                  ? `Nothing heard yet on ${bandName(band)}.`
+                  : "No network matches."}
               </div>
             ) : (
               <div className="table-wrap">

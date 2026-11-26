@@ -72,18 +72,21 @@ export function Overview() {
           value={`${list.filter((d) => d.online).length} / ${list.length}`}
           sub="online"
         />
+        {/* Unknown, not zero, while /api/status hasn't answered. */}
         <Stat
           label="Clients"
-          value={s?.clients_connected ?? 0}
+          value={s ? s.clients_connected : "—"}
           sub={
-            Object.entries(s?.clients_by_band ?? {})
-              .map(([r, n]) => `${n} on ${band(r)}`)
-              .join(" · ") || "none connected"
+            s
+              ? Object.entries(s.clients_by_band)
+                  .map(([r, n]) => `${n} on ${band(r)}`)
+                  .join(" · ") || "none connected"
+              : ""
           }
         />
         <Stat
           label="Weak signal"
-          value={s?.clients_weak ?? 0}
+          value={s ? s.clients_weak : "—"}
           sub={s ? `clients below ${dbm(s.weak_signal_dbm)}` : ""}
         />
         <Stat
