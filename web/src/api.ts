@@ -1229,7 +1229,8 @@ function mergeNewest<T extends { id: number; ts: number }>(prev: T[], add: T[], 
  * cached asks only for the rows stored after its newest, and keeps the `limit` newest; the
  * previous list stays up (`isPlaceholderData`) while another filter's loads. The rows kept are
  * the previous objects, so a memoised row re-renders only when it is new: React Query's own
- * sharing, by index, would copy every row once one is prepended, so it is off.
+ * sharing, by index, would copy every row once one is prepended, so rows are shared by id
+ * (`shareRows`), which also keeps the unchanged rows of a whole refetch (after a reconnect).
  */
 function useNewestList<T extends { id: number; ts: number }>(queryKey: QueryKey, path: string, filter: Record<string, string | number | undefined> & { limit: number }) {
   const qc = useQueryClient();
@@ -1246,7 +1247,7 @@ function useNewestList<T extends { id: number; ts: number }>(queryKey: QueryKey,
       return get<T[]>(`${path}${qs(filter)}`, signal);
     },
     placeholderData: keepPreviousData,
-    structuralSharing: false,
+    structuralSharing: (p, n) => (n === p ? p : shareRows(p as T[] | undefined, n as T[], (r) => String(r.id))),
   });
 }
 
