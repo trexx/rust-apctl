@@ -404,8 +404,9 @@ impl Nightly {
 }
 
 /// The next nightly run (UTC), if enabled: the first minute after now at the
-/// setting's local time, today or on one of the next days (a time skipped by
-/// a summer-time change is skipped that day, as the scheduler skips it).
+/// setting's local time, today or on one of the next days. As the scheduler
+/// runs it: a time skipped by a summer-time change is skipped that day, and a
+/// time repeated by one runs at its first occurrence only.
 fn next_run(cfg: &Settings, tz: Option<&str>, now: Ts) -> Option<Ts> {
     if !cfg.enabled {
         return None;
@@ -419,8 +420,9 @@ fn next_run(cfg: &Settings, tz: Option<&str>, now: Ts) -> Option<Ts> {
     let today = (first + offset(first)).div_euclid(86400);
     (0..3).find_map(|day| {
         let wall = (today + day) * 86400 + target * 60;
-        // The UTC time of that wall-clock time, under the offset before or after a change.
-        [wall - offset(wall), wall - offset(wall - offset(wall))].into_iter().filter(|t| *t >= first && local(*t) == target).min()
+        // The UTC time of that wall-clock time, under the offset before or after a change that day.
+        let t = [wall - offset(wall - 43200), wall - offset(wall + 43200)].into_iter().filter(|t| local(*t) == target).min()?;
+        (t >= first).then_some(t)
     })
 }
 
@@ -814,6 +816,11 @@ mod tests {
         let cfg = Settings { hour: 2, minute: 30, ..settings(Some(&s)) };
         let before = 1_774_742_400; // 2026-03-29 00:00 UTC
         assert_eq!(next_run(&cfg, Some("Europe/Berlin"), before), Some(before + 86400 + 30 * 60));
+        // 02:30 comes twice on 2026-10-25 in Berlin: at 00:30 UTC (summer time), when it runs,
+        // and at 01:30 UTC, when it does not; then the next day's, in winter time.
+        let autumn = 1_792_886_400; // 2026-10-25 00:00 UTC
+        assert_eq!(next_run(&cfg, Some("Europe/Berlin"), autumn), Some(autumn + 30 * 60));
+        assert_eq!(next_run(&cfg, Some("Europe/Berlin"), autumn + 30 * 60), Some(autumn + 86400 + 90 * 60));
     }
 
     #[test]
