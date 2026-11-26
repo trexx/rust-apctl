@@ -56,6 +56,15 @@ const RANGE_OPTIONS = RANGES.map((r) => [r.seconds, r.label] as const);
 
 const MAX_AGE = 400 * 86400;
 
+/** The shortest window the server answers for (series.rs `window`): a shorter one it widens, so the page does too. */
+const MIN_WINDOW = 600;
+
+/** `s` made at least `MIN_WINDOW` long, as the server makes it: a fixed window starts earlier. */
+const atLeastMinWindow = (s: TimeSpan): TimeSpan =>
+  isFixed(s)
+    ? { from: Math.min(s.from, s.to - MIN_WINDOW), to: s.to }
+    : { last: Math.max(s.last, MIN_WINDOW) };
+
 /** The first day of the week in the browser's locale (1 = Monday … 7 = Sunday), Monday where it can't tell. */
 function firstDayOfWeek(): number {
   try {
@@ -70,7 +79,8 @@ function firstDayOfWeek(): number {
 }
 
 /** The page's time span, kept in the URL (`?range=` or `?from=&to=`) so reloads,
- *  links and the Back button keep it. */
+ *  links and the Back button keep it; a zoom or a range shorter than ten minutes
+ *  is widened to ten (`atLeastMinWindow`). */
 export function useTimeSpan(
   defaultLast: number,
 ): [TimeSpan, (s: TimeSpan) => void] {
@@ -79,13 +89,15 @@ export function useTimeSpan(
   const from = Number(params.get("from"));
   const to = Number(params.get("to"));
   const range = Number(params.get("range"));
-  const span: TimeSpan =
+  const span = atLeastMinWindow(
     from > 0 && to > from
       ? { from, to }
       : range > 0
         ? { last: range }
-        : { last: defaultLast };
-  const set = (s: TimeSpan) =>
+        : { last: defaultLast },
+  );
+  const set = (wanted: TimeSpan) => {
+    const s = atLeastMinWindow(wanted);
     setUrl(
       isFixed(s)
         ? { range: null, from: String(s.from), to: String(s.to) }
@@ -95,6 +107,7 @@ export function useTimeSpan(
             to: null,
           },
     );
+  };
   return [span, set];
 }
 
