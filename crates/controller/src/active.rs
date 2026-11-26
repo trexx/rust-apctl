@@ -1432,9 +1432,11 @@ mod tests {
         payload["uptime"] = json!(987654);
         payload["bytes"] = json!(123);
         payload["cfgversion"] = json!("2");
+        // Nor is the port in use (the speed limits list the AP's Ethernet devices).
+        payload["uplink"] = json!("eth1");
         assert!(Arc::ptr_eq(&first, &render(&state, &payload)), "reused");
         // Each field the generator reads makes a new render, equal to one made from scratch.
-        for (field, value) in [("inform_ip", json!("192.0.2.99")), ("has_eth1", json!(true)), ("wifi_caps", json!(0)), ("uplink", json!("eth1"))] {
+        for (field, value) in [("inform_ip", json!("192.0.2.99")), ("has_eth1", json!(true)), ("wifi_caps", json!(0))] {
             let before = render(&state, &payload);
             payload[field] = value;
             let after = render(&state, &payload);
