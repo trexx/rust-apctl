@@ -1353,17 +1353,25 @@ mod tests {
 
     /// What each client's byte counters rose by in each hour of the run, as the views
     /// add a tier's samples up (`deltas`); without the steps `but` names (client, time).
+    /// The fixtures' counters are never missing, so a step from or to a sample without one panics.
     fn risen(conns: &Conns, tier: usize, but: impl Fn(&str, Ts) -> bool) -> BTreeMap<(String, Ts), [f64; 2]> {
-        risen_of(&client_samples(conns, tier), but)
+        risen_of(&client_samples(conns, tier), false, but)
     }
 
-    /// The same of any series with two counters (a step from or to a sample without one counts nothing).
-    fn risen_of(loaded: &crate::series::Loaded, but: impl Fn(&str, Ts) -> bool) -> BTreeMap<(String, Ts), [f64; 2]> {
+    /// The same, of clients whose counters are missing at times: such a step counts nothing, as in the views.
+    fn risen_with_gaps(conns: &Conns, tier: usize, but: impl Fn(&str, Ts) -> bool) -> BTreeMap<(String, Ts), [f64; 2]> {
+        risen_of(&client_samples(conns, tier), true, but)
+    }
+
+    /// The same of any series with two counters; a step from or to a sample without one counts
+    /// nothing with `gaps`, else panics.
+    fn risen_of(loaded: &crate::series::Loaded, gaps: bool, but: impl Fn(&str, Ts) -> bool) -> BTreeMap<(String, Ts), [f64; 2]> {
         let mut out: BTreeMap<(String, Ts), [f64; 2]> = BTreeMap::new();
         for (key, (_, samples)) in loaded {
             for d in crate::series::deltas(samples, RUN.0).filter(|d| !but(key, d.ts)) {
+                let inc = |col| d.inc(col).or(gaps.then_some(0.0)).unwrap_or_else(|| panic!("{key} at {}: a counter is missing", d.ts - RUN.0));
                 let sum = out.entry((key.clone(), (d.ts - RUN.0) / 3600)).or_default();
-                *sum = [sum[0] + d.inc(0).unwrap_or(0.0), sum[1] + d.inc(1).unwrap_or(0.0)];
+                *sum = [sum[0] + inc(0), sum[1] + inc(1)];
             }
         }
         out
@@ -1518,7 +1526,7 @@ mod tests {
         maintain(&mut conns, 300);
         let risen = |tier| {
             let spec = crate::series::Spec { table: "radio_stats", key: "mac || ' ' || radio", extra: &[], cols: RADIO.counters, only: None };
-            risen_of(&crate::series::load(&conns[Db::Metrics as usize], spec, tier, RUN.0, RUN.0 + RUN.1).unwrap(), |_, _| false)
+            risen_of(&crate::series::load(&conns[Db::Metrics as usize], spec, tier, RUN.0, RUN.0 + RUN.1).unwrap(), false, |_, _| false)
         };
         // Each radio counts the same on every tier after the first hour (a series' first bucket counts nothing).
         let raw: BTreeMap<_, _> = risen(0).into_iter().filter(|((_, hour), _)| *hour > 0).collect();
@@ -1576,9 +1584,9 @@ mod tests {
         maintain(&mut conns, 300);
         // After the first hour (a series' first bucket counts nothing), all three tiers count
         // the same: what the raw tier loses on each side of the missing value, and no more.
-        let raw = risen(&conns, 0, |_, _| false);
+        let raw = risen_with_gaps(&conns, 0, |_, _| false);
         for tier in [1, 2] {
-            let got = risen(&conns, tier, |_, _| false);
+            let got = risen_with_gaps(&conns, tier, |_, _| false);
             for hour in 1..5 {
                 let key = ("gap".to_string(), hour);
                 assert!(got[&key] == raw[&key] && raw[&key][0] > 1_000_000.0, "hour {hour} on {}: {:?}, raw {:?}", TIERS[tier].name, got[&key], raw[&key]);
@@ -1625,9 +1633,9 @@ mod tests {
         }
         // After the first hour (a series' first bucket counts nothing), all three tiers count
         // the same; but 5m, which has no tx_bytes to count the bucket it is back in from.
-        let raw = risen(&conns, 0, |_, _| false);
+        let raw = risen_with_gaps(&conns, 0, |_, _| false);
         for (tier, but) in [(1, RUN.0 + back..RUN.0 + back + 300), (2, 0..0)] {
-            let (got, tx) = (risen(&conns, tier, |_, _| false), risen(&conns, 0, |mac, ts| mac == "returns" && but.contains(&ts)));
+            let (got, tx) = (risen_with_gaps(&conns, tier, |_, _| false), risen_with_gaps(&conns, 0, |mac, ts| mac == "returns" && but.contains(&ts)));
             for hour in 1..5 {
                 for mac in ["gone", "returns"] {
                     let key = (mac.to_string(), hour);
