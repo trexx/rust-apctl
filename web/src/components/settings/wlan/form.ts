@@ -26,6 +26,10 @@ export function wlanForm(w: WlanSettings | null): WlanForm {
       group_rekey: 0,
       // Unset, client isolation follows Guest; a new SSID has it off.
       l2_isolation: false,
+      // Their controls have no fallback (a stored SSID's view always has
+      // them, as the APs read them): a new SSID is created with these.
+      minrate_setting_preference: "auto",
+      mac_filter_policy: "allow",
     };
   const {
     id: _id,
