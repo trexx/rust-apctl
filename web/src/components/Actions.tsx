@@ -1,6 +1,7 @@
 import { Suspense, useState } from "react";
 import {
   blockClient,
+  clientControlsKey,
   forgetAp,
   keys,
   kickClient,
@@ -162,6 +163,7 @@ export function ClientActions({
   // A speed limit also changes who uses each group.
   const { busy, msg, run } = useRunner([
     keys.client(mac),
+    clientControlsKey(mac),
     keys.clients(),
     keys.settings("usergroups"),
   ]);

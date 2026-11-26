@@ -1108,6 +1108,16 @@ export const useClientNames = (): Names =>
 export const useClient = (mac: Mac) =>
   useQuery({ queryKey: keys.client(mac), queryFn: getting<ClientDetail>(`/api/clients/${mac}`) });
 
+/** A client's block, lock and own speed limit, from the settings. */
+export type ClientControls = Pick<ClientDetail, "blocked" | "locked_to" | "usergroup_id">;
+
+/** `useClientControls`' key: its own, as every query under `keys.client` holds a ClientDetail. */
+export const clientControlsKey = (mac: Mac): QueryKey => ["client-controls", mac];
+
+/** The controls of a client apctl has no record of (`useClient` answered 404), which the settings may still block, lock or limit; asked only when `enabled`. */
+export const useClientControls = (mac: Mac, enabled: boolean) =>
+  useQuery({ queryKey: clientControlsKey(mac), queryFn: getting<ClientControls>(`/api/clients/${mac}/controls`), enabled });
+
 /**
  * When the live socket last reconnected or was told to resync: a list or live series cached before then
  * is fetched whole, since what it missed was never announced (and a restored backup restarts the ids and
