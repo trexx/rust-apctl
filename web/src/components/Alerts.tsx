@@ -109,6 +109,8 @@ export function AlertBell() {
   const unread = a.data?.unread ?? 0;
   const openNow = a.data?.open ?? 0;
   const list = a.data?.alerts ?? [];
+  // The count is over every alert kept, the list the newest 20.
+  const olderUnread = unread - list.filter((x) => !x.read).length;
   const readAll = () => void run(markAlertsRead);
   return (
     <div className="bell-wrap" ref={box}>
@@ -171,6 +173,9 @@ export function AlertBell() {
                 </li>
               ))}
             </ul>
+          )}
+          {olderUnread > 0 && (
+            <div className="muted small">and {olderUnread} older unread</div>
           )}
           <div className="small">
             <Link to="/settings#notifications" onClick={() => setOpen(false)}>
