@@ -781,8 +781,8 @@ fn valid_id(id: &str) -> bool {
 /// in place (and out of the pre-restore backup), and what the config.db it
 /// replaces holds besides the settings is kept too: its history (events,
 /// connections, neighbours, scans, dry runs), the clients without a name and
-/// the alerts no longer open are copied into the staged file first (see
-/// [`keep_history`]).
+/// its alerts (those resolved since the backup and those raised since) are
+/// copied into the staged file first (see [`keep_history`]).
 ///
 /// A restore that fails before any file has left staging is logged and set
 /// aside (`pending.failed`, shown on the backups page) and apctl starts with
@@ -943,11 +943,13 @@ fn kept_tables() -> impl Iterator<Item = &'static str> {
 }
 
 /// Copies into a settings-only backup's staged config.db what it left out and the
-/// config.db it replaces (`live`) holds: the history tables' rows, and the
-/// clients and alerts it does not have. The restore then puts the settings back
-/// and keeps the event log, the connection history, the neighbours and the
-/// clients as they are; a row the backup does hold (a named client, an alert open
-/// when it was made) stays the backup's.
+/// config.db it replaces (`live`) holds: the history tables' rows, the clients it
+/// does not have, and the alerts. The restore then puts the settings back and keeps
+/// the event log, the connection history, the neighbours, the clients and the
+/// alerts as they are; a named client the backup holds stays the backup's. An
+/// alert the backup holds too is taken as `live` has it (one open when the backup
+/// was made, as it ended), and one open in the backup alone gives way to an open
+/// one of `live` for the same thing, so no two are open for one.
 ///
 /// One transaction on the staged file, synced when it commits; `live` is only
 /// read. Rows are told apart by their keys, so a copy cut off after its commit
@@ -974,7 +976,17 @@ fn keep_history(staged: &Path, live: &Path) -> Result<()> {
             continue;
         }
         let columns = shared.join(", ");
-        tx.execute(&format!("INSERT OR IGNORE INTO main.\"{table}\" ({columns}) SELECT {columns} FROM live.\"{table}\""), []).with_context(|| format!("copying {table}"))?;
+        // An alert is the record of what happened: `live` knows how one open in the backup ended.
+        let or = if table == "alerts" { "REPLACE" } else { "IGNORE" };
+        tx.execute(&format!("INSERT OR {or} INTO main.\"{table}\" ({columns}) SELECT {columns} FROM live.\"{table}\""), []).with_context(|| format!("copying {table}"))?;
+        if table == "alerts" {
+            tx.execute(
+                "DELETE FROM main.alerts WHERE resolved_ts IS NULL AND id NOT IN (SELECT id FROM live.alerts)
+                     AND EXISTS (SELECT 1 FROM live.alerts l WHERE l.resolved_ts IS NULL AND l.key = alerts.key AND l.entity = alerts.entity)",
+                [],
+            )
+            .context("closing alerts open twice")?;
+        }
     }
     tx.commit()?;
     c.execute_batch("DETACH DATABASE live;")?;
@@ -1843,8 +1855,8 @@ mod tests {
 
     /// A data directory as [`data`] makes it, with settings and a row in every history table;
     /// a settings-only backup of it; then a day's changes: new settings, more history, a client
-    /// renamed and a new one, the open alert resolved and another raised. The backup is staged
-    /// and marked to be restored.
+    /// renamed and a new one, the open alert resolved and then raised again (a new id, the same
+    /// key and entity), and another raised. The backup is staged and marked to be restored.
     fn settings_only_restore(name: &str) -> (TestDir, Backups, String) {
         let src = data(name);
         let c = Connection::open(src.join("config.db")).unwrap();
@@ -1867,7 +1879,8 @@ mod tests {
              INSERT INTO clients (mac, hostname, last_seen) VALUES ('aa:aa:aa:aa:aa:04', 'later', 20);
              UPDATE clients SET hostname = 'renamed since' WHERE mac = 'aa:aa:aa:aa:aa:02';
              UPDATE alerts SET resolved_ts = 20 WHERE id = 'open';
-             INSERT INTO alerts (id, ts, key, category, severity, entity, title, message, tag) VALUES ('later', 20, 'k4', 'c', 'warning', 'e', 't', 'm', 'g');",
+             INSERT INTO alerts (id, ts, key, category, severity, entity, title, message, tag) VALUES ('later', 20, 'k4', 'c', 'warning', 'e', 't', 'm', 'g'),
+                 ('again', 30, 'k1', 'c', 'warning', 'e', 't', 'm', 'g');",
         )
         .unwrap();
         drop(c);
@@ -1894,7 +1907,7 @@ mod tests {
         let (src, b, id) = settings_only_restore("keep-history");
         let config = src.join("config.db");
         let before = kept(&config);
-        assert_eq!(before.iter().map(|(t, rows)| (*t, rows.len())).collect::<Vec<_>>(), [("events", 3), ("connections", 2), ("neighbors", 2), ("spectrum", 1), ("dryrun_results", 1), ("clients", 4), ("alerts", 4)]);
+        assert_eq!(before.iter().map(|(t, rows)| (*t, rows.len())).collect::<Vec<_>>(), [("events", 3), ("connections", 2), ("neighbors", 2), ("spectrum", 1), ("dryrun_results", 1), ("clients", 4), ("alerts", 5)]);
         let staged = kept(&b.staging().join(&id).join("config.db"));
         assert_eq!(staged.iter().map(|(_, rows)| rows.len()).collect::<Vec<_>>(), [0, 0, 0, 0, 0, 1, 1], "the backup: no history, the named client and the open alert");
         apply_pending(&b);
@@ -1906,17 +1919,19 @@ mod tests {
         assert_eq!(text("SELECT json FROM controller_state"), "{\"as\": \"backed up\"}");
         assert_eq!(text("SELECT alias FROM client_aliases"), "Printer");
         // The rest is as it was: the event log, the connections (ids and all), the neighbours,
-        // the scans, the dry runs, the clients without a name and the alerts not open then.
+        // the scans, the dry runs, the clients without a name and the alerts.
         let after = kept(&config);
         for ((table, was), (_, is)) in before.iter().zip(&after) {
             match *table {
-                // What the backup held is the backup's: the named client, and the alert as open as it was.
+                // What the backup held is the backup's: the named client.
                 "clients" => assert_eq!(is.iter().filter(|row| !was.contains(row)).collect::<Vec<_>>(), [&staged[5].1[0]], "{is:?}"),
-                "alerts" => assert_eq!(is.iter().filter(|row| !was.contains(row)).collect::<Vec<_>>(), [&staged[6].1[0]], "{is:?}"),
                 _ => assert_eq!(is, was, "{table}"),
             }
             assert_eq!(is.len(), was.len(), "{table}");
         }
+        // One alert is open for the thing raised again, and the one the backup held open is as it ended.
+        assert_eq!(text("SELECT group_concat(id) FROM alerts WHERE key = 'k1' AND entity = 'e' AND resolved_ts IS NULL"), "again");
+        assert_eq!(count(&config, "SELECT resolved_ts FROM alerts WHERE id = 'open'"), 20);
         assert_eq!(count(&config, "SELECT COUNT(*) FROM sessions"), 0, "a restore ends every session");
         // What it replaced is saved whole.
         let pre = list(&b).into_iter().find(|x| x.kind == Kind::PreRestore).unwrap();
@@ -1948,6 +1963,23 @@ mod tests {
         }
         assert_eq!((rows(&once, "spectrum").len(), rows(&once, "clients").len()), (0, 4));
         assert_eq!(count(&staged, "SELECT COUNT(*) FROM connections WHERE detail = '{\"a\": 1}'"), 1, "by name, into the column made for it");
+    }
+
+    #[test]
+    fn an_alert_open_in_the_backup_alone_gives_way_to_one_open_now_for_the_same_thing() {
+        let (src, b, id) = settings_only_restore("keep-alerts");
+        let (staged, live) = (b.staging().join(&id).join("config.db"), src.join("config.db"));
+        // The replaced database no longer has the alert the backup holds open (as after a
+        // restore of another backup), and has the same thing open again; another open alert
+        // the backup alone holds has nothing open beside it.
+        Connection::open(&live).unwrap().execute_batch("DELETE FROM alerts WHERE id = 'open';").unwrap();
+        Connection::open(&staged)
+            .unwrap()
+            .execute_batch("INSERT INTO alerts (id, ts, key, category, severity, entity, title, message, tag) VALUES ('only', 5, 'k5', 'c', 'warning', 'e', 't', 'm', 'g');")
+            .unwrap();
+        keep_history(&staged, &live).unwrap();
+        let open: String = Connection::open(&staged).unwrap().query_row("SELECT group_concat(id, ',') FROM (SELECT id FROM alerts WHERE resolved_ts IS NULL ORDER BY id)", [], |r| r.get(0)).unwrap();
+        assert_eq!(open, "again,later,only");
     }
 
     #[test]
