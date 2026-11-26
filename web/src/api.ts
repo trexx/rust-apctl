@@ -1605,10 +1605,12 @@ export function useLiveUpdates(): void {
           }
           // A scan, including one started in another tab: the status lists it until a later full inform, polls while it does, and
           // `useChannelAi` refetches the plan, neighbours and links once it is done.
+          if (msg.kind === "ap_scan_done") scanAnnounced = true;
           if (msg.kind === "channel_plan" || msg.kind === "ap_scan_done") invalidate(keys.channelAi());
           if (msg.kind === "network_threat") invalidate(keys.threats(), 0, true);
           // Connected, gone, roamed, renamed, blocked: its page shows it. Several renames at once name no client: any page may.
-          if (msg.client_mac) invalidate(keys.client(msg.client_mac));
+          // A client apctl has no record of shows its block, lock and speed limit from their own query.
+          if (msg.client_mac) for (const key of [keys.client(msg.client_mac), clientControlsKey(msg.client_mac)]) invalidate(key);
           else if (msg.kind === "client_renamed") invalidate(keys.client());
           if (msg.kind === "client_renamed") invalidate(keys.clientNames());
           // A client without a name may have reported one as it connected.
@@ -1769,6 +1771,10 @@ export interface WlanSettings extends WlanFields {
   psk: boolean;
   /** How its security reads for people (the Networks page's label): also a security the editor doesn't offer. */
   security: string;
+  /** As the APs are given it: "deny" when the settings have none. */
+  mac_filter_policy: "allow" | "deny";
+  /** "auto" only when the settings say so. */
+  minrate_setting_preference: "auto" | "manual";
 }
 
 export interface WlanSettingsList {
@@ -1843,7 +1849,8 @@ export interface DeviceSettings {
   led_override_color_brightness: number | null;
   outdoor_mode_override: "default" | "on" | "off" | null;
   bandsteering_mode: "off" | "equal" | "prefer_5g" | null;
-  atf_enabled: boolean | null;
+  /** As the AP is given it (unset is on, but off on the models without it). */
+  atf_enabled: boolean;
   green_ap_enabled: boolean | null;
   resetbtn_enabled: "on" | "off" | null;
   jumboframe_enabled: boolean | null;
@@ -1949,6 +1956,12 @@ const scansDone = (prev: ChannelAiStatus | undefined, next: ChannelAiStatus): st
   [...new Set(prev?.scans.map((s) => s.band))].filter((band) => !next.scans.some((s) => s.band === band));
 
 /**
+ * Set by an AP's `ap_scan_done`, cleared by the status fetch it causes: when that fetch already lists no scan (the inform that told of
+ * the scan ended it too, so this tab never saw it listed), the scan is done all the same.
+ */
+let scanAnnounced = false;
+
+/**
  * Polls quickly while a run or a scan is under way. When a band's scans are done, the plan, the neighbours and the links are fetched
  * again, `STORED` ms on: the scan's results come with each AP's next full inform, whose rows commit up to a second later.
  */
@@ -1959,7 +1972,9 @@ export function useChannelAi() {
     queryFn: async ({ signal }) => {
       const prev = qc.getQueryData<ChannelAiStatus>(keys.channelAi());
       const next = await get<ChannelAiStatus>("/api/rf/channel-ai", signal);
-      if (scansDone(prev, next).length)
+      const announced = scanAnnounced && !next.scans.length;
+      if (announced) scanAnnounced = false;
+      if (announced || scansDone(prev, next).length)
         window.setTimeout(() => {
           for (const key of [keys.rfPlan(), keys.rfNeighbors(), keys.rfLinks()]) void qc.invalidateQueries({ queryKey: key });
         }, STORED);
