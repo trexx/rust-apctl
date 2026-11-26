@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -298,8 +298,9 @@ CREATE TABLE IF NOT EXISTS dryrun_results (
 CREATE INDEX IF NOT EXISTS dryrun_ts ON dryrun_results (ts);
 CREATE TABLE IF NOT EXISTS managed_devices (
     mac TEXT PRIMARY KEY, cfgversion TEXT, content TEXT, gcm INTEGER NOT NULL DEFAULT 0, updated INTEGER NOT NULL);
+-- cred: which of its user's hash lines the session was made under (see `auth::Users::cred`).
 CREATE TABLE IF NOT EXISTS sessions (
-    token_hash TEXT PRIMARY KEY, username TEXT NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL);
+    token_hash TEXT PRIMARY KEY, username TEXT NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL, cred TEXT);
 CREATE TABLE IF NOT EXISTS client_aliases (
     mac TEXT PRIMARY KEY, alias TEXT, note TEXT, updated INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS device_config (
@@ -388,10 +389,12 @@ fn open_ro(path: &Path) -> Result<Connection> {
 }
 
 /// Columns added to config tables after their first release.
-const CONFIG_COLUMNS: [(&str, &str, &str); 2] = [("connections", "detail", "TEXT"), ("devices", "offline", "INTEGER NOT NULL DEFAULT 0")];
+const CONFIG_COLUMNS: [(&str, &str, &str); 3] = [("connections", "detail", "TEXT"), ("devices", "offline", "INTEGER NOT NULL DEFAULT 0"), ("sessions", "cred", "TEXT")];
 
-fn migrate(dir: &Path) -> Result<()> {
-    let config = open_rw(&dir.join(Db::Config.file()))?;
+/// Brings a config.db's tables, indexes and columns up to date: the live one's at
+/// every start, and a settings-only backup's before a restore copies the current
+/// history into it (see `backup::keep_history`).
+pub fn update_config_schema(config: &Connection) -> Result<()> {
     config.execute_batch(CONFIG_SCHEMA)?;
     for (table, col, ty) in CONFIG_COLUMNS {
         let has: bool = config.query_row(&format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = ?1"), [col], |r| r.get::<_, i64>(0))? > 0;
@@ -399,6 +402,12 @@ fn migrate(dir: &Path) -> Result<()> {
             config.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} {ty}"))?;
         }
     }
+    Ok(())
+}
+
+fn migrate(dir: &Path) -> Result<()> {
+    let config = open_rw(&dir.join(Db::Config.file()))?;
+    update_config_schema(&config)?;
     // Upgrade events carry no firmware link (a custom one may hold a credential, and the
     // event log is open to read-only users): it goes from those stored before.
     config.execute(
@@ -510,7 +519,53 @@ struct Health {
     /// Write batches lost in a row (their transaction rolled back: disk full, an I/O
     /// error, a read-only file system); back to 0 once one commits.
     lost_batches: AtomicU32,
+    /// The writes queued and not yet taken by the writer thread.
+    backlog: AtomicUsize,
+    /// Since when ([`mono_ms`]) the backlog has been over [`BACKLOG_LIMIT`] without a
+    /// break; 0 while it is not.
+    over_since: AtomicU64,
 }
+
+impl Health {
+    /// A write is about to be queued; `now` gives the time ([`mono_ms`]), asked only over the limit.
+    fn queued(&self, now: impl FnOnce() -> u64) {
+        if self.backlog.fetch_add(1, Ordering::Relaxed) >= BACKLOG_LIMIT {
+            // Kept from the write that took the backlog over the limit.
+            let _ = self.over_since.compare_exchange(0, now(), Ordering::Relaxed, Ordering::Relaxed);
+        }
+    }
+
+    /// The writer thread took a write off its queue.
+    fn taken(&self) {
+        if self.backlog.fetch_sub(1, Ordering::Relaxed) <= BACKLOG_LIMIT + 1 && self.over_since.load(Ordering::Relaxed) != 0 {
+            self.over_since.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// See [`Writer::behind`]; `now` as [`mono_ms`] gives it.
+    fn behind(&self, now: u64) -> bool {
+        let since = self.over_since.load(Ordering::Relaxed);
+        since != 0 && self.backlog.load(Ordering::Relaxed) > BACKLOG_LIMIT && now.saturating_sub(since) >= BEHIND_AFTER.as_millis() as u64
+    }
+}
+
+/// Milliseconds on the monotonic clock, counted from an hour before its first use:
+/// 0 is never a time (and a test can name one before the first).
+fn mono_ms() -> u64 {
+    static BASE: LazyLock<Instant> = LazyLock::new(Instant::now);
+    3_600_000 + BASE.elapsed().as_millis() as u64
+}
+
+/// Queued writes past which the writer is too far behind for more syslog: the
+/// engine stores no log line while the backlog is over it (see `Engine::log`),
+/// so the queue, which has no bound of its own, is not filled by the one input
+/// any host on the network can send without limit. Some 30 MB of log rows.
+pub const BACKLOG_LIMIT: usize = 100_000;
+
+/// How long the backlog stays over [`BACKLOG_LIMIT`] before [`Writer::behind`]
+/// says so: a burst the writer works off, or one long maintenance, is not yet a
+/// writer that is stuck.
+const BEHIND_AFTER: Duration = Duration::from_secs(60);
 
 /// Batches lost in a row (about a second each) before [`Writer::failing`] says so:
 /// one bad batch is not yet a disk that takes nothing.
@@ -524,8 +579,12 @@ pub struct Writer {
 
 impl Writer {
     pub fn send(&self, w: Write) {
+        // Counted before it is queued, so the writer never takes one not counted yet.
+        self.health.queued(mono_ms);
         // Fails only once the writer has stopped, which `stopped` reports.
-        let _ = self.tx.send(Msg::Write(w));
+        if self.tx.send(Msg::Write(w)).is_err() {
+            self.health.taken();
+        }
     }
 
     pub fn exec(&self, db: Db, sql: &'static str, params: Vec<Value>) {
@@ -550,6 +609,37 @@ impl Writer {
     /// nothing is being stored, though the writer keeps trying.
     pub fn failing(&self) -> bool {
         self.health.lost_batches.load(Ordering::Relaxed) >= FAILING_AFTER
+    }
+
+    /// The writes queued and not yet taken by the writer thread.
+    pub fn backlog(&self) -> usize {
+        self.health.backlog.load(Ordering::Relaxed)
+    }
+
+    /// True once the backlog has stayed over [`BACKLOG_LIMIT`] for [`BEHIND_AFTER`]:
+    /// the writer is stuck (a volume that hangs), or far slower than what is queued.
+    pub fn behind(&self) -> bool {
+        self.health.behind(mono_ms())
+    }
+
+    /// As the writer thread ending raises it.
+    #[cfg(test)]
+    pub(crate) fn mark_stopped(&self) {
+        self.health.stopped.store(true, Ordering::Relaxed);
+    }
+
+    /// As the writer thread taking `n` writes off its queue would lower the backlog.
+    #[cfg(test)]
+    pub(crate) fn taken(&self, n: usize) {
+        (0..n).for_each(|_| self.health.taken());
+    }
+
+    /// Makes the backlog look over its limit for `by` longer.
+    #[cfg(test)]
+    pub(crate) fn age_backlog(&self, by: Duration) {
+        let since = self.health.over_since.load(Ordering::Relaxed);
+        assert!(since != 0, "the backlog is not over its limit");
+        self.health.over_since.store(since - by.as_millis() as u64, Ordering::Relaxed);
     }
 }
 
@@ -622,12 +712,14 @@ fn open_all(dir: &Path) -> Result<Conns> {
 /// queued together, share one transaction.
 const BATCH: Duration = Duration::from_secs(1);
 
-/// How often an idle writer looks at the time for its maintenance.
-const IDLE_POLL: Duration = Duration::from_millis(250);
+/// How often the writer does its maintenance (see `maintenance`).
+const MAINTENANCE: Duration = Duration::from_secs(300);
 
 /// The channel to the writer stays unbounded: the engine and the request
 /// handlers must never block on the disk, and the writer drains a second's
-/// worth of writes per commit, far more than the APs produce.
+/// worth of writes per commit, far more than the APs produce. Its backlog is
+/// counted instead (`Health::backlog`): past [`BACKLOG_LIMIT`] the engine
+/// queues no more syslog lines, and /healthz reports one that stays there.
 ///
 /// A batch is committed once its first write is [`BATCH`] old, at 5000 writes,
 /// or for a Flush: any write is committed within about a second of being queued
@@ -643,13 +735,15 @@ fn writer_loop(dir: &Path, rx: Receiver<Msg>, health: &Health) -> Result<()> {
     // When the pending batch's first write came; None while nothing is pending.
     let mut batch_since: Option<Instant> = None;
     // The first maintenance a minute after start, with the hourly retention (see `maintenance`).
-    let mut last_maintenance = Instant::now().checked_sub(Duration::from_secs(240)).unwrap_or_else(Instant::now);
+    let mut last_maintenance = Instant::now().checked_sub(MAINTENANCE - Duration::from_secs(60)).unwrap_or_else(Instant::now);
     let mut last_hourly: Option<Instant> = None;
     loop {
-        let wait = batch_since.map_or(IDLE_POLL, |t| BATCH.saturating_sub(t.elapsed()));
+        // Until the pending batch is due; with none, until the next maintenance.
+        let wait = batch_since.map_or_else(|| MAINTENANCE.saturating_sub(last_maintenance.elapsed()), |t| BATCH.saturating_sub(t.elapsed()));
         match rx.recv_timeout(wait) {
             Ok(Msg::Flush(ack)) => acks.push(ack),
             Ok(Msg::Write(w)) => {
+                health.taken();
                 batch_since.get_or_insert_with(Instant::now);
                 pending.push(w);
             }
@@ -669,7 +763,7 @@ fn writer_loop(dir: &Path, rx: Receiver<Msg>, health: &Health) -> Result<()> {
                 committed = true;
             }
         }
-        if last_maintenance.elapsed() >= Duration::from_secs(300) {
+        if last_maintenance.elapsed() >= MAINTENANCE {
             committed &= commit(&mut conns, &mut pending, health);
             batch_since = None;
             let hourly = last_hourly.is_none_or(|t| t.elapsed() >= Duration::from_secs(3600));
@@ -1265,6 +1359,49 @@ mod tests {
         let n: i64 = store.read(Db::Config, |c| Ok(c.query_row("SELECT COUNT(*) FROM client_aliases", [], |r| r.get(0))?)).unwrap();
         assert_eq!(n, 1, "committed well before the usual one-second batch");
         assert!(!writer.stopped());
+    }
+
+    #[test]
+    fn the_backlog_counts_the_writes_queued_and_not_yet_taken() {
+        let dir = temp_dir("backlog");
+        let (_store, writer) = Store::open(&dir).unwrap();
+        for _ in 0..50 {
+            writer.exec(Db::Config, "INSERT OR REPLACE INTO client_aliases (mac, alias, updated) VALUES ('a', 'x', 1)", vec![]);
+        }
+        assert!(writer.flush(Duration::from_secs(5)));
+        assert_eq!(writer.backlog(), 0, "all taken, a Flush is not counted");
+        // No thread takes these: each stays counted.
+        let (writer, _kept) = capture();
+        for _ in 0..3 {
+            writer.exec(Db::Config, "SELECT 1", vec![]);
+        }
+        assert_eq!(writer.backlog(), 3);
+        // A writer that has stopped takes nothing, and nothing is counted as waiting for it.
+        let (writer, kept) = capture();
+        drop(kept);
+        writer.exec(Db::Config, "SELECT 1", vec![]);
+        assert_eq!(writer.backlog(), 0);
+    }
+
+    #[test]
+    fn a_writer_is_behind_once_its_backlog_has_stayed_over_the_limit() {
+        let h = Health::default();
+        let grace = BEHIND_AFTER.as_millis() as u64;
+        for _ in 0..BACKLOG_LIMIT {
+            h.queued(|| unreachable!("the time is asked only over the limit"));
+        }
+        assert!(!h.behind(u64::MAX), "at the limit is not over it");
+        h.queued(|| 1000);
+        h.queued(|| 5000);
+        assert!(!h.behind(1000 + grace - 1) && h.behind(1000 + grace), "counted from the write that went over");
+        // Back at the limit, if only for one write: the count starts again.
+        h.taken();
+        assert!(h.behind(1000 + grace), "still over");
+        h.taken();
+        h.queued(|| 9000);
+        assert!(!h.behind(1000 + grace) && !h.behind(9000 + grace - 1) && h.behind(9000 + grace));
+        h.taken();
+        assert!(!h.behind(u64::MAX));
     }
 
     #[test]

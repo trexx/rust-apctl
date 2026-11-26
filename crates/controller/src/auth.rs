@@ -4,7 +4,9 @@
 //! Session tokens are 256 random bits. Only their SHA-256 is kept (in memory
 //! and in `config.db`), so a copy of the database cannot be used to log in.
 //! Sessions slide: using one extends it, and its cookie, to 30 days from then
-//! (at most once a day).
+//! (at most once a day). A session lasts no longer than the line of the users
+//! file it was made under: a start after the line changed (a new password) or
+//! went ends it.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -105,6 +107,13 @@ impl Users {
         self.hashes.len()
     }
 
+    /// A fingerprint of a user's hash line, stored with each session made under it
+    /// (see `Auth::new`): the first 16 hex characters of its SHA-256. None for a
+    /// user not in the file.
+    fn cred(&self, user: &str) -> Option<String> {
+        self.hashes.get(user).map(|h| hex::encode(&Sha256::digest(h.as_bytes())[..8]))
+    }
+
     /// Checks a password. Unknown users cost the same as wrong passwords, so
     /// timing does not reveal which usernames exist: they are checked against
     /// a real user's hash, which no password can pass for them.
@@ -152,14 +161,29 @@ impl Auth {
     pub fn new(users: Users, store: &Store, writer: Writer, proxies: Arc<Proxies>) -> Result<Auth> {
         let now = clock::now_ts();
         let rows = store.read(Db::Config, |c| {
-            let mut stmt = c.prepare("SELECT token_hash, username, expires FROM sessions WHERE expires > ?1")?;
+            let mut stmt = c.prepare("SELECT token_hash, username, expires, cred FROM sessions WHERE expires > ?1")?;
             let rows = stmt
-                .query_map([now], |r| Ok((r.get::<_, String>(0)?, Session { user: r.get(1)?, expires: r.get(2)? })))?
+                .query_map([now], |r| Ok((r.get::<_, String>(0)?, Session { user: r.get(1)?, expires: r.get(2)? }, r.get::<_, Option<String>>(3)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows)
         })?;
-        // Sessions of users that were removed from the file stop working.
-        let sessions = rows.into_iter().filter(|(_, s)| users.hashes.contains_key(&s.user)).collect();
+        // A session is kept only under the hash line it was made under: one whose
+        // user has a new line since (a changed password) or is no longer in the file
+        // ends here, and its row goes, so that putting the line back does not bring
+        // it back. A row from before sessions carried this (no fingerprint) ends too.
+        let mut sessions = HashMap::new();
+        let mut ended = 0;
+        for (hash, session, cred) in rows {
+            if cred.is_some() && cred == users.cred(&session.user) {
+                sessions.insert(hash, session);
+            } else {
+                ended += 1;
+                writer.exec(Db::Config, "DELETE FROM sessions WHERE token_hash = ?1", vec![Sql::Text(hash)]);
+            }
+        }
+        if ended > 0 {
+            tracing::info!("ended {ended} session(s) made under a line of the users file that has changed or gone since, or before sessions were tied to one: those browsers log in again");
+        }
         Ok(Auth { users, sessions: Mutex::new(sessions), failures: Mutex::default(), writer, proxies, logouts: tokio::sync::watch::Sender::new(()) })
     }
 
@@ -174,8 +198,8 @@ impl Auth {
         let hash = token_hash(&token);
         self.writer.exec(
             Db::Config,
-            "INSERT OR REPLACE INTO sessions (token_hash, username, created, expires) VALUES (?1, ?2, ?3, ?4)",
-            vec![Sql::Text(hash.clone()), Sql::Text(user.to_string()), Sql::Integer(now), Sql::Integer(session.expires)],
+            "INSERT OR REPLACE INTO sessions (token_hash, username, created, expires, cred) VALUES (?1, ?2, ?3, ?4, ?5)",
+            vec![Sql::Text(hash.clone()), Sql::Text(user.to_string()), Sql::Integer(now), Sql::Integer(session.expires), self.users.cred(user).into()],
         );
         let mut sessions = self.sessions.lock().unwrap();
         // Expired sessions are otherwise only dropped when presented. Every
@@ -449,12 +473,15 @@ fn session(auth: &Auth, headers: &HeaderMap, peer: Option<IpAddr>) -> Option<(Se
 
 /// For the routes that hand out secrets (Wi-Fi passphrases, and backups, which
 /// hold the APs' keys and the passphrases): read-only mode does not serve
-/// them. Set on the route itself, so a new one cannot be missed.
+/// them, and no browser or proxy may keep their answers (`no-store`). Set on the
+/// route itself, so a new one cannot be missed.
 pub async fn withhold_in_read_only(State(s): State<AppState>, req: Request, next: Next) -> Result<Response, ApiError> {
     if !s.auth.enabled() {
         return Err(ApiError::forbidden("this needs a login: no users are configured (see --users-file)"));
     }
-    Ok(next.run(req).await)
+    let mut res = next.run(req).await;
+    res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(res)
 }
 
 /// For the WebSockets (the live one, terminals): only pages of this server
@@ -652,6 +679,49 @@ mod tests {
         auth.create("admin");
         assert!(!auth.sessions.lock().unwrap().contains_key(&token_hash(&old)));
         assert_eq!(auth.sessions.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_start_keeps_only_the_sessions_made_under_their_users_current_hash_line() {
+        use crate::model::tests::flushed;
+        let t = TestStore::new("sessions-cred");
+        let users = |lines: &[(&str, &str)]| Users { hashes: lines.iter().map(|(user, hash)| (user.to_string(), hash.to_string())).collect(), dummy: String::new() };
+        // A start reads what the run before it stored.
+        let start = |lines: &[(&str, &str)]| {
+            flushed(&t.writer);
+            Auth::new(users(lines), &t.store, t.writer.clone(), Default::default()).unwrap()
+        };
+        let stored = || -> Vec<(String, Option<String>)> {
+            flushed(&t.writer);
+            let c = t.db(Db::Config);
+            let mut stmt = c.prepare("SELECT username, cred FROM sessions ORDER BY username").unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+        };
+        let (first, second, guests) = ("$argon2id$v=19$m=19456,t=2,p=1$c2FsdDE$aGFzaDE", "$argon2id$v=19$m=19456,t=2,p=1$c2FsdDI$aGFzaDI", "$argon2id$v=19$m=19456,t=2,p=1$c2FsdDM$aGFzaDM");
+        let auth = start(&[("admin", first), ("guest", guests)]);
+        let (admin, guest) = (auth.create("admin"), auth.create("guest"));
+        let cred = |hash: &str| Some(hex::encode(&Sha256::digest(hash.as_bytes())[..8]));
+        assert_eq!(stored(), [("admin".into(), cred(first)), ("guest".into(), cred(guests))], "16 hex characters of the line's SHA-256");
+        // The same file at the next start: both go on.
+        let auth = start(&[("admin", first), ("guest", guests)]);
+        assert!(auth.check(&admin).is_some() && auth.check(&guest).is_some());
+        assert_eq!(stored().len(), 2);
+        // A row from before sessions carried a fingerprint, and one already expired.
+        let far = clock::now_ts() + SESSION_SECS;
+        for (token, expires) in [("made-before", far), ("expired", 5)] {
+            t.writer.exec(Db::Config, "INSERT INTO sessions (token_hash, username, created, expires) VALUES (?1, 'admin', 0, ?2)", vec![Sql::Text(token_hash(token)), Sql::Integer(expires)]);
+        }
+        // admin has a new line (the same password hashed again is one), guest is gone from the file.
+        let auth = start(&[("admin", second)]);
+        assert!(auth.check(&admin).is_none() && auth.check(&guest).is_none() && auth.check("made-before").is_none());
+        assert_eq!(stored(), [("admin".into(), None)], "their rows are deleted; the expired one is the hourly retention's");
+        let again = auth.create("admin");
+        // guest is put back with the line it had: the session it had does not come back.
+        let auth = start(&[("admin", second), ("guest", guests)]);
+        assert!(auth.check(&guest).is_none() && auth.check(&again).is_some());
+        // With no users at all (read-only), no session is left.
+        start(&[]);
+        assert_eq!(stored(), [("admin".into(), None)]);
     }
 
     #[test]

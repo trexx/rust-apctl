@@ -32,6 +32,21 @@ pub const OFFLINE_INTERVALS: Ts = 4;
 /// Nor sooner than this after its last inform, however short its interval.
 const MIN_OFFLINE_SECS: Ts = 60;
 const DEFAULT_INTERVAL: Ts = 15;
+/// How often the engine is ticked by the wall clock (`Input::Tick`).
+pub const TICK_SECS: Ts = 5;
+/// The wall clock found more than this far past where the period between two of its
+/// readings puts it has jumped ahead (see [`clock_jump`]). Well over what a busy engine
+/// or runtime delays a reading by, under the shortest silence that counts (`MIN_OFFLINE_SECS`).
+const CLOCK_JUMP_SECS: Ts = 30;
+
+/// How far the wall clock jumped ahead between two readings `period` seconds apart (by
+/// a timer), from the times it gave at each: the host or VM was suspended, the process
+/// frozen, or the clock stepped. None while it is within [`CLOCK_JUMP_SECS`] of where
+/// the period puts it.
+pub fn clock_jump(last: Ts, now: Ts, period: Ts) -> Option<Ts> {
+    let by = now.saturating_sub(last).saturating_sub(period);
+    (by > CLOCK_JUMP_SECS).then_some(by)
+}
 
 /// A change to the settings, applied by the engine: it edits, then says what
 /// it changed in words (for the event and the config history).
@@ -53,6 +68,9 @@ pub enum Input {
     Datagram { ts: Ts, src_ip: String, payload: Vec<u8> },
     Reply { ts: Ts, mac: Mac, payload: Value },
     Tick(Ts),
+    /// The wall clock jumped ahead `by` seconds (see [`clock_jump`]), as a reading of it
+    /// at `now` found; sent at once, not held for the next tick.
+    ClockJumped { now: Ts, by: Ts },
     DecodeError,
     /// A suspicious network found for the first time: record it, and report it
     /// as an event unless it was already acknowledged.
@@ -207,6 +225,8 @@ macro_rules! counters {
     };
 }
 
+// `syslog_dropped`: datagrams not taken (the engine's queue was full), and lines of
+// taken ones not stored (past `SYSLOG_LINES_MAX`, or with the writer behind: see `Engine::log`).
 counters!(informs, notifications, log_errors, replies, config_pushes, decode_errors, logs, events, syslog_dropped);
 
 fn bump(counter: &AtomicU64) {
@@ -375,9 +395,9 @@ fn mcast_types(c: &ClientSample) -> &McastTypes {
 type RadioSettings = (Option<i64>, Option<i64>, Option<i64>);
 
 /// An unchanged device, client or neighbour row is written again at most this
-/// often, to move its `last_seen` on; a changed one is written at once. The
-/// database's `last_seen` (read at start, and for APs not reporting since)
-/// can so lag the live view by this much.
+/// often, to move its `last_seen` on; a changed one is written at once (for a
+/// neighbour, see `same_neighbor`). The database's `last_seen` (read at start,
+/// and for APs not reporting since) can so lag the live view by this much.
 const REFRESH_SECS: Ts = 60;
 /// The same for an unchanged spectrum scan row and its `ts`.
 const SPECTRUM_REFRESH_SECS: Ts = 3600;
@@ -410,19 +430,20 @@ struct Row<T> {
     seen: Ts,
 }
 
-impl<T: PartialEq> Row<T> {
+impl<T> Row<T> {
     fn new(value: T, ts: Ts, stamp: Ts) -> Self {
         Row { value, written: stamp, seen: ts }
     }
 
     /// Records `value` as reported at `ts`, with `stamp` the time its row
     /// carries (the report's time, or for a neighbour when the scan heard it);
-    /// true if it is to be written: it changed, or its stamp moved `every`
-    /// seconds either way since it was last written. A neighbour's stamp may
-    /// come a second earlier than the last one, from the AP's rounding.
-    fn report(&mut self, value: T, ts: Ts, stamp: Ts, every: Ts) -> bool {
+    /// true if it is to be written: it is not the `same` as the one written
+    /// (`same(written, value)`), or its stamp moved `every` seconds either way
+    /// since it was last written. A neighbour's stamp may come a second
+    /// earlier than the last one, from the AP's rounding.
+    fn report(&mut self, value: T, ts: Ts, stamp: Ts, every: Ts, same: impl Fn(&T, &T) -> bool) -> bool {
         self.seen = ts;
-        if self.value == value && (stamp - self.written).abs() < every {
+        if same(&self.value, &value) && (stamp - self.written).abs() < every {
             return false;
         }
         self.value = value;
@@ -432,20 +453,34 @@ impl<T: PartialEq> Row<T> {
 }
 
 /// Records `value` as reported under its `key` at `ts` with `stamp` (see
-/// `Row::report`): its row if it is to be written, as one new or changed, or
-/// due again. The row keeps the value; the key is copied only for a new row.
-fn report<K, Q, T>(rows: &mut Rows<K, T>, value: T, key: impl Fn(&T) -> &Q, ts: Ts, stamp: Ts, every: Ts) -> Option<&T>
+/// `Row::report`): its row if it is to be written, as one new or not the `same`
+/// as written, or due again. The row keeps the value written; the key is
+/// copied only for a new row.
+fn report<K, Q, T>(rows: &mut Rows<K, T>, value: T, key: impl Fn(&T) -> &Q, ts: Ts, stamp: Ts, every: Ts, same: impl Fn(&T, &T) -> bool) -> Option<&T>
 where
     K: std::borrow::Borrow<Q> + Eq + std::hash::Hash,
     Q: ToOwned<Owned = K> + Eq + std::hash::Hash + ?Sized,
-    T: PartialEq,
 {
     if rows.contains_key(key(&value)) {
         let row = rows.get_mut(key(&value)).expect("present");
-        return row.report(value, ts, stamp, every).then_some(&row.value);
+        return row.report(value, ts, stamp, every, same).then_some(&row.value);
     }
     let k = key(&value).to_owned();
     Some(&rows.entry(k).or_insert(Row::new(value, ts, stamp)).value)
+}
+
+/// Whether a neighbour as reported `now` is the row last `written`, for `report`.
+/// A re-heard neighbour's `signal` (and `noise`) moves by a dB or two at nearly
+/// every inform, and nothing reads them that closely: a change of those alone
+/// waits for the row's next write. Only a signal stronger than the one written
+/// is written at once, so the row's `best_signal` stays exact. Every field is
+/// named, so a field added to the sample has to be decided on here.
+fn same_neighbor(written: &crate::model::NeighborSample, now: &crate::model::NeighborSample) -> bool {
+    let crate::model::NeighborSample { radio, bssid, essid, channel, bw, center_freq, security, signal, noise: _, is_unifi, is_isolated, ap_name, model, serial, age } = now;
+    let w = written;
+    *signal <= w.signal
+        && (radio, bssid, essid, channel, bw, center_freq, security) == (&w.radio, &w.bssid, &w.essid, &w.channel, &w.bw, &w.center_freq, &w.security)
+        && (is_unifi, is_isolated, ap_name, model, serial, age) == (&w.is_unifi, &w.is_isolated, &w.ap_name, &w.model, &w.serial, &w.age)
 }
 
 /// The value under `k` in `m`, made by `new` when there is none: the key is
@@ -507,10 +542,15 @@ pub struct Engine {
     /// Per AP: the second its stored syslog lines were last announced, and
     /// whether more came in that second (see `log`).
     logs_announced: HashMap<Option<Mac>, (Ts, bool)>,
+    /// The syslog lines the engine dropped since it last said so in its own log (see
+    /// `drop_lines`), and when that was.
+    lines_dropped: (u64, Ts),
     /// Where alert-worthy events go: the alert watcher's own channel.
     alerts: Option<crate::alerts::Sink>,
     /// The time of this run's first tick (the capture's time in shadow mode).
     first_tick: Option<Ts>,
+    /// When the wall clock last jumped ahead (see `clock_jumped`); `Ts::MIN` if it never did.
+    resumed: Ts,
     /// Each AP's last push as stored before this run (its secrets masked): what
     /// the pushes to it are compared with, each field until a push carries it.
     stored_config: HashMap<Mac, PushedConfig>,
@@ -520,6 +560,10 @@ pub struct Engine {
 const SYSLOG_RETRY_SECS: Ts = 300;
 /// At most this many such hash_ids remembered; past it, new ones are not tried.
 const SYSLOG_UNKNOWN_MAX: usize = 10_000;
+/// At most this many lines are taken from one syslog datagram: an AP's carry one,
+/// netconsole's and multi-line messages a handful, and anyone on the network can
+/// send one that is all line ends.
+const SYSLOG_LINES_MAX: usize = 64;
 
 impl Engine {
     pub fn new(writer: Writer, keys: Arc<KeyStore>, live: SharedLive, tx: broadcast::Sender<LiveMsg>) -> Self {
@@ -527,7 +571,8 @@ impl Engine {
         Engine {
             writer, keys, renderer: None, live, counters, tx, radios: HashMap::new(), mcast_prev: HashMap::new(), bss_prev: HashMap::new(),
             logevents: Default::default(), isolated: HashMap::new(), last_prune: 0, written: Default::default(), syslog_unknown: HashMap::new(),
-            syslog_ciphers: Default::default(), logs_announced: HashMap::new(), alerts: None, first_tick: None, stored_config: HashMap::new(),
+            syslog_ciphers: Default::default(), logs_announced: HashMap::new(), lines_dropped: (0, 0), alerts: None, first_tick: None,
+            resumed: Ts::MIN, stored_config: HashMap::new(),
         }
     }
 
@@ -570,8 +615,9 @@ impl Engine {
                 })?
                 .filter_map(Result::transpose)
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            // No row: nothing imported yet. Any other error fails the start rather
-            // than running as if the settings were never imported.
+            // No row: nothing imported yet. Any other error, as settings that do not
+            // parse (below), fails the start rather than running as if the settings
+            // were never imported.
             let state: Option<(String, i64)> = match c.query_row("SELECT json, imported_at FROM controller_state WHERE id = 1", [], |r| Ok((r.get(0)?, r.get(1)?))) {
                 Err(rusqlite::Error::QueryReturnedNoRows) => None,
                 r => Some(r?),
@@ -582,6 +628,11 @@ impl Engine {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok((devices, clients, aliases, state, store::stored_pushes(c, None)?))
         })?;
+        // Parsed before the live view is locked.
+        let state = match state {
+            Some((json, at)) => Some((anyhow::Context::context(serde_json::from_str::<Value>(&json), "the stored controller settings are unreadable")?, at)),
+            None => None,
+        };
         self.stored_config = pushes;
         let mut live = self.live.write().unwrap();
         for (mac, known, hash_id) in devices {
@@ -598,14 +649,9 @@ impl Engine {
         for c in clients {
             live.put_client(c);
         }
-        if let Some((json, at)) = state {
-            match serde_json::from_str::<Value>(&json) {
-                Ok(v) => {
-                    live.state = Some(Arc::new(v));
-                    live.state_imported_at = Some(at);
-                }
-                Err(e) => tracing::warn!("stored controller settings are unreadable: {e}"),
-            }
+        if let Some((state, at)) = state {
+            live.state = Some(Arc::new(state));
+            live.state_imported_at = Some(at);
         }
         for (mac, alias) in aliases {
             if let Ok(mac) = mac.parse::<Mac>() {
@@ -633,6 +679,7 @@ impl Engine {
             Input::SetConfigMeta { mac, meta } => self.set_config_meta(mac, meta),
             Input::Datagram { ts, src_ip, payload } => self.datagram(ts, &src_ip, &payload),
             Input::Tick(now) => self.tick(now),
+            Input::ClockJumped { now, by } => self.clock_jumped(now, by),
             Input::DecodeError => bump(&self.counters.decode_errors),
             Input::SetAliases { ts, entries } => self.set_aliases(ts, entries, false),
             Input::SetState { ts, state } => self.set_state(ts, state),
@@ -720,7 +767,7 @@ impl Engine {
             let prev = live.devices.get(&mac);
             let known = if prev.is_none() { live.known_devices.get(&mac) } else { None };
             self.write_device_if_due(ts, &snap.ap, prev);
-            (lifecycle_events(ts, &snap.ap, prev, known), prev.is_none_or(|p| !p.online))
+            (lifecycle_events(ts, &snap.ap, prev, known, self.resumed), prev.is_none_or(|p| !p.online))
         };
         if snap.has_vap_table {
             self.radio_events(ts, &snap, &mut events);
@@ -1482,14 +1529,17 @@ impl Engine {
                     self.syslog_ciphers.refresh(state.as_ref(), &self.keys);
                     self.syslog_ciphers.get(&m).is_some()
                 });
-                // Netconsole and multi-line messages can carry several lines.
-                for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                // Netconsole and multi-line messages can carry several lines; those
+                // past `SYSLOG_LINES_MAX` are counted as dropped.
+                let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+                for line in lines.by_ref().take(SYSLOG_LINES_MAX) {
                     let mut l = crate::syslog::parse(ts, src_ip, mac.or(by_ip.filter(|_| !keyed)), line);
                     if l.device_mac.is_none() && l.facility.is_none() {
                         l.device_mac = by_ip;
                     }
                     self.log(l);
                 }
+                self.drop_lines(lines.count() as u64);
             }
             Err(e) => {
                 tracing::debug!("syslog from {src_ip}: {e:#}");
@@ -1564,7 +1614,21 @@ impl Engine {
         }
     }
 
+    /// Counts `n` syslog lines as dropped; `tick` says so in apctl's own log.
+    fn drop_lines(&mut self, n: u64) {
+        self.counters.syslog_dropped.fetch_add(n, Ordering::Relaxed);
+        self.lines_dropped.0 += n;
+    }
+
     fn log(&mut self, line: LogLine) {
+        // The writer's queue has no bound, and syslog is the one input any host on the
+        // network can send without limit. While the writer is this far behind, a line
+        // is dropped and counted, unread (no event is made of it), so that the queue
+        // stays for the metrics, events and settings, which are never dropped.
+        if self.writer.backlog() > store::BACKLOG_LIMIT {
+            self.drop_lines(1);
+            return;
+        }
         for e in self.logevents.feed(&line) {
             self.emit(e);
         }
@@ -1593,6 +1657,19 @@ impl Engine {
         }
     }
 
+    /// The wall clock jumped ahead by `by` seconds, at `now`. While it did nothing was
+    /// heard because nothing was listening (or no time passed at all), so the moment
+    /// counts as a start of the run does: `tick` counts the silence of the APs and the
+    /// clients from it, an AP's uptime is compared over the time since it
+    /// (`lifecycle_events`), and an upgrade under way gets the time back.
+    fn clock_jumped(&mut self, now: Ts, by: Ts) {
+        tracing::warn!("the clock jumped {by}s ahead (suspended, or set): the APs' and the clients' silence is counted from now");
+        self.resumed = now;
+        if let Some(expires) = self.live.write().unwrap().firmware.current.as_mut().and_then(|j| j.expires.as_mut()) {
+            *expires += by;
+        }
+    }
+
     /// Time-based transitions: APs going quiet and clients disappearing.
     fn tick(&mut self, now: Ts) {
         // A previous multicast sample is only used up to MCAST_GAP old; the margin is for
@@ -1607,6 +1684,12 @@ impl Engine {
             now - *at < 60
         });
         self.bss_prev.retain(|_, (ts, _)| *ts > stale);
+        // At most once a minute, however many were dropped.
+        let (dropped, said) = &mut self.lines_dropped;
+        if *dropped > 0 && (now - *said).abs() >= 60 {
+            tracing::warn!("dropped {dropped} syslog line(s): past the {SYSLOG_LINES_MAX} taken from one datagram, or while the database writer was over {} writes behind", store::BACKLOG_LIMIT);
+            (*dropped, *said) = (0, now);
+        }
         for e in self.logevents.tick(now) {
             self.emit(e);
         }
@@ -1618,11 +1701,14 @@ impl Engine {
             let data = json!({ "reason": "timed out", "detail": why });
             events.push(Event::device(now, EventKind::ApUpgradeFailed, mac, data));
         }
-        let started = *self.first_tick.get_or_insert(now);
+        // Silence is counted from where the clock last jumped ahead, if it did (see
+        // `clock_jumped`); for what is known from before this run, from its start too.
+        let resumed = self.resumed;
+        let started = (*self.first_tick.get_or_insert(now)).max(resumed);
         let mut offline = Vec::new();
         for (mac, d) in live.devices.iter_mut() {
             let limit = (d.interval.max(5) * OFFLINE_INTERVALS).max(MIN_OFFLINE_SECS);
-            if d.online && now - d.last_seen > limit {
+            if d.online && now - d.last_seen.max(resumed) > limit {
                 d.online = false;
                 offline.push(*mac);
                 events.push(Event::device(now, EventKind::ApOffline, *mac, json!({ "last_seen": d.last_seen })));
@@ -1658,7 +1744,7 @@ impl Engine {
                 // APs get time to inform before their clients are written off.
                 None => (now - c.last_seen.max(started) > 3600).then_some("stale"),
                 Some(d) if !d.online => Some("ap_offline"),
-                Some(d) => (now - c.last_seen > CLIENT_GRACE_SECS && d.last_full_inform > c.last_seen).then_some("not_seen"),
+                Some(d) => (now - c.last_seen.max(resumed) > CLIENT_GRACE_SECS && d.last_full_inform > c.last_seen).then_some("not_seen"),
             };
             let Some(reason) = reason else { return true };
             changed = true;
@@ -1766,8 +1852,8 @@ impl Engine {
             });
         }
         // Scan results repeat in every inform until the next scan: an unchanged
-        // neighbour heard again is written once a minute (last_seen), an unchanged spectrum
-        // row once an hour. What the AP no longer reports is forgotten here.
+        // neighbour heard again (see `same_neighbor`) is written once a minute (last_seen),
+        // an unchanged spectrum row once an hour. What the AP no longer reports is forgotten here.
         let rows = self.written.neighbors.entry(s.ap.mac).or_default();
         for mut n in neighbors {
             // When the scan heard it, which is when it was last seen as it is: an entry
@@ -1776,7 +1862,7 @@ impl Engine {
             // row is due again only when it is heard again (so the age is left out of the row).
             let heard = n.heard(ts);
             n.age = None;
-            let Some(n) = report(rows, n, |n| n.bssid.as_str(), ts, heard, REFRESH_SECS) else { continue };
+            let Some(n) = report(rows, n, |n| n.bssid.as_str(), ts, heard, REFRESH_SECS, same_neighbor) else { continue };
             self.writer.exec(
                 Db::Config,
                 "INSERT INTO neighbors (bssid, ap_mac, radio, essid, channel, bw, center_freq, security, signal, best_signal, noise, is_unifi, ap_name, model, first_seen, last_seen)
@@ -1797,7 +1883,7 @@ impl Engine {
         for (radio, channels) in spectrum {
             let rows = slot(radios, radio.as_str(), Rows::new);
             for c in channels {
-                let Some(c) = report(rows, c, |c| &c.channel, ts, ts, SPECTRUM_REFRESH_SECS) else { continue };
+                let Some(c) = report(rows, c, |c| &c.channel, ts, ts, SPECTRUM_REFRESH_SECS, |written, c| written == c) else { continue };
                 self.writer.exec(
                     Db::Config,
                     "INSERT OR REPLACE INTO spectrum (ap_mac, radio, channel, width, utilization, interference, other_bss_count, ts) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -1922,8 +2008,9 @@ pub(crate) fn section_labels(cfg: &str, radios: &[crate::model::RadioSample]) ->
 }
 
 /// An AP's comings and goings, from its inform and what was known of it:
-/// `prev` from this run, else `known` from the database.
-fn lifecycle_events(ts: Ts, a: &crate::model::ApSample, prev: Option<&DeviceView>, known: Option<&KnownDevice>) -> Vec<Event> {
+/// `prev` from this run, else `known` from the database. `resumed`: when the
+/// wall clock last jumped ahead (see `Engine::clock_jumped`).
+fn lifecycle_events(ts: Ts, a: &crate::model::ApSample, prev: Option<&DeviceView>, known: Option<&KnownDevice>, resumed: Ts) -> Vec<Event> {
     let mac = a.mac;
     let mut events = Vec::new();
     // What was last known of the AP: its uptime and when it reported it, and its version.
@@ -1948,9 +2035,11 @@ fn lifecycle_events(ts: Ts, a: &crate::model::ApSample, prev: Option<&DeviceView
     };
     // Only what can be proved to have changed, in this run or while apctl was
     // away: up for less than it was then plus the time since (with a minute's
-    // slack), and a version other than a known one.
+    // slack), and a version other than a known one. The time since is counted
+    // from a jump of the clock at the earliest: what the clock skipped, the AP's
+    // uptime need not have.
     if let (Some((old, at)), Some(up)) = (uptime, a.uptime)
-        && up.saturating_add(60) < old.saturating_add(ts - at)
+        && up.saturating_add(60) < old.saturating_add(ts - at.max(resumed))
     {
         events.push(Event::device(ts, EventKind::ApRestarted, mac, json!({ "uptime": up })));
     }
@@ -2381,6 +2470,20 @@ mod tests {
     }
 
     #[test]
+    fn stored_settings_that_do_not_parse_fail_the_start() {
+        let mut h = harness();
+        h.engine.handle(Input::Inform { ts: 0, payload: inform(AP1, 1000, &[]) });
+        // Cut short, as by a hand edit.
+        h.writer.exec(Db::Config, "INSERT INTO controller_state (id, json, imported_at) VALUES (1, '{\"devices\": [', 5)", vec![]);
+        flushed(&h.writer);
+        let mut again = Harness::open(TestDir::new("engine-unreadable"), KeyStore::default());
+        let e = again.engine.restore(&h.store).unwrap_err();
+        assert!(format!("{e:#}").starts_with("the stored controller settings are unreadable: EOF"), "{e:#}");
+        let live = again.live.read().unwrap();
+        assert!(live.state.is_none() && live.known_devices.is_empty(), "nothing is restored of it: not a run without settings");
+    }
+
+    #[test]
     fn a_stored_ip_two_aps_had_is_the_one_seen_there_last_after_a_restart() {
         let feed = |h: &mut Harness, ap: &str, ts: Ts| {
             let mut p = inform(ap, 1000 + ts, &[]);
@@ -2425,6 +2528,90 @@ mod tests {
         let mut h = h.restarted();
         feed(&mut h, 2000);
         assert_eq!(events(&mut h), [("ap_online", None)]);
+    }
+
+    #[test]
+    fn a_clock_that_jumped_ahead_counts_as_a_start_not_as_everything_going_silent() {
+        let mut h = harness();
+        let (ap1, ap2): (Mac, Mac) = (AP1.parse().unwrap(), AP2.parse().unwrap());
+        h.engine.handle(Input::Inform { ts: 0, payload: inform(AP1, 1000, &[(C1, "b1")]) });
+        h.engine.handle(Input::Inform { ts: 2, payload: inform(AP2, 2000, &[]) });
+        h.engine.handle(Input::Tick(5));
+        events(&mut h);
+        // An upgrade under way, with some five minutes left.
+        h.live.write().unwrap().firmware.current = Some(crate::firmware::Job {
+            mac: ap1, name: None, from: None, target: "6.8.2".into(), url: String::new(), md5: None, sha256: None,
+            state: crate::firmware::JobState::Sent, sent_at: Some(1), expires: Some(300),
+        });
+        // Ten minutes on, found by a reading of the clock, then a tick: the host was suspended, or its clock set.
+        let jumped = 10 + 600;
+        h.engine.handle(Input::ClockJumped { now: jumped, by: 600 });
+        h.engine.handle(Input::Tick(jumped));
+        assert_eq!(events(&mut h), [], "no AP offline, no client disconnected, no upgrade timed out");
+        {
+            let live = h.live.read().unwrap();
+            assert!(live.devices[&ap1].online && live.devices[&ap2].online && live.clients[&C1.parse().unwrap()].connected);
+            assert_eq!(live.firmware.current.as_ref().and_then(|j| j.expires), Some(900), "the upgrade has its time back");
+        }
+        // The clock was set: the AP's uptime did not move with it. That is no restart.
+        h.engine.handle(Input::Inform { ts: jumped + 3, payload: inform(AP1, 1013, &[(C1, "b1")]) });
+        assert_eq!(events(&mut h), []);
+        // Silence is counted from the jump: AP2, not heard since, has the time any AP has.
+        let limit = (DEFAULT_INTERVAL * OFFLINE_INTERVALS).max(MIN_OFFLINE_SECS);
+        h.engine.handle(Input::Inform { ts: jumped + limit - 5, payload: inform(AP1, 1000 + limit, &[(C1, "b1")]) });
+        h.engine.handle(Input::Tick(jumped + limit));
+        assert_eq!(events(&mut h), []);
+        h.engine.handle(Input::Tick(jumped + limit + 1));
+        assert_eq!(events(&mut h), [("ap_offline", None)]);
+        // One that did restart is still found out, over the time since the jump.
+        h.engine.handle(Input::Inform { ts: jumped + 200, payload: inform(AP2, 30, &[]) });
+        assert_eq!(events(&mut h), [("ap_online", None), ("ap_restarted", None)]);
+
+        // After a restart of apctl, what it knows from before is given its time from the jump too.
+        h.engine.handle(Input::Inform { ts: jumped + 210, payload: inform(AP1, 1210, &[(C1, "b1")]) });
+        let mut h = h.restarted();
+        let start = jumped + 300;
+        h.engine.handle(Input::Tick(start));
+        let jumped = start + 5 + 7200;
+        h.engine.handle(Input::ClockJumped { now: jumped, by: 7200 });
+        let limit = crate::active::MAX_INFORM_INTERVAL * OFFLINE_INTERVALS;
+        h.engine.handle(Input::Tick(jumped + limit));
+        assert_eq!(events(&mut h), [], "neither the APs known from the database nor their clients");
+        h.engine.handle(Input::Tick(jumped + limit + 1));
+        assert_eq!(events(&mut h), [("ap_offline", None), ("ap_offline", None), ("client_disconnected", Some(C1.into()))]);
+        // A client whose AP is not known at all (forgotten): an hour from the jump.
+        let mut h = harness();
+        h.engine.handle(Input::Inform { ts: 0, payload: inform(AP1, 1000, &[(C1, "b1")]) });
+        let mut h = h.restarted();
+        h.engine.live.write().unwrap().known_devices.clear();
+        h.engine.handle(Input::Tick(100));
+        h.engine.handle(Input::ClockJumped { now: 9000, by: 8895 });
+        h.engine.handle(Input::Tick(9000 + 3600));
+        assert_eq!(events(&mut h), []);
+        h.engine.handle(Input::Tick(9000 + 3601));
+        assert_eq!(events(&mut h), [("client_disconnected", Some(C1.into()))]);
+    }
+
+    #[test]
+    fn a_client_its_ap_stopped_listing_before_a_jump_has_the_grace_period_from_it() {
+        let mut h = harness();
+        h.engine.handle(Input::Inform { ts: 0, payload: inform(AP1, 1000, &[(C1, "b1")]) });
+        h.engine.handle(Input::Inform { ts: 2, payload: inform(AP2, 2000, &[]) });
+        // AP1 no longer lists it (it may be moving to AP2), then the clock jumps.
+        h.engine.handle(Input::Inform { ts: 10, payload: inform(AP1, 1010, &[]) });
+        h.engine.handle(Input::Tick(12));
+        events(&mut h);
+        h.engine.handle(Input::ClockJumped { now: 617, by: 600 });
+        let at = |h: &mut Harness, ts: Ts| {
+            for (ap, uptime) in [(AP1, 1000), (AP2, 2000)] {
+                h.engine.handle(Input::Inform { ts, payload: inform(ap, uptime + ts, &[]) });
+            }
+            h.engine.handle(Input::Tick(ts));
+            events(h)
+        };
+        assert_eq!(at(&mut h, 617), [], "not gone on the strength of the time the clock skipped");
+        assert_eq!(at(&mut h, 617 + CLIENT_GRACE_SECS), []);
+        assert_eq!(at(&mut h, 618 + CLIENT_GRACE_SECS), [("client_disconnected", Some(C1.into()))]);
     }
 
     #[test]
@@ -2496,19 +2683,39 @@ mod tests {
             }
             h.engine.handle(Input::Inform { ts, payload: p });
         };
-        let last_seen = |h: &Harness| -> i64 {
+        let row = |h: &Harness| -> (i64, i64, i64) {
             flushed(&h.writer);
-            h.store.read(Db::Config, |c| Ok(c.query_row("SELECT last_seen FROM neighbors", [], |r| r.get(0))?)).unwrap()
+            h.store.read(Db::Config, |c| Ok(c.query_row("SELECT last_seen, signal, best_signal FROM neighbors", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?)).unwrap()
         };
+        let last_seen = |h: &Harness| row(h).0;
         feed(&mut h, 0, Some(-70));
         feed(&mut h, 15, Some(-70));
         assert_eq!(last_seen(&h), 0, "unchanged: not written again yet");
         feed(&mut h, 30, Some(-60));
-        assert_eq!(last_seen(&h), 30, "a change is written at once");
+        assert_eq!(last_seen(&h), 30, "a stronger signal is written at once");
+        feed(&mut h, 40, Some(-64));
+        assert_eq!(row(&h), (30, -60, -60), "a weaker one alone waits for the row's next write");
         feed(&mut h, 45, None);
         assert!(h.engine.written.neighbors[&AP1.parse().unwrap()].is_empty(), "no longer reported: forgotten");
         feed(&mut h, 50, Some(-60));
         assert_eq!(last_seen(&h), 50, "reported again: written as new");
+        // The signal that waited goes with the minute's write; what it is compared with is the one written.
+        feed(&mut h, 60, Some(-66));
+        feed(&mut h, 75, Some(-61));
+        assert_eq!(row(&h), (50, -60, -60));
+        feed(&mut h, 110, Some(-63));
+        assert_eq!(row(&h), (110, -63, -60));
+        feed(&mut h, 120, Some(-62));
+        assert_eq!(row(&h), (120, -62, -60), "stronger than the one written, though not the strongest");
+        // Its noise alone is no change either; anything else of it is.
+        let heard = |signal: i64, noise: i64, channel: i64| crate::model::NeighborSample {
+            radio: None, bssid: "b".into(), essid: None, channel: Some(channel), bw: None, center_freq: None, security: None, signal: Some(signal), noise: Some(noise),
+            is_unifi: false, is_isolated: false, ap_name: None, model: None, serial: None, age: None,
+        };
+        let written = heard(-60, -95, 36);
+        assert!(same_neighbor(&written, &heard(-60, -90, 36)) && same_neighbor(&written, &heard(-61, -95, 36)));
+        assert!(!same_neighbor(&written, &heard(-59, -95, 36)) && !same_neighbor(&written, &heard(-60, -95, 40)));
+        assert!(!same_neighbor(&crate::model::NeighborSample { signal: None, ..written.clone() }, &written), "a first signal is stronger than none");
         // An entry from an earlier scan was last seen when that scan heard it.
         let mut p = inform(AP1, 1000 + 70, &[]);
         p["radio_table"] = json!([{ "radio": "na", "scan_table": [{ "bssid": "02:cd:00:00:00:01", "signal": -50, "age": 1200 }] }]);
@@ -2516,11 +2723,11 @@ mod tests {
         assert_eq!(last_seen(&h), 800);
         // Its age growing is no change, and as it was heard no later, it is not written again,
         // nor for the AP's rounding putting it a second earlier.
-        let row = |h: &Harness| h.engine.written.neighbors[&AP1.parse().unwrap()]["02:cd:00:00:00:01"].written;
+        let written = |h: &Harness| h.engine.written.neighbors[&AP1.parse().unwrap()]["02:cd:00:00:00:01"].written;
         for (ts, age) in [(2015, 1215), (2100, 1300), (2200, 1401)] {
             p["radio_table"][0]["scan_table"][0]["age"] = json!(age);
             h.engine.handle(Input::Inform { ts, payload: p.clone() });
-            assert_eq!(row(&h), 800);
+            assert_eq!(written(&h), 800);
         }
         // Heard again by a new scan: written.
         p["radio_table"][0]["scan_table"][0]["age"] = json!(0);
@@ -2638,6 +2845,58 @@ mod tests {
         assert_eq!(events(&mut h, 2, "192.0.2.1", "[ 12.3] Kernel panic - not syncing: Fatal exception"), [(EventKind::ApCrash, AP1.parse().ok())]);
         // An AP without a key logs in plain text: its address names it.
         assert_eq!(events(&mut h, 3, "192.0.2.2", "<14>stamgr: kick-sta-on 6c:ac:c2:00:00:02 wifi1ap1 (reason:Low RSSI rssi:19)"), [(EventKind::ClientKicked, Some(ap2))]);
+    }
+
+    #[test]
+    fn a_datagram_gives_no_more_lines_than_a_real_one_carries() {
+        let mut h = harness();
+        let count = |h: &Harness, c: fn(&Counters) -> &AtomicU64| c(&h.live.read().unwrap().counters).load(Ordering::Relaxed);
+        let send = |h: &mut Harness, ts: Ts, lines: usize| {
+            // Blank lines are not lines.
+            let text: String = (0..lines).map(|i| format!("<14>hostapd: line {i}\n\n")).collect();
+            h.engine.handle(Input::Datagram { ts, src_ip: "192.0.2.7".into(), payload: text.into_bytes() });
+        };
+        send(&mut h, 1, SYSLOG_LINES_MAX);
+        assert_eq!((count(&h, |c| &c.logs), count(&h, |c| &c.syslog_dropped)), (SYSLOG_LINES_MAX as u64, 0));
+        send(&mut h, 2, SYSLOG_LINES_MAX + 36);
+        assert_eq!((count(&h, |c| &c.logs), count(&h, |c| &c.syslog_dropped)), (2 * SYSLOG_LINES_MAX as u64, 36), "the first lines are taken, the rest counted");
+        flushed(&h.writer);
+        let stored: (i64, String) = h.store.read(Db::Logs, |c| Ok(c.query_row("SELECT COUNT(*), MAX(msg) FROM logs WHERE ts = 2", [], |r| Ok((r.get(0)?, r.get(1)?)))?)).unwrap();
+        assert_eq!(stored, (SYSLOG_LINES_MAX as i64, "line 9".into()));
+    }
+
+    #[test]
+    fn log_lines_are_dropped_while_the_writer_is_far_behind_and_nothing_else_is() {
+        let mut h = harness();
+        // A writer that takes nothing off its queue (a volume that hangs).
+        let (writer, _kept) = store::capture();
+        h.engine.writer = writer.clone();
+        let count = |h: &Harness, c: fn(&Counters) -> &AtomicU64| c(&h.live.read().unwrap().counters).load(Ordering::Relaxed);
+        // A line that makes an event, of a client of its own each time.
+        let kick = |h: &mut Harness, ts: Ts| {
+            let text = format!("<14>stamgr: kick-sta-on 6c:ac:c2:00:00:0{ts} wifi1ap1 (reason:Low RSSI rssi:19)");
+            h.engine.handle(Input::Datagram { ts, src_ip: "192.0.2.7".into(), payload: text.into_bytes() });
+        };
+        for _ in 0..store::BACKLOG_LIMIT - 2 {
+            writer.exec(Db::Logs, "SELECT 1", vec![]);
+        }
+        // The line and its event: at the limit, not over it.
+        kick(&mut h, 1);
+        assert_eq!((writer.backlog(), count(&h, |c| &c.logs), count(&h, |c| &c.events), count(&h, |c| &c.syslog_dropped)), (store::BACKLOG_LIMIT, 1, 1, 0));
+        kick(&mut h, 2);
+        assert_eq!((writer.backlog(), count(&h, |c| &c.logs), count(&h, |c| &c.events), count(&h, |c| &c.syslog_dropped)), (store::BACKLOG_LIMIT + 2, 2, 2, 0));
+        // Over it: the line is dropped unread, so no event is made of it either.
+        kick(&mut h, 3);
+        kick(&mut h, 4);
+        assert_eq!((writer.backlog(), count(&h, |c| &c.logs), count(&h, |c| &c.events), count(&h, |c| &c.syslog_dropped)), (store::BACKLOG_LIMIT + 2, 2, 2, 2));
+        // Everything else is still queued: an inform's rows and events.
+        h.engine.handle(Input::Inform { ts: 5, payload: inform(AP1, 1000, &[(C1, "b1")]) });
+        assert!(writer.backlog() > store::BACKLOG_LIMIT + 6, "{}", writer.backlog());
+        assert_eq!(count(&h, |c| &c.events), 4, "ap_seen and client_connected");
+        // The writer catches up: lines are stored again.
+        writer.taken(writer.backlog() - store::BACKLOG_LIMIT);
+        kick(&mut h, 6);
+        assert_eq!((count(&h, |c| &c.logs), count(&h, |c| &c.syslog_dropped)), (3, 2));
     }
 
     #[test]

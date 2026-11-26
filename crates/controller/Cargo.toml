@@ -27,10 +27,11 @@ serde = { workspace = true, features = ["derive", "rc"] }
 serde_json = { workspace = true, features = ["raw_value"] }
 sha-crypt = "0.6.0"
 sha2 = "0.11.1"
+socket2 = "0.6.5"
 tar = "0.4.46"
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = { version = "0.7.20", features = ["io"] }
-tower-http = { version = "0.7.0", features = ["compression-gzip", "set-header"] }
+tower-http = { version = "0.7.0", features = ["compression-gzip", "set-header", "timeout"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 ureq = "3.4.2"

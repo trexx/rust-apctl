@@ -122,6 +122,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/clients", get(clients))
         .route("/api/clients/names", get(client_names))
         .route("/api/clients/{mac}", get(client))
+        .route("/api/clients/{mac}/controls", get(client_controls))
         .route("/api/clients/{mac}/alias", axum::routing::put(set_alias))
         .route("/api/devices/pending", get(crate::adopt::pending))
         .route("/api/devices/adopt-ssh", axum::routing::post(crate::ssh::adopt))
@@ -435,13 +436,18 @@ async fn status(State(s): State<AppState>) -> ApiResult {
 }
 
 /// For Kubernetes probes. Fails once nothing can be stored or processed any more,
-/// and while every write batch is rolled back (e.g. a file system remounted read-only).
+/// while every write batch is rolled back (e.g. a file system remounted read-only),
+/// and while the writer's backlog stays over its limit (`Writer::behind`).
 async fn healthz(State(s): State<AppState>) -> Response {
     if s.writer.stopped() {
         return (StatusCode::SERVICE_UNAVAILABLE, "database writer stopped").into_response();
     }
     if s.writer.failing() {
         return (StatusCode::SERVICE_UNAVAILABLE, "database writes failing").into_response();
+    }
+    // Neither stopped nor failing, but not getting through its queue: a volume that hangs.
+    if s.writer.behind() {
+        return (StatusCode::SERVICE_UNAVAILABLE, "database writer behind").into_response();
     }
     // The engine thread drops its end of the queue however it ends, a panic
     // included; a panic under the live view's lock poisons it for every reader.
@@ -734,6 +740,15 @@ async fn client(State(s): State<AppState>, MacPath(mac): MacPath) -> Result<Resp
         controls: crate::actions::controls(state.as_deref(), &mac),
     };
     Ok(Json(ClientPage { client: row, peers }).into_response())
+}
+
+/// GET /api/clients/{mac}/controls: a client's block, lock and own speed limit as the
+/// settings have them (`blocked`, `locked_to`, `usergroup_id`, as its page gets them), for
+/// any MAC: also one no AP ever listed (it only failed to join) or one forgotten since,
+/// which `client` answers 404 for. False and nulls when the settings have no entry.
+async fn client_controls(State(s): State<AppState>, MacPath(mac): MacPath) -> Response {
+    let state = s.live.read().unwrap().state.clone();
+    Json(crate::actions::controls(state.as_deref(), &mac)).into_response()
 }
 
 async fn state_summary(State(s): State<AppState>) -> ApiResult {
@@ -1115,8 +1130,11 @@ fn logs_sql(w: &mut Where, device: Option<Mac>, search: Option<&str>, after: Opt
     // Bound, as every value is, so that each shape of query is compiled once per connection.
     let limit = w.param(Sql::Integer(limit));
     if let Some(text) = search {
-        // Quote each word so user input cannot break FTS syntax; words are ANDed.
-        let fts: Vec<String> = text.split_whitespace().map(|w| format!("\"{}\"", w.replace('"', "\"\""))).collect();
+        // Quote each word so user input cannot break FTS syntax; words are ANDed. A
+        // control character goes first: FTS5 reads the query as a C string, so a NUL
+        // would end it inside the quotes.
+        let quoted = |w: &str| format!("\"{}\"", w.replace(char::is_control, "").replace('"', "\"\""));
+        let fts: Vec<String> = text.split_whitespace().map(quoted).collect();
         w.and("logs_fts MATCH ?", Sql::Text(fts.join(" ")));
     }
     if let Some(d) = device {
@@ -1683,6 +1701,9 @@ pub(crate) mod tests {
         assert_eq!(ts(get_json(&app, "/api/logs?q=sta&limit=1").await), vec![3]);
         assert_eq!(ts(get_json(&app, "/api/logs?q=STA%20joined").await), vec![1], "words are ANDed");
         assert_eq!(ts(get_json(&app, "/api/logs?q=sta&after=1").await), vec![3]);
+        // A control character is dropped from its word (a NUL would end the query inside its quotes).
+        assert_eq!(ts(get_json(&app, "/api/logs?q=jo%00ined").await), vec![1]);
+        assert_eq!(ts(get_json(&app, "/api/logs?q=%00%01%20%22").await), Vec::<i64>::new(), "words with nothing left match nothing");
         assert_eq!(ts(get_json(&app, "/api/logs?after=1").await), vec![3, 2]);
         assert_eq!(ts(get_json(&app, "/api/logs?after=1&device=02:00:00:00:00:02").await), vec![2]);
         assert_eq!(ts(get_json(&app, "/api/logs?q=link&device=02:00:00:00:00:01").await), Vec::<i64>::new());
@@ -1710,8 +1731,44 @@ pub(crate) mod tests {
         assert_eq!(get(&app, "/api/backups/file/apctl-0.1.0-20260101-000000.apb").await.status(), StatusCode::FORBIDDEN);
         // With a login they are served (here: there are no settings yet).
         let (state, _engine, cookie, _dir) = logged_in();
-        let req = Request::get("/api/settings/wlans/w1/passphrase").header(header::COOKIE, cookie).body(Body::empty()).unwrap();
-        assert_eq!(router(state).oneshot(req).await.unwrap().status(), StatusCode::CONFLICT);
+        let app = router(state);
+        let req = Request::get("/api/settings/wlans/w1/passphrase").header(header::COOKIE, &cookie).body(Body::empty()).unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        // Their answers are kept by no cache; the other routes say nothing of it.
+        assert_eq!(res.headers().get(header::CACHE_CONTROL).map(|v| v.to_str().unwrap()), Some("no-store"));
+        let req = Request::get("/api/status").header(header::COOKIE, &cookie).body(Body::empty()).unwrap();
+        assert!(app.oneshot(req).await.unwrap().headers().get(header::CACHE_CONTROL).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_clients_controls_are_read_from_the_settings_whether_or_not_it_was_ever_seen() {
+        let (state, _engine, cookie, _dir) = logged_in();
+        let app = router(state.clone());
+        let get = |path: &str, cookie: Option<&str>| {
+            let req = cookie.into_iter().fold(Request::get(path), |req, c| req.header(header::COOKIE, c));
+            app.clone().oneshot(req.body(Body::empty()).unwrap())
+        };
+        let body = |res: Response| async move { serde_json::from_slice::<Value>(&axum::body::to_bytes(res.into_body(), 1 << 16).await.unwrap()).unwrap() };
+        let path = "/api/clients/02:00:00:00:01:09/controls";
+        // No AP ever listed it, so its page has nothing; the settings have no entry either (nor are there any).
+        assert_eq!(get("/api/clients/02:00:00:00:01:09", Some(&cookie)).await.unwrap().status(), StatusCode::NOT_FOUND);
+        let none = json!({ "blocked": false, "locked_to": null, "usergroup_id": null });
+        let res = get(path, Some(&cookie)).await.unwrap();
+        assert_eq!((res.status(), body(res).await), (StatusCode::OK, none.clone()));
+        state.live.write().unwrap().state = Some(Arc::new(json!({ "clients": [
+            { "mac": "02:00:00:00:01:09", "blocked": "true", "fixed_ap_enabled": true, "fixed_ap_mac": "02:00:00:00:00:01", "usergroup_id": "g1" },
+            { "mac": "02:00:00:00:01:0a", "fixed_ap_enabled": false, "fixed_ap_mac": "02:00:00:00:00:01" },
+        ] })));
+        let res = get(path, Some(&cookie)).await.unwrap();
+        assert_eq!((res.status(), body(res).await), (StatusCode::OK, json!({ "blocked": true, "locked_to": "02:00:00:00:00:01", "usergroup_id": "g1" })));
+        // In any form a MAC is written in; an entry that sets nothing, and no entry, read alike.
+        for mac in ["02-00-00-00-01-0A", "02:00:00:00:01:0b"] {
+            assert_eq!(body(get(&format!("/api/clients/{mac}/controls"), Some(&cookie)).await.unwrap()).await, none, "{mac}");
+        }
+        // Guarded as the client's page is.
+        assert_eq!(get("/api/clients/nope/controls", Some(&cookie)).await.unwrap().status(), StatusCode::BAD_REQUEST);
+        assert_eq!(get(path, None).await.unwrap().status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
@@ -1871,6 +1928,7 @@ pub(crate) mod tests {
         let res = app.oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         assert!(res.headers().get(header::CONTENT_ENCODING).is_none());
+        assert_eq!(res.headers().get(header::CACHE_CONTROL).map(|v| v.to_str().unwrap()), Some("no-store"), "a route that hands out secrets");
         assert_eq!(res.headers().get(header::CONTENT_LENGTH).map(|v| v.to_str().unwrap().to_string()), Some(raw.len().to_string()));
         assert_eq!(axum::body::to_bytes(res.into_body(), 1 << 24).await.unwrap(), raw);
     }
@@ -2124,6 +2182,26 @@ pub(crate) mod tests {
         assert_eq!(exit.status(), None);
         exit.request(75);
         assert_eq!((exit.requested().await, exit.status()), (75, Some(75)));
+    }
+
+    #[tokio::test]
+    async fn healthz_fails_while_the_writers_backlog_stays_over_its_limit() {
+        let (mut s, _engine, _dir) = state();
+        // A writer that takes nothing off its queue (a volume that hangs).
+        let (writer, _kept) = store::capture();
+        s.get_mut().writer = writer.clone();
+        let app = router(s);
+        for _ in 0..=store::BACKLOG_LIMIT {
+            writer.exec(Db::Logs, "SELECT 1", vec![]);
+        }
+        assert_eq!(get(&app, "/healthz").await.status(), StatusCode::OK, "over the limit just now: a burst");
+        writer.age_backlog(std::time::Duration::from_secs(61));
+        let res = get(&app, "/healthz").await;
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(axum::body::to_bytes(res.into_body(), 1 << 10).await.unwrap(), "database writer behind");
+        // Back at the limit: it gets through its queue again.
+        writer.taken(1);
+        assert_eq!(get(&app, "/healthz").await.status(), StatusCode::OK);
     }
 
     #[tokio::test]

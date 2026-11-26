@@ -44,6 +44,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use axum::serve::ListenerExt;
 use clap::{Parser, Subcommand};
 use tokio::sync::{broadcast, mpsc};
 use tracing_subscriber::EnvFilter;
@@ -124,7 +125,7 @@ struct ServeArgs {
     pub emulate_version: String,
     /// Active mode: answer the APs' informs and push config. Off by default;
     /// cannot be combined with shadow mode.
-    #[arg(long, env = "APCTL_ACTIVE", conflicts_with_all = ["shadow", "shadow_cmd"])]
+    #[arg(long, env = "APCTL_ACTIVE")]
     pub active: bool,
     /// IEEE MAC prefix registry (oui.csv) for manufacturer names; optional.
     #[arg(long, env = "APCTL_OUI_FILE", default_value = "/usr/share/apctl/oui.csv")]
@@ -154,6 +155,17 @@ struct ServeArgs {
     /// session cookie's Secure flag) believed; by default they are ignored.
     #[arg(long, env = "APCTL_TRUSTED_PROXIES", value_delimiter = ',')]
     pub trusted_proxies: Vec<String>,
+}
+
+impl ServeArgs {
+    /// What the arguments rule out between them. Active and shadow mode are checked
+    /// here, on the parsed values, not by clap: to clap a flag set in the environment
+    /// is given whatever its value, so `APCTL_ACTIVE=false` beside a shadow source
+    /// would be refused.
+    fn check(&self) -> Result<()> {
+        anyhow::ensure!(!(self.active && (self.shadow.is_some() || self.shadow_cmd.is_some())), "--active cannot be combined with shadow mode (--shadow, --shadow-cmd)");
+        Ok(())
+    }
 }
 
 #[tokio::main]
@@ -192,8 +204,10 @@ async fn main() -> Result<()> {
     }
 }
 
-/// Runs the controller until a signal or a requested exit (`api::Exit`); returns the exit status.
+/// Runs the controller until a signal, a requested exit (`api::Exit`) or the end of
+/// its engine or writer thread ([`core_stopped`]); returns the exit status.
 async fn serve(args: ServeArgs) -> Result<u8> {
+    args.check()?;
     let ServeArgs {
         data_dir, keys, shadow, shadow_cmd, inform_ports, listen, syslog_listen, users_file, emulate_version, active, inform_listen,
         oui_file, backup_key, inform_url, stun_listen, trusted_proxies,
@@ -311,15 +325,18 @@ async fn serve(args: ServeArgs) -> Result<u8> {
     let alert_clock = clock.clone();
     let tick_tx = in_tx.clone();
     tokio::spawn(async move {
-        let mut every = tokio::time::interval(Duration::from_secs(5));
-        // Ticks missed while the engine's queue was full are not made up back to back.
+        let mut every = tokio::time::interval(Duration::from_secs(CLOCK_READ_SECS as u64));
+        // Readings missed while the engine's queue was full are not made up back to back.
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
+        let mut last_wall = None;
+        for reading in 0.. {
             every.tick().await;
+            let tick = reading % (engine::TICK_SECS / CLOCK_READ_SECS) == 0;
             // The capture's time in shadow mode; a replay ticks itself (see `shadow::Clock`).
-            let Some(now) = clock.now() else { continue };
-            if tick_tx.send(Input::Tick(now)).await.is_err() {
-                return;
+            for input in tick_inputs(&mut last_wall, clock::now_ts(), clock.now(), tick).into_iter().flatten() {
+                if tick_tx.send(input).await.is_err() {
+                    return;
+                }
             }
         }
     });
@@ -368,13 +385,17 @@ async fn serve(args: ServeArgs) -> Result<u8> {
     // forever: it is given `SHUTDOWN_GRACE` after the signal, then the exit goes
     // on without it. (An upgraded live socket does not hold it up.)
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let serving = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(async {
+    let serving = axum::serve(listener.tap_io(keep_alive), app.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(async {
         let _ = stopped.await;
     });
     let grace = async {
         tokio::select! {
             () = shutdown() => {}
             status = state.exit.requested() => tracing::info!("exiting with status {status}"),
+            what = core_stopped(&drain, &writer) => {
+                tracing::error!("{what} has stopped, so nothing more is processed or stored: exiting with status {EXIT_CORE_STOPPED}, to be started again");
+                state.exit.request(EXIT_CORE_STOPPED);
+            }
         }
         let _ = stop.send(());
         tokio::time::sleep(SHUTDOWN_GRACE).await;
@@ -389,6 +410,26 @@ async fn serve(args: ServeArgs) -> Result<u8> {
     finish(writer, drain).await;
     served.context("serving the web UI")?;
     Ok(state.exit.status().unwrap_or(0))
+}
+
+/// How often the tick task reads the wall clock; every [`engine::TICK_SECS`] it ticks the
+/// engine too. An inform handled in the moment between a step of the clock and the next
+/// reading is measured across the step, and an AP's uptime may then read as a restart:
+/// read this often, that moment is a second at most, unless the reading waits for room
+/// in a full engine queue, when the informs that take the room first are measured so too.
+const CLOCK_READ_SECS: model::Ts = 1;
+const _: () = assert!(engine::TICK_SECS % CLOCK_READ_SECS == 0, "the engine ticks at a reading");
+
+/// What the engine is sent at a reading of the wall clock, in order: that it jumped
+/// ahead, when `wall` is past where the period puts it after the last reading
+/// (`last_wall`, kept here), and at a tick (`tick`), the tick at `now`. `now` is the
+/// engine's time; with none (a replay ticks in its own) nothing is sent. The period is
+/// the timer's, which runs on the monotonic clock: the wall clock leaves it when the
+/// host is suspended or the clock is set.
+fn tick_inputs(last_wall: &mut Option<model::Ts>, wall: model::Ts, now: Option<model::Ts>, tick: bool) -> [Option<Input>; 2] {
+    let jumped = last_wall.replace(wall).and_then(|last| engine::clock_jump(last, wall, CLOCK_READ_SECS));
+    let Some(now) = now else { return [None, None] };
+    [jumped.map(|by| Input::ClockJumped { now, by }), tick.then_some(Input::Tick(now))]
 }
 
 /// The engine thread's loop: `handle` each input in turn, until the queue
@@ -440,6 +481,32 @@ impl Drain {
             let left = self.queue.max_capacity() - self.queue.capacity();
             tracing::warn!("the engine did not get through its queue before exit: {left} input(s) not handled");
         }
+    }
+}
+
+/// The exit status when the engine or the writer thread ended by itself (sysexits'
+/// EX_SOFTWARE): a failure, so that a restart policy starts apctl again.
+const EXIT_CORE_STOPPED: u8 = 70;
+
+/// Resolves once the engine thread or the writer thread has ended, with which: a
+/// panic (the engine's also after one under the live view's lock, which poisons
+/// it), or databases the writer could not open. Without either, apctl would run on
+/// answering 503 with only /healthz to say so: it exits instead, the usual way.
+/// Never resolves before `Drain::start`, which ends the engine at an exit, unless
+/// one of them stopped by itself.
+async fn core_stopped(drain: &Drain, writer: &store::Writer) -> &'static str {
+    let mut drained = drain.drained.clone();
+    let writer_stopped = async {
+        // The writer thread is no task: its flag is looked at once a second.
+        let mut every = tokio::time::interval(Duration::from_secs(1));
+        while !writer.stopped() {
+            every.tick().await;
+        }
+    };
+    tokio::select! {
+        // Done, or closed by a panic.
+        _ = drained.wait_for(|d| *d) => "the engine",
+        () = writer_stopped => "the database writer",
     }
 }
 
@@ -527,13 +594,50 @@ async fn start_active(state: Arc<active::Active>, live: &SharedLive, inform_host
     if let Err(e) = stun::serve(stun_listen, advertised, live).await {
         tracing::warn!("STUN not available on {stun_listen}: {e}");
     }
-    let inform_app = axum::Router::new().route("/inform", axum::routing::post(active::inform)).with_state(state);
+    let inform_app = inform_router(state, INFORM_TIMEOUT);
     tracing::warn!("ACTIVE MODE: answering AP informs on http://{inform_listen}/inform and pushing config");
     tokio::spawn(async move {
-        if let Err(e) = axum::serve(inform_socket, inform_app.into_make_service_with_connect_info::<SocketAddr>()).await {
+        if let Err(e) = axum::serve(inform_socket.tap_io(keep_alive), inform_app.into_make_service_with_connect_info::<SocketAddr>()).await {
             tracing::error!("inform server stopped: {e}");
         }
     });
+}
+
+/// How long an inform may take from its head to its answer, the body's arrival
+/// included. An AP's whole exchange takes well under a second.
+const INFORM_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The largest inform body taken: axum's default limit (2 MiB), kept by name so that
+/// it is stated here and cannot move with axum. Real bodies are a few KB; what one
+/// opens to is limited by the codec, not by this.
+const INFORM_BODY_MAX: usize = 2 << 20;
+
+/// The APs' side: POST /inform. The port is open to anyone who can reach it, and an
+/// inform is counted against the gates (see `active::Gate`) only once its body is in:
+/// a body is held to [`INFORM_BODY_MAX`], and a request not answered within `timeout`
+/// (a sender that stops short of its last byte) is answered 408 and let go.
+fn inform_router(state: Arc<active::Active>, timeout: Duration) -> axum::Router {
+    axum::Router::new()
+        .route("/inform", axum::routing::post(active::inform))
+        .layer(axum::extract::DefaultBodyLimit::max(INFORM_BODY_MAX))
+        .layer(tower_http::timeout::TimeoutLayer::with_status_code(axum::http::StatusCode::REQUEST_TIMEOUT, timeout))
+        .with_state(state)
+}
+
+/// How long an accepted connection is silent before the kernel probes its peer.
+const KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
+/// How often it then probes, until an answer or the system's count of probes (9 on Linux).
+const KEEPALIVE_PROBE: Duration = Duration::from_secs(10);
+
+/// Turns TCP keepalive on for a connection just accepted, on either listener. A peer
+/// that vanished without closing it (an AP that lost power or its uplink, a laptop
+/// asleep) is found out by the kernel within a few minutes, and the connection's task
+/// and descriptor are let go rather than kept until apctl restarts.
+fn keep_alive(tcp: &mut tokio::net::TcpStream) {
+    let probes = socket2::TcpKeepalive::new().with_time(KEEPALIVE_IDLE).with_interval(KEEPALIVE_PROBE);
+    if let Err(e) = socket2::SockRef::from(&*tcp).set_tcp_keepalive(&probes) {
+        tracing::debug!("no TCP keepalive on a connection: {e}");
+    }
 }
 
 /// Commits the writes still queued (they are batched about once a second).
@@ -669,6 +773,45 @@ mod tests {
         assert_eq!(ports(&["--inform-port", "8080", "--inform-port", "8443"]), [8080, 8443]);
     }
 
+    #[test]
+    fn active_mode_is_checked_against_a_shadow_source_as_parsed() {
+        let serve = |args: &[&str]| match Cli::try_parse_from([&["apctl", "serve"], args].concat()).map(|c| c.cmd) {
+            Ok(Cmd::Serve(a)) => a,
+            _ => panic!("{args:?} does not parse"),
+        };
+        // Active mode off (as `APCTL_ACTIVE=false` leaves it) beside a shadow source is shadow mode.
+        for source in [["--shadow", "-"], ["--shadow-cmd", "tcpdump"]] {
+            let args = serve(&source);
+            assert!(!args.active && args.check().is_ok(), "{source:?}");
+            let e = serve(&[&["--active"], &source[..]].concat()).check().unwrap_err();
+            assert!(e.to_string().starts_with("--active cannot be combined with shadow mode"), "{source:?}: {e}");
+        }
+        assert!(serve(&["--active"]).check().is_ok());
+    }
+
+    #[test]
+    fn a_reading_that_finds_the_wall_clock_ahead_of_its_period_says_so_at_once() {
+        let mut last = None;
+        let mut at = |wall, now, tick| tick_inputs(&mut last, wall, now, tick).map(|i| match i {
+            Some(Input::Tick(now)) => Some((now, 0)),
+            Some(Input::ClockJumped { now, by }) => Some((now, by)),
+            _ => None,
+        });
+        assert_eq!(at(1000, Some(1000), true), [None, Some((1000, 0))], "the first tick");
+        assert_eq!(at(1001, Some(1001), false), [None, None], "a reading between ticks");
+        // Late by the engine's queue or a busy runtime: no jump yet.
+        assert_eq!(at(1032, Some(1032), true), [None, Some((1032, 0))]);
+        // Ten minutes on at the next reading, between ticks: the engine is told then, in its
+        // own time (a capture's lags), not at the next tick.
+        assert_eq!(at(1633, Some(1628), false), [Some((1628, 600)), None]);
+        assert_eq!(at(1634, Some(1629), true), [None, Some((1629, 0))], "once");
+        // A replay ticks the engine in the capture's time: the wall clock is still followed.
+        assert_eq!(at(1635, None, true), [None, None]);
+        assert_eq!(at(1636, Some(1636), true), [None, Some((1636, 0))]);
+        // A clock set back is no jump ahead.
+        assert_eq!(at(900, Some(900), false), [None, None]);
+    }
+
     #[tokio::test]
     async fn at_exit_the_engine_handles_what_is_queued_and_takes_nothing_more() {
         let (tx, rx) = mpsc::channel::<Input>(100);
@@ -704,6 +847,69 @@ mod tests {
         drain.wait().await;
         engine.join().unwrap();
         assert_eq!(handled.load(Ordering::Relaxed), 50);
+    }
+
+    #[tokio::test]
+    async fn the_end_of_the_engine_or_the_writer_thread_is_noticed() {
+        let dir = model::tests::TestDir::new("core-stopped");
+        let (_store, writer) = store::Store::open(&dir).unwrap();
+        let engine = |handle: fn(Input)| {
+            let (tx, rx) = mpsc::channel::<Input>(8);
+            let (drain, closing, drained) = Drain::new(tx.clone());
+            let thread = std::thread::spawn(move || engine_loop(rx, &closing, &drained, handle));
+            (tx, drain, thread)
+        };
+        // Both at work: nothing to notice.
+        let (tx, drain, thread) = engine(|_| {});
+        tx.try_send(Input::DecodeError).unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(1200), core_stopped(&drain, &writer)).await.is_err());
+        // The engine panics on an input.
+        let (tx, panicked, panicking) = engine(|_| panic!("in a test: the engine thread panics"));
+        tx.try_send(Input::DecodeError).unwrap();
+        assert_eq!(core_stopped(&panicked, &writer).await, "the engine");
+        assert!(panicking.join().is_err());
+        // The writer thread has ended (as on a panic, or databases it could not open).
+        writer.mark_stopped();
+        assert_eq!(core_stopped(&drain, &writer).await, "the database writer");
+        // At an exit the engine ends too: by then nothing waits on this any more.
+        drain.start();
+        thread.join().unwrap();
+        assert_eq!(EXIT_CORE_STOPPED, 70);
+    }
+
+    #[tokio::test]
+    async fn accepted_connections_have_tcp_keepalive() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        // As `axum::serve` accepts through the tap.
+        let (mut tcp, _) = axum::serve::Listener::accept(&mut listener.tap_io(keep_alive)).await;
+        assert!(socket2::SockRef::from(&tcp).keepalive().unwrap());
+        // Whatever the socket does with it, a connection is served.
+        keep_alive(&mut tcp);
+    }
+
+    #[tokio::test]
+    async fn the_inform_port_holds_a_body_to_a_size_and_a_request_to_a_time() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use futures_util::StreamExt;
+        use tower::ServiceExt;
+        let dir = model::tests::TestDir::new("inform-router");
+        let (store, writer) = store::Store::open(&dir).unwrap();
+        let (tx, _rx) = mpsc::channel(8);
+        let state = active::Active::new(&store, writer, Default::default(), Default::default(), tx, apcfg::Controller::default(), Default::default()).unwrap();
+        let app = inform_router(Arc::new(state), Duration::from_millis(200));
+        let peer = axum::extract::ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 4711)));
+        let post = |body: Body| app.clone().oneshot(Request::post("/inform").extension(peer).body(body).unwrap());
+        // In whole and in time, an inform gets the handler's answer (this one is no packet).
+        assert_eq!(post(Body::from(vec![0u8; INFORM_BODY_MAX])).await.unwrap().status(), StatusCode::BAD_REQUEST);
+        assert_eq!(post(Body::from(vec![0u8; INFORM_BODY_MAX + 1])).await.unwrap().status(), StatusCode::PAYLOAD_TOO_LARGE);
+        // A body that stops short of its end is not waited for past the timeout.
+        let stalled = futures_util::stream::once(async { Ok::<_, std::io::Error>(vec![0u8; 64]) }).chain(futures_util::stream::pending());
+        let started = std::time::Instant::now();
+        assert_eq!(post(Body::from_stream(stalled)).await.unwrap().status(), StatusCode::REQUEST_TIMEOUT);
+        assert!(started.elapsed() >= Duration::from_millis(200));
+        assert_eq!((INFORM_TIMEOUT, INFORM_BODY_MAX), (Duration::from_secs(30), 2 << 20));
     }
 
     #[tokio::test]
