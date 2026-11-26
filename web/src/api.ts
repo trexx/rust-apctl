@@ -1124,8 +1124,9 @@ export function useDeviceNamesQuery() {
   return useQuery({
     queryKey: keys.deviceNames(),
     // Through the devices query, so that a page showing both (the overview, at mount) makes one request; always
-    // a new one, unless that query's is under way, since a name may have changed since it was cached.
-    queryFn: async () => deviceNames(await qc.fetchQuery({ queryKey: keys.devices(), queryFn: fetchDevices, staleTime: 0 })),
+    // a new one, unless that query's is under way, since a name may have changed since it was cached. This query's
+    // retries are the only ones: the client's default would retry the inner fetch inside each of them.
+    queryFn: async () => deviceNames(await qc.fetchQuery({ queryKey: keys.devices(), queryFn: fetchDevices, staleTime: 0, retry: false })),
     refetchInterval: 300_000,
   });
 }
