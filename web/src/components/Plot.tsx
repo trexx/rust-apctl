@@ -341,9 +341,13 @@ export function Plot({
       withGaps(ts, series.map(scaled), maxGap),
       el,
     );
-    const ro = new ResizeObserver(() =>
-      plot.current?.setSize({ width: el.clientWidth, height }),
-    );
+    // uPlot drew itself at its size, and a resize redraws even at the same
+    // size: only a new width (the height is part of `shape`) is worth one.
+    const ro = new ResizeObserver(() => {
+      const p = plot.current;
+      if (p && el.clientWidth !== p.width)
+        p.setSize({ width: el.clientWidth, height });
+    });
     ro.observe(el);
     return () => {
       ro.disconnect();
