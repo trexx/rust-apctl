@@ -59,6 +59,19 @@
       "datasourceTemplate": "docker",
       "versioningTemplate": "regex:^v(?<major>\\d+)\\.(?<minor>\\d+)\\.(?<patch>\\d+)$",
       "autoReplaceStringTemplate": "{{depName}}:{{newValue}}{{#if newDigest}}@{{newDigest}}{{/if}}"
+    },
+    {
+      "customType": "regex",
+      "description": "The Playwright image scripts/check.sh --e2e runs the browser tests in (tags carry a v and the Ubuntu release)",
+      "managerFilePatterns": [
+        "/^scripts/check\\.sh$/"
+      ],
+      "matchStrings": [
+        "(?<depName>mcr\\.microsoft\\.com/playwright):(?<currentValue>v[0-9]+\\.[0-9]+\\.[0-9]+-[a-z]+)(?:@(?<currentDigest>sha256:[a-f0-9]{64}))?"
+      ],
+      "datasourceTemplate": "docker",
+      "versioningTemplate": "regex:^v(?<major>\\d+)\\.(?<minor>\\d+)\\.(?<patch>\\d+)-(?<compatibility>[a-z]+)$",
+      "autoReplaceStringTemplate": "{{depName}}:{{newValue}}{{#if newDigest}}@{{newDigest}}{{/if}}"
     }
   ],
   "packageRules": [
@@ -119,6 +132,14 @@
       "groupName": "Node image",
       "matchDepNames": [
         "/^(docker\\.io\\/)?(library\\/)?node$/"
+      ]
+    },
+    {
+      "description": "web/e2e's @playwright/test and the Playwright image it runs in (scripts/check.sh --e2e): the image holds that release's browsers, so one PR",
+      "groupName": "Playwright",
+      "matchDepNames": [
+        "@playwright/test",
+        "mcr.microsoft.com/playwright"
       ]
     }
   ]
