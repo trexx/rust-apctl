@@ -1024,26 +1024,37 @@ fn forget(writer: &Writer, gone: Vec<(Kind, String)>, before: Ts) {
     }
 }
 
-/// The unreported findings of the last assessment. One is announced when the
-/// next assessment finds it again, so one that stands for a single assessment
-/// (a scan that crossed our AP's change of channel) is listed but raises nothing.
+/// The unreported findings of the last assessment, with when each was first
+/// found in the assessments running up to it. One is announced once it has stood
+/// for longer than the longest inform interval, so one that lasts only until our
+/// AP reports its own change of channel or name (a scan that crossed it) is listed
+/// but raises nothing.
 #[derive(Default)]
-struct Standing(HashSet<(Kind, String)>);
+struct Standing(HashMap<(Kind, String), Ts>);
 
 impl Standing {
-    /// The indices of `list`'s unreported findings that the last assessment
-    /// found too; remembers this assessment's for the next.
-    fn due(&mut self, list: &[Finding]) -> Vec<usize> {
-        let unreported = || list.iter().enumerate().filter(|(_, f)| f.first_reported.is_none());
-        let due = unreported().filter(|(_, f)| self.0.contains(&(f.kind, f.bssid.clone()))).map(|(i, _)| i).collect();
-        self.0 = unreported().map(|(_, f)| (f.kind, f.bssid.clone())).collect();
+    /// The indices of `list`'s unreported findings that have stood for longer
+    /// than [`MAX_INFORM_INTERVAL`](crate::active::MAX_INFORM_INTERVAL) at `now`;
+    /// remembers this assessment's for the next (one it lacks starts again).
+    fn due(&mut self, list: &[Finding], now: Ts) -> Vec<usize> {
+        let mut due = Vec::new();
+        let mut standing = HashMap::new();
+        for (i, f) in list.iter().enumerate().filter(|(_, f)| f.first_reported.is_none()) {
+            let k = (f.kind, f.bssid.clone());
+            let since = self.0.get(&k).copied().unwrap_or(now);
+            if now - since > crate::active::MAX_INFORM_INTERVAL {
+                due.push(i);
+            }
+            standing.insert(k, since);
+        }
+        self.0 = standing;
         due
     }
 }
 
 /// Re-assesses every minute and reports each new finding (its event only when
-/// unacknowledged) once it has stood for two assessments running; forgets the
-/// reported ones gone (see [`gone`]).
+/// unacknowledged) once it has stood for longer than the longest inform interval
+/// (see [`Standing`]); forgets the reported ones gone (see [`gone`]).
 pub fn watch(store: Arc<Store>, state: Arc<ThreatState>, live: SharedLive, engine: tokio::sync::mpsc::Sender<Input>, writer: Writer) {
     tokio::spawn(async move {
         // Give the APs a few informs to report their networks first.
@@ -1080,7 +1091,7 @@ pub fn watch(store: Arc<Store>, state: Arc<ThreatState>, live: SharedLive, engin
             if !gone.is_empty() {
                 forget(&writer, gone, now - HEARD_SECS);
             }
-            for i in standing.due(&list) {
+            for i in standing.due(&list, now) {
                 let f = &mut list[i];
                 let device = f.heard_by.first().and_then(|h| h.mac.parse().ok());
                 let notify = f.acknowledged.is_none();
@@ -1400,21 +1411,24 @@ mod tests {
     }
 
     #[test]
-    fn a_finding_is_announced_once_it_stands_for_a_second_assessment() {
+    fn a_finding_is_announced_once_it_has_stood_for_longer_than_an_inform_interval() {
         let mut a = site();
         a.heard.push(heard("02:aa:bb:cc:dd:ee", UP, "H0me", 36, "Open", -70));
         let mut standing = Standing::default();
         assert_eq!(assess(&a).len(), 1, "listed at once");
-        assert!(standing.due(&assess(&a)).is_empty(), "but not announced");
-        assert_eq!(standing.due(&assess(&a)), [0]);
-        // Missed by one assessment: two more before it is announced.
-        assert!(standing.due(&assess(&site())).is_empty());
-        assert!(standing.due(&assess(&a)).is_empty());
-        assert_eq!(standing.due(&assess(&a)), [0]);
+        // Assessed a minute apart: not announced at 0 or 60 s, which an AP's inform may not yet cover; at 120 s it is.
+        assert!(standing.due(&assess(&a), 1000).is_empty(), "but not announced");
+        assert!(standing.due(&assess(&a), 1060).is_empty(), "nor on the second assessment");
+        assert_eq!(standing.due(&assess(&a), 1120), [0]);
+        // Missed by one assessment: its time starts again, and must pass the longest interval.
+        assert!(standing.due(&assess(&site()), 1180).is_empty());
+        assert!(standing.due(&assess(&a), 1240).is_empty());
+        assert!(standing.due(&assess(&a), 1240 + crate::active::MAX_INFORM_INTERVAL).is_empty());
+        assert_eq!(standing.due(&assess(&a), 1240 + crate::active::MAX_INFORM_INTERVAL + 1), [0]);
         // Reported: not again.
         a.reported.entry(Kind::Lookalike).or_default().insert("02:aa:bb:cc:dd:ee".into(), a.now);
-        assert!(standing.due(&assess(&a)).is_empty());
-        assert!(standing.due(&assess(&a)).is_empty());
+        assert!(standing.due(&assess(&a), 1400).is_empty());
+        assert!(standing.due(&assess(&a), 1600).is_empty());
     }
 
     #[test]
