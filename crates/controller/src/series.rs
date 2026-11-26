@@ -77,9 +77,9 @@ pub(crate) fn bucket_for(range: Ts, tier: usize, interval: Ts) -> Ts {
     if step == 0 && interval > 60 { bucket.max(120) } else { bucket }
 }
 
-/// The longest inform interval among the APs in the live view (0 without any).
+/// The longest inform interval among the APs online in the live view (0 without any).
 pub(crate) fn longest_interval(live: &Live) -> Ts {
-    live.devices.values().map(|d| d.interval).max().unwrap_or(0)
+    live.devices.values().filter(|d| d.online).map(|d| d.interval).max().unwrap_or(0)
 }
 
 /// One interval between consecutive samples of a series.
@@ -454,6 +454,9 @@ mod tests {
             live.devices.insert(mac.parse().unwrap(), crate::engine::DeviceView { snapshot, online: true, last_seen: 0, interval, last_full_inform: 0, last_config_push: None });
         }
         assert_eq!(longest_interval(&live), 90);
+        // One switched off keeps the interval it was last asked for, and counts for nothing.
+        live.devices.get_mut(&"02:00:00:00:00:a2".parse().unwrap()).unwrap().online = false;
+        assert_eq!(longest_interval(&live), 35);
     }
 
     #[test]
