@@ -597,11 +597,10 @@ async fn start_active(state: Arc<active::Active>, live: &SharedLive, inform_host
 /// included. An AP's whole exchange takes well under a second.
 const INFORM_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The largest inform body taken. A body is its JSON compressed, then encrypted:
-/// at the expansion the codec itself expects of one (four times), a larger body
-/// would open to more than the codec lets through (`inform::MAX_PLAINTEXT`).
-/// Real bodies are a few KB.
-const INFORM_BODY_MAX: usize = inform::MAX_PLAINTEXT / 4;
+/// The largest inform body taken: axum's default limit (2 MiB), kept by name so that
+/// it is stated here and cannot move with axum. Real bodies are a few KB; what one
+/// opens to is limited by the codec, not by this.
+const INFORM_BODY_MAX: usize = 2 << 20;
 
 /// The APs' side: POST /inform. The port is open to anyone who can reach it, and an
 /// inform is counted against the gates (see `active::Gate`) only once its body is in:
