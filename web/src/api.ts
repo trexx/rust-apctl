@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { hashKey, keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
+import { hashKey, keepPreviousData, replaceEqualDeep, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { QueryKey } from "@tanstack/react-query";
 import { canonicalMac } from "./format";
 
@@ -752,7 +752,7 @@ function useSpanQuery<T, C extends unknown[] = []>(
   choices: C,
   path: string,
   extra: Record<string, string | number | undefined> = {},
-  opts: { keepAcrossChoices?: boolean; unmemoised?: boolean } = {},
+  opts: { keepAcrossChoices?: boolean; unmemoised?: boolean; structuralSharing?: (prev: unknown, next: unknown) => unknown } = {},
 ) {
   const key = family(span, ...choices);
   return useQuery<T>({
@@ -761,6 +761,7 @@ function useSpanQuery<T, C extends unknown[] = []>(
     refetchInterval: () => refreshFor(span, !opts.unmemoised && spanLength(span) > 8 * 86400 ? 300_000 : 60_000),
     ...freshFor(span),
     placeholderData: (prev, prevQuery) => (prevQuery && (opts.keepAcrossChoices || onlySpanDiffers(prevQuery.queryKey, key)) ? prev : undefined),
+    ...(opts.structuralSharing && { structuralSharing: opts.structuralSharing }),
   });
 }
 
@@ -888,6 +889,40 @@ export interface Wlan {
   series: { ts: number[]; clients: number[]; download_bps: number[]; upload_bps: number[] };
 }
 
+/**
+ * `next` with each row that equals the previous row of the same `id` replaced by that row, and `prev` itself when no row changed or
+ * moved. React Query's own sharing compares a list by index, so a newest-first list that gains a row would keep none of its rows.
+ */
+function shareRows<T>(prev: readonly T[] | undefined, next: readonly T[], id: (row: T) => string): readonly T[] {
+  if (!prev) return next;
+  const old = new Map(prev.map((r) => [id(r), r]));
+  const rows = next.map((r) => {
+    const o = old.get(id(r));
+    return o === undefined ? r : replaceEqualDeep(o, r);
+  });
+  return rows.length === prev.length && rows.every((r, i) => r === prev[i]) ? prev : rows;
+}
+
+/** A `structuralSharing` for an answer whose lists named in `rows` keep their rows by id (`shareRows`); the rest is shared as React Query does. */
+function sharingRows<T extends object>(rows: { [K in keyof T]?: T[K] extends readonly (infer R)[] ? (row: R) => string : never }) {
+  return (prev: unknown, next: unknown): unknown => {
+    const p = prev as T | undefined;
+    const n = next as T;
+    const out = { ...n };
+    let same = p !== undefined && Object.keys(p).length === Object.keys(n).length;
+    for (const k of Object.keys(n) as (keyof T)[]) {
+      const id = rows[k] as ((row: unknown) => string) | undefined;
+      out[k] = (id ? shareRows(p?.[k] as unknown[] | undefined, n[k] as unknown[], id) : replaceEqualDeep(p?.[k], n[k])) as T[keyof T];
+      same &&= out[k] === p?.[k];
+    }
+    return same ? p : out;
+  };
+}
+
+/** What identifies an attempt, and a roam, in a list of them. */
+const attemptKey = (a: ConnAttempt) => `${a.ts}-${a.client}-${a.ap}`;
+const roamKey = (r: Roam) => `${r.ts}-${r.client}-${r.from.ap}-${r.to.ap}`;
+
 /** What `useConnections` returns. */
 export type Connections = { attempts: ConnAttempt[]; roams: Roam[]; ap_names: Record<string, string>; client_names: Record<string, string> };
 
@@ -902,10 +937,10 @@ export const useConnections = (span: TimeSpan, opts: { client?: Mac; failed?: bo
     [opts],
     "/api/connections",
     { client: opts.client, failed: opts.failed ? "true" : undefined, limit: opts.limit, roams: opts.roams === false ? "false" : undefined },
-    { keepAcrossChoices: true, unmemoised: true },
+    { keepAcrossChoices: true, unmemoised: true, structuralSharing: sharingRows<Connections>({ attempts: attemptKey, roams: roamKey }) },
   );
 
-export const useRoaming = (span: TimeSpan) => useSpanQuery<Roaming>(keys.roaming, span, [], "/api/roaming");
+export const useRoaming = (span: TimeSpan) => useSpanQuery<Roaming>(keys.roaming, span, [], "/api/roaming", {}, { structuralSharing: sharingRows<Roaming>({ roams: roamKey }) });
 
 export const useWlans = (span: TimeSpan) => useSpanQuery<{ wlans: Wlan[] }>(keys.wlans, span, [], "/api/wlans");
 
@@ -1165,7 +1200,9 @@ function mergeNewest<T extends { id: number; ts: number }>(prev: T[], add: T[], 
 /**
  * A newest-first list whose rows have rising ids (events, log lines). A refetch with something
  * cached asks only for the rows stored after its newest, and keeps the `limit` newest; the
- * previous list stays up (`isPlaceholderData`) while another filter's loads.
+ * previous list stays up (`isPlaceholderData`) while another filter's loads. The rows kept are
+ * the previous objects, so a memoised row re-renders only when it is new: React Query's own
+ * sharing, by index, would copy every row once one is prepended, so it is off.
  */
 function useNewestList<T extends { id: number; ts: number }>(queryKey: QueryKey, path: string, filter: Record<string, string | number | undefined> & { limit: number }) {
   const qc = useQueryClient();
@@ -1182,6 +1219,7 @@ function useNewestList<T extends { id: number; ts: number }>(queryKey: QueryKey,
       return get<T[]>(`${path}${qs(filter)}`, signal);
     },
     placeholderData: keepPreviousData,
+    structuralSharing: false,
   });
 }
 

@@ -711,7 +711,9 @@ function eventSpec(kind: string): EventSpec<EventKind> {
  * A memoised row's comparator. Rows never change, so one re-renders only for
  * other props or another day, not for every minute the list's clock ticks.
  * The row's data is compared by identity, not by id: ids start again after a
- * restore, and React Query keeps an unchanged row's object.
+ * restore, and the list hooks keep an unchanged row's object when rows are
+ * added before it (api.ts `useNewestList`, and `shareRows` for the connection
+ * attempts and roams).
  */
 export const sameRow = <P extends { now: number }>(a: P, b: P) =>
   sameDay(a.now, b.now) &&
@@ -740,7 +742,7 @@ interface EventRowProps {
   now: number;
 }
 
-/** One event. Events never change, so it re-renders only for another event, other names or another day. */
+/** One event. Events never change and keep their object (`sameRow`), so it re-renders only for another event, other names or another day. */
 const EventRow = memo(
   function EventRow({
     e,
@@ -860,7 +862,7 @@ interface LogRowProps {
   now: number;
 }
 
-/** One log line. Lines never change, so it re-renders only for another line, other names or another day. */
+/** One log line. Lines never change and keep their object (`sameRow`), so it re-renders only for another line, other names or another day. */
 const LogRow = memo(
   function LogRow({ l, names, showDevice, now }: LogRowProps) {
     return (
