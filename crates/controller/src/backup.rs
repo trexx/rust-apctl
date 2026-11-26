@@ -780,9 +780,9 @@ fn valid_id(id: &str) -> bool {
 /// files in. A settings-only backup leaves the current statistics and logs
 /// in place (and out of the pre-restore backup), and what the config.db it
 /// replaces holds besides the settings is kept too: its history (events,
-/// connections, neighbours, scans, dry runs), the clients without a name and
-/// its alerts (those resolved since the backup and those raised since) are
-/// copied into the staged file first (see [`keep_history`]).
+/// connections, neighbours, scans, dry runs), its clients as last seen and its
+/// alerts (those resolved since the backup and those raised since) are copied
+/// into the staged file first (see [`keep_history`]).
 ///
 /// A restore that fails before any file has left staging is logged and set
 /// aside (`pending.failed`, shown on the backups page) and apctl starts with
@@ -942,14 +942,15 @@ fn kept_tables() -> impl Iterator<Item = &'static str> {
     store::CONFIG_HISTORY.iter().map(|h| h.table).chain(["clients", "alerts"])
 }
 
-/// Copies into a settings-only backup's staged config.db what it left out and the
-/// config.db it replaces (`live`) holds: the history tables' rows, the clients it
-/// does not have, and the alerts. The restore then puts the settings back and keeps
-/// the event log, the connection history, the neighbours, the clients and the
-/// alerts as they are; a named client the backup holds stays the backup's. An
-/// alert the backup holds too is taken as `live` has it (one open when the backup
-/// was made, as it ended), and one open in the backup alone gives way to an open
-/// one of `live` for the same thing, so no two are open for one.
+/// Copies into a settings-only backup's staged config.db what the config.db it
+/// replaces (`live`) holds besides the settings: the history tables' rows, the
+/// clients and the alerts. The restore then puts the settings back (a client's
+/// name among them, in `client_aliases`) and keeps the event log, the connection
+/// history, the neighbours, the clients and the alerts as they are. A client or an
+/// alert the backup holds too is taken as `live` has it, since both record what
+/// was seen, not what was set: a named client as last seen, an alert open when the
+/// backup was made as it ended. An alert open in the backup alone gives way to an
+/// open one of `live` for the same thing, so no two are open for one.
 ///
 /// One transaction on the staged file, synced when it commits; `live` is only
 /// read. Rows are told apart by their keys, so a copy cut off after its commit
@@ -976,9 +977,7 @@ fn keep_history(staged: &Path, live: &Path) -> Result<()> {
             continue;
         }
         let columns = shared.join(", ");
-        // An alert is the record of what happened: `live` knows how one open in the backup ended.
-        let or = if table == "alerts" { "REPLACE" } else { "IGNORE" };
-        tx.execute(&format!("INSERT OR {or} INTO main.\"{table}\" ({columns}) SELECT {columns} FROM live.\"{table}\""), []).with_context(|| format!("copying {table}"))?;
+        tx.execute(&format!("INSERT OR REPLACE INTO main.\"{table}\" ({columns}) SELECT {columns} FROM live.\"{table}\""), []).with_context(|| format!("copying {table}"))?;
         if table == "alerts" {
             tx.execute(
                 "DELETE FROM main.alerts WHERE resolved_ts IS NULL AND id NOT IN (SELECT id FROM live.alerts)
@@ -1854,8 +1853,8 @@ mod tests {
     }
 
     /// A data directory as [`data`] makes it, with settings and a row in every history table;
-    /// a settings-only backup of it; then a day's changes: new settings, more history, a client
-    /// renamed and a new one, the open alert resolved and then raised again (a new id, the same
+    /// a settings-only backup of it; then a day's changes: new settings, more history, the named
+    /// client renamed by its AP and seen again (and its name cleared) and a new one, the open alert resolved and then raised again (a new id, the same
     /// key and entity), and another raised. The backup is staged and marked to be restored.
     fn settings_only_restore(name: &str) -> (TestDir, Backups, String) {
         let src = data(name);
@@ -1877,7 +1876,7 @@ mod tests {
              INSERT INTO connections (ts, ap_mac, client_mac, event_type) VALUES (20, 'ap', 'aa:aa:aa:aa:aa:04', 'failure');
              INSERT INTO neighbors (bssid, ap_mac, first_seen, last_seen) VALUES ('n2', 'ap', 20, 20);
              INSERT INTO clients (mac, hostname, last_seen) VALUES ('aa:aa:aa:aa:aa:04', 'later', 20);
-             UPDATE clients SET hostname = 'renamed since' WHERE mac = 'aa:aa:aa:aa:aa:02';
+             UPDATE clients SET hostname = 'renamed since', last_seen = last_seen + 86400, connected = 1 WHERE mac = 'aa:aa:aa:aa:aa:02';
              UPDATE alerts SET resolved_ts = 20 WHERE id = 'open';
              INSERT INTO alerts (id, ts, key, category, severity, entity, title, message, tag) VALUES ('later', 20, 'k4', 'c', 'warning', 'e', 't', 'm', 'g'),
                  ('again', 30, 'k1', 'c', 'warning', 'e', 't', 'm', 'g');",
@@ -1919,16 +1918,9 @@ mod tests {
         assert_eq!(text("SELECT json FROM controller_state"), "{\"as\": \"backed up\"}");
         assert_eq!(text("SELECT alias FROM client_aliases"), "Printer");
         // The rest is as it was: the event log, the connections (ids and all), the neighbours,
-        // the scans, the dry runs, the clients without a name and the alerts.
-        let after = kept(&config);
-        for ((table, was), (_, is)) in before.iter().zip(&after) {
-            match *table {
-                // What the backup held is the backup's: the named client.
-                "clients" => assert_eq!(is.iter().filter(|row| !was.contains(row)).collect::<Vec<_>>(), [&staged[5].1[0]], "{is:?}"),
-                _ => assert_eq!(is, was, "{table}"),
-            }
-            assert_eq!(is.len(), was.len(), "{table}");
-        }
+        // the scans, the dry runs, the clients (the named one as last seen) and the alerts.
+        assert_eq!(kept(&config), before);
+        assert_eq!(text("SELECT hostname || ',' || connected FROM clients WHERE mac = 'aa:aa:aa:aa:aa:02'"), "renamed since,1");
         // One alert is open for the thing raised again, and the one the backup held open is as it ended.
         assert_eq!(text("SELECT group_concat(id) FROM alerts WHERE key = 'k1' AND entity = 'e' AND resolved_ts IS NULL"), "again");
         assert_eq!(count(&config, "SELECT resolved_ts FROM alerts WHERE id = 'open'"), 20);
