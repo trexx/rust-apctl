@@ -46,6 +46,8 @@ const UNHEARD_AFTER: Ts = crate::active::MAX_INFORM_INTERVAL * crate::engine::OF
 const LASTING: Ts = 3600;
 /// The AP status is checked this often (seconds).
 const STATUS_EVERY: Ts = 30;
+/// The first status check comes this long after the start, giving APs a chance to report after a restart.
+const FIRST_CHECK: Ts = 90;
 /// A status check later than its period puts it by more than this follows a jump of the wall clock.
 const JUMP: Ts = 30;
 /// How long a Wi-Fi health condition must hold.
@@ -707,6 +709,8 @@ impl Watcher {
         let mut w = Watcher::new(store, writer, live, tx);
         w.aps.tz = w.site_tz();
         w.aps.started = now;
+        // Where the period puts the check before the first, so that a jump before it is seen too.
+        w.aps.last_check = Some(now + FIRST_CHECK - STATUS_EVERY);
         match load_open(&w.store, now).await {
             Ok(Left { open, seq, offline, cleared }) => {
                 w.book.seq = seq;
@@ -918,8 +922,7 @@ pub fn spawn(store: Arc<Store>, writer: Writer, live: SharedLive, tx: broadcast:
     tokio::spawn(async move {
         let now = || engine_clock.now().unwrap_or_else(clock::now_ts);
         let mut w = Watcher::start(store, writer, live, tx, now(), &restored).await;
-        // Give APs a chance to report after a restart before judging them.
-        let mut status = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(90), Duration::from_secs(STATUS_EVERY as u64));
+        let mut status = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(FIRST_CHECK as u64), Duration::from_secs(STATUS_EVERY as u64));
         let mut health = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(120), Duration::from_secs(60));
         loop {
             // Events wait in the channel while a check runs.
@@ -1276,11 +1279,11 @@ mod tests {
         w.book.raise(6600, offline(Severity::High).resolved(7000));
         flushed(&w.book.writer);
         let live: SharedLive = Default::default();
-        live.write().unwrap().known_devices.insert(ap, crate::engine::KnownDevice { last_seen: 86_200, ..Default::default() });
-        let mut again = Watcher::start(w.store.clone(), w.book.writer.clone(), live, broadcast::channel(4).0, 8000, &HashMap::new()).await;
+        live.write().unwrap().known_devices.insert(ap, crate::engine::KnownDevice { last_seen: 86_450, ..Default::default() });
+        let mut again = Watcher::start(w.store.clone(), w.book.writer.clone(), live, broadcast::channel(4).0, 86_400, &HashMap::new()).await;
         assert_eq!(again.aps.drops[&ap], [1000, 2000, 3000]);
         // The next day, within a day of the first: summarised with the three drops and this one.
-        again.status_tick(86_500);
+        checks(&mut again, 86_400 + FIRST_CHECK, 86_700);
         let a = &again.book.open[&(Key::ApOffline, Entity::Ap(ap))];
         assert_eq!((a.severity, a.message.as_str()), (FLAPPING, "Offline 4 times in the last day; further drops today are not reported separately."));
     }
@@ -1468,6 +1471,25 @@ mod tests {
         // A check a few seconds late is no jump.
         w.status_tick(1750 + UNHEARD_AFTER + STATUS_EVERY + JUMP);
         assert_eq!(w.aps.started, 1750);
+    }
+
+    #[tokio::test]
+    async fn a_jump_of_the_clock_before_the_first_check_counts_as_a_restart() {
+        let (w, mut rx, _dir) = watcher();
+        let ap: Mac = "02:00:00:00:00:01".parse().unwrap();
+        let live: SharedLive = Default::default();
+        live.write().unwrap().known_devices.insert(ap, crate::engine::KnownDevice { last_seen: 990, ..Default::default() });
+        let none = HashMap::new();
+        let start = || Watcher::start(w.store.clone(), w.book.writer.clone(), live.clone(), w.book.tx.clone(), 1000, &none);
+        // The first check on time is no jump.
+        let mut on_time = start().await;
+        on_time.status_tick(1000 + FIRST_CHECK);
+        assert_eq!(on_time.aps.started, 1000);
+        // The clock stepped ten minutes ahead before the first check: the AP is given its time from the step.
+        let mut stepped = start().await;
+        stepped.status_tick(1000 + FIRST_CHECK + 600);
+        assert_eq!(stepped.aps.started, 1000 + FIRST_CHECK + 600);
+        assert!(told(&mut rx).is_empty() && stepped.aps.down.is_empty());
     }
 
     #[tokio::test]
