@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import type { ReactNode } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   HttpError,
   createBackup,
@@ -319,6 +320,20 @@ export function BackupSection() {
     before: string | null;
   } | null>(null);
   const gaveUp = useRestartWatch(restarting);
+  // The schedule (checked every minute) changes the list on its own: it is
+  // refetched once, 90 s after the next run is due, and at most every minute
+  // (a browser clock ahead of apctl's would see that time as past).
+  const qc = useQueryClient();
+  const nextRun = b.data?.next_run ?? null;
+  useEffect(() => {
+    if (nextRun === null) return;
+    const wait = nextRun * 1000 + 90_000 - Date.now();
+    const t = window.setTimeout(
+      () => void qc.invalidateQueries({ queryKey: keys.backups() }),
+      Math.min(Math.max(wait, 60_000), 2 ** 31 - 1),
+    );
+    return () => window.clearTimeout(t);
+  }, [nextRun, b.dataUpdatedAt, qc]);
 
   // apctl's API is down while it restarts, so these come before the fetch error.
   if (restarting && gaveUp)
