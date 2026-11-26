@@ -953,8 +953,10 @@ fn kept_tables() -> impl Iterator<Item = &'static str> {
 /// open one of `live` for the same thing, so no two are open for one.
 ///
 /// One transaction on the staged file, synced when it commits; `live` is only
-/// read. Rows are told apart by their keys, so a copy cut off after its commit
-/// (before the restore is marked as begun) can be made again.
+/// read. The copy can be made again (cut off after its commit, before the restore
+/// is marked as begun, or staged again after it was set aside) and takes `live` as
+/// it is then: the history tables, empty in a backup without history, are emptied
+/// first, and the clients and alerts are told apart by their keys.
 fn keep_history(staged: &Path, live: &Path) -> Result<()> {
     let mut c = Connection::open_with_flags(staged, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI)
         .with_context(|| format!("opening {}", staged.display()))?;
@@ -965,6 +967,9 @@ fn keep_history(staged: &Path, live: &Path) -> Result<()> {
     // A backup made by an older apctl may lack a table or a column added since.
     store::update_config_schema(&tx)?;
     for table in kept_tables() {
+        if store::CONFIG_HISTORY.iter().any(|h| h.table == table) {
+            tx.execute(&format!("DELETE FROM main.\"{table}\""), []).with_context(|| format!("emptying {table}"))?;
+        }
         // By name: a column added to an older database comes last in it, and the
         // replaced one (brought up to date by the apctl that ran last) may lack one.
         let columns = |db: &str| -> Result<Vec<String>> {
@@ -1955,6 +1960,25 @@ mod tests {
         }
         assert_eq!((rows(&once, "spectrum").len(), rows(&once, "clients").len()), (0, 4));
         assert_eq!(count(&staged, "SELECT COUNT(*) FROM connections WHERE detail = '{\"a\": 1}'"), 1, "by name, into the column made for it");
+    }
+
+    #[test]
+    fn a_copy_made_again_takes_the_replaced_database_as_it_is_then() {
+        let (src, b, id) = settings_only_restore("keep-again");
+        let (staged, live) = (b.staging().join(&id).join("config.db"), src.join("config.db"));
+        keep_history(&staged, &live).unwrap();
+        assert_eq!(kept(&staged), kept(&live));
+        // Set aside after the copy and staged again later: by then retention has forgotten an
+        // event, a neighbour was heard again, an alert resolved and a scan replaced the last.
+        Connection::open(&live)
+            .unwrap()
+            .execute_batch(
+                "DELETE FROM events WHERE kind = 'old'; UPDATE neighbors SET last_seen = 40 WHERE bssid = 'n2'; UPDATE alerts SET resolved_ts = 40 WHERE id = 'later';
+                 DELETE FROM spectrum; INSERT INTO spectrum (ap_mac, radio, channel, ts) VALUES ('ap', 'ng', 6, 40);",
+            )
+            .unwrap();
+        keep_history(&staged, &live).unwrap();
+        assert_eq!(kept(&staged), kept(&live));
     }
 
     #[test]
