@@ -279,8 +279,8 @@ function ConfirmRestore({
       <div>
         <b>Restore {what}?</b> apctl saves its current state as a backup first,
         then restarts with the restored data; it is back within a minute. A
-        settings-only backup keeps the current statistics and logs. You will
-        need to sign in again.
+        settings-only backup keeps the current statistics, logs, events and
+        client history. You will need to sign in again.
       </div>
       <div className="backup-row">
         <button
