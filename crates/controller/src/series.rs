@@ -77,9 +77,11 @@ pub(crate) fn bucket_for(range: Ts, tier: usize, interval: Ts) -> Ts {
     if step == 0 && interval > 60 { bucket.max(120) } else { bucket }
 }
 
-/// The longest inform interval among the APs online in the live view (0 without any).
-pub(crate) fn longest_interval(live: &Live) -> Ts {
-    live.devices.values().filter(|d| d.online).map(|d| d.interval).max().unwrap_or(0)
+/// The longest inform interval among the APs in the live view that are online or
+/// reported at or after `from` (0 without any): the APs whose samples a window
+/// from `from` can hold.
+pub(crate) fn longest_interval(live: &Live, from: Ts) -> Ts {
+    live.devices.values().filter(|d| d.online || d.last_seen >= from).map(|d| d.interval).max().unwrap_or(0)
 }
 
 /// One interval between consecutive samples of a series.
@@ -447,16 +449,29 @@ mod tests {
         assert_eq!([10, 90].map(|interval| bucket_for(5 * 3600, 0, interval)), [300, 300]);
         // The roll-ups by their own step.
         assert_eq!([10, 90].map(|interval| (bucket_for(86400, 1, interval), bucket_for(7 * 86400, 1, interval), bucket_for(90 * 86400, 2, interval))), [(300, 3600, 86400); 2]);
-        let mut live = Live::default();
-        assert_eq!(longest_interval(&live), 0);
+        // An hour's window, from `from`.
+        let (mut live, from) = (Live::default(), 1_800_000_000);
+        assert_eq!(longest_interval(&live, from), 0);
         for (mac, interval) in [("02:00:00:00:00:a1", 10), ("02:00:00:00:00:a2", 90), ("02:00:00:00:00:a3", 35)] {
             let snapshot = crate::model::parse(0, &serde_json::json!({ "mac": mac })).unwrap();
-            live.devices.insert(mac.parse().unwrap(), crate::engine::DeviceView { snapshot, online: true, last_seen: 0, interval, last_full_inform: 0, last_config_push: None });
+            live.devices.insert(mac.parse().unwrap(), crate::engine::DeviceView { snapshot, online: true, last_seen: from + 3600, interval, last_full_inform: 0, last_config_push: None });
         }
-        assert_eq!(longest_interval(&live), 90);
-        // One switched off keeps the interval it was last asked for, and counts for nothing.
-        live.devices.get_mut(&"02:00:00:00:00:a2".parse().unwrap()).unwrap().online = false;
-        assert_eq!(longest_interval(&live), 35);
+        assert_eq!(longest_interval(&live, from), 90);
+        // Every AP gone (a switch lost power): the window still holds what they reported in it.
+        let offline = |live: &mut Live, mac: &str, last_seen: Ts| {
+            let d = live.devices.get_mut(&mac.parse().unwrap()).unwrap();
+            (d.online, d.last_seen) = (false, last_seen);
+        };
+        for mac in ["02:00:00:00:00:a1", "02:00:00:00:00:a2", "02:00:00:00:00:a3"] {
+            offline(&mut live, mac, from + 600);
+        }
+        assert_eq!(longest_interval(&live, from), 90);
+        assert_eq!(bucket_for(3600, 0, longest_interval(&live, from)), 120);
+        // One last heard before the window counts for nothing.
+        offline(&mut live, "02:00:00:00:00:a2", from - 1);
+        assert_eq!(longest_interval(&live, from), 35);
+        offline(&mut live, "02:00:00:00:00:a2", from);
+        assert_eq!(longest_interval(&live, from), 90);
     }
 
     #[test]
