@@ -1,7 +1,6 @@
 import { useConnectivity } from "../../api";
-import { stageTone, toneClass } from "../../format";
+import { ms, stageTone, toneClass } from "../../format";
 import { useTimeSpan } from "../Chart";
-import { ms } from "../Connections";
 import { BandInsight } from "./shared";
 
 const STAGES = [
