@@ -1298,6 +1298,40 @@ export function watchdog(onDead: () => void): Watchdog {
   };
 }
 
+/** An invalidation waiting in `useLiveUpdates`: when it may run, its key's gap, and when one more is due after it (`again`). */
+interface Waiting {
+  key: QueryKey;
+  gap: number;
+  due: number;
+  again?: number;
+}
+
+/**
+ * Queues an invalidation of `key` (`id`) 750 ms after `now` (ms on `performance.now()`), or `STORED` ms for a stored row's message
+ * (`stored`), but no sooner than `gap` ms after the key's `last` one; another message for a waiting key rides on its refetch. A stored
+ * row's message that comes while its key waits and would be due later is remembered: its batch may commit after that refetch, so one
+ * more invalidation follows, at its own time, once the waiting one has run. A steady stream so gets one refetch per gap, none put off.
+ */
+function enqueue(pending: Map<string, Waiting>, last: ReadonlyMap<string, number>, id: string, key: QueryKey, now: number, gap: number, stored: boolean) {
+  const at = now + (stored ? STORED : 750);
+  const p = pending.get(id);
+  if (!p) pending.set(id, { key, gap, due: Math.max(at, (last.get(id) ?? -Infinity) + gap) });
+  else if (stored && at > p.due) p.again = at;
+}
+
+/** Takes the invalidations due at `now` out of `pending` and returns their keys; one with a follow-up waits again, for it and its gap. */
+function takeDue(pending: Map<string, Waiting>, last: Map<string, number>, now: number): QueryKey[] {
+  const due: QueryKey[] = [];
+  for (const [id, p] of pending) {
+    if (p.due > now) continue;
+    due.push(p.key);
+    last.set(id, now);
+    if (p.again === undefined) pending.delete(id);
+    else pending.set(id, { key: p.key, gap: p.gap, due: Math.max(p.again, now + p.gap) });
+  }
+  return due;
+}
+
 /**
  * Keeps queries fresh from the server's WebSocket: device and client changes
  * invalidate the cached lists, new events and logs refetch the lists whose
@@ -1321,9 +1355,9 @@ export function useLiveUpdates(): void {
     let dog: Watchdog | undefined;
     let flushTimer: number | undefined;
     let flushAt = Infinity;
-    // Waiting invalidations by key, each with the earliest time it may run.
-    const pending = new Map<string, { key: QueryKey; due: number }>();
-    // When each key was last invalidated, for the minimum gaps.
+    // Waiting invalidations by key, and when each key was last invalidated (for the minimum gaps): times on `performance.now()`,
+    // which a change of the clock doesn't move.
+    const pending = new Map<string, Waiting>();
     const last = new Map<string, number>();
 
     /** Marks `key` stale without refetching: the refetch on the tab's return picks it up. */
@@ -1336,13 +1370,7 @@ export function useLiveUpdates(): void {
         pending.clear();
         return;
       }
-      const now = Date.now();
-      for (const [id, p] of pending) {
-        if (p.due > now) continue;
-        pending.delete(id);
-        last.set(id, now);
-        void qc.invalidateQueries({ queryKey: p.key });
-      }
+      for (const key of takeDue(pending, last, performance.now())) void qc.invalidateQueries({ queryKey: key });
       schedule();
     };
     // One timer, for the earliest due invalidation.
@@ -1352,27 +1380,25 @@ export function useLiveUpdates(): void {
       if (due >= flushAt) return;
       window.clearTimeout(flushTimer);
       flushAt = due;
-      flushTimer = window.setTimeout(flush, Math.max(0, due - Date.now()));
+      flushTimer = window.setTimeout(flush, Math.max(0, due - performance.now()));
     };
     /**
-     * Invalidates `key` in `delay` ms (a burst of messages in that time causes one refetch), but no sooner
-     * than `gap` ms after the last time. While the tab is hidden, it is only marked stale.
+     * Invalidates `key` in 750 ms, or `STORED` ms for a row the server announces before it commits it (`stored`), as `enqueue`
+     * queues it: a burst of messages in that time causes one refetch, and no sooner than `gap` ms after the last. While the tab
+     * is hidden, it is only marked stale.
      */
-    const invalidate = (key: QueryKey, gap = 0, delay = 750) => {
+    const invalidate = (key: QueryKey, gap = 0, stored = false) => {
       if (document.hidden) return markStale(key);
-      const id = JSON.stringify(key);
-      if (pending.has(id)) return;
-      pending.set(id, { key, due: Math.max(Date.now() + delay, (last.get(id) ?? 0) + gap) });
+      enqueue(pending, last, JSON.stringify(key), key, performance.now(), gap, stored);
       schedule();
     };
     /**
-     * Invalidates (as above, `STORED` ms on: these are rows the server announces before it commits them) each query in `family`
-     * on screen whose filter `matches`. The rest
-     * are only marked stale, all at once, so that they refetch when shown again.
+     * Invalidates (as above, stored rows) each query in `family` on screen whose filter `matches`. The rest are only marked stale,
+     * all at once, so that they refetch when shown again.
      */
     const invalidateWhere = <F>(family: QueryKey, matches: (filter: F) => boolean, gap: number) => {
       for (const q of qc.getQueryCache().findAll({ queryKey: family, type: "active" })) {
-        if (matches((q.queryKey[1] ?? {}) as F)) invalidate(q.queryKey, gap, STORED);
+        if (matches((q.queryKey[1] ?? {}) as F)) invalidate(q.queryKey, gap, true);
       }
       void qc.invalidateQueries({ queryKey: family, type: "inactive", refetchType: "none" });
     };
@@ -1408,7 +1434,7 @@ export function useLiveUpdates(): void {
           invalidateWhere<EventFilter>(keys.events(), (f) => eventMatches(f, e), 2000);
           if (msg.kind === "dryrun_compared" || msg.kind === "settings_imported") {
             // Each AP pushed to records one, and every fetch renders and compares every AP's config: follow at most every 5 s.
-            invalidate(keys.dryrun(), 5000, STORED);
+            invalidate(keys.dryrun(), 5000, true);
           }
           if (msg.kind === "settings_changed" || msg.kind === "settings_imported") {
             // An editor keeps what it was opened with (it saves only the fields changed in it); the rest follows,
@@ -1424,7 +1450,7 @@ export function useLiveUpdates(): void {
             for (const key of [keys.rfPlan(), keys.rfRadios(), keys.rfNeighbors(), keys.rfLinks()]) invalidate(key, 5000);
           }
           if (msg.kind === "channel_plan") invalidate(keys.channelAi());
-          if (msg.kind === "network_threat") invalidate(keys.threats(), 0, STORED);
+          if (msg.kind === "network_threat") invalidate(keys.threats(), 0, true);
           // Connected, gone, roamed, renamed, blocked: its page shows it.
           if (msg.client_mac) invalidate(keys.client(msg.client_mac));
           if (msg.kind === "client_renamed") invalidate(keys.clientNames());
@@ -1439,7 +1465,7 @@ export function useLiveUpdates(): void {
           break;
         }
         case "alert":
-          invalidate(keys.alerts(), 0, STORED);
+          invalidate(keys.alerts(), 0, true);
           // The notifier decides whether this browser shows it.
           window.dispatchEvent(new CustomEvent("apctl:alert", { detail: msg }));
           break;
