@@ -168,8 +168,9 @@ impl Table {
     /// none across a gap: `series::interval`). So a counter that starts again
     /// inside a bucket costs the roll-ups what it costs the raw tier, one report's
     /// interval, where the bucket's last value alone would lose the whole bucket.
-    /// A counter that never went down gets the bucket's last value either way; a
-    /// series with no earlier roll-up value of it starts from that value.
+    /// A counter that never went down gets the bucket's last value either way, but
+    /// for a bucket whose last row lacks it; a series with no earlier roll-up value
+    /// of it starts from that value.
     fn total_counters(&self, c: &Connection, src: &str, dst: &str, bucket: Ts, step: i64) -> Result<()> {
         use rusqlite::OptionalExtension;
         let n = self.counters.len();
@@ -208,8 +209,10 @@ impl Table {
                 }
                 prev = Some((*ts, values));
             }
-            // A counter the bucket's last row lacks stays unknown, as the views read it there.
-            let totals: Vec<Option<f64>> = last.iter().zip(&total).zip(&risen).map(|((last, total), risen)| last.map(|last| total.map_or(last, |t| t + risen))).collect();
+            // A counter the bucket's last row lacks keeps its total and what it rose by before
+            // that row, so the next bucket goes on from it rather than from the raw value; one
+            // with no total yet takes the last value, or stays unknown without one.
+            let totals: Vec<Option<f64>> = last.iter().zip(&total).zip(&risen).map(|((last, total), risen)| total.map_or(*last, |t| Some(t + risen))).collect();
             if totals != *last {
                 let totals = totals.into_iter().map(|v| v.map_or(Value::Null, Value::Real));
                 update.execute(params_from_iter(totals.chain([Value::Integer(bucket)]).chain(keys)))?;
@@ -1269,11 +1272,16 @@ mod tests {
 
     /// New databases holding [`clients`]' raw rows.
     fn with_clients(name: &str) -> (TestDir, Conns) {
+        with_rows(name, clients())
+    }
+
+    /// New databases holding these raw rows.
+    fn with_rows(name: &str, rows: Vec<Write>) -> (TestDir, Conns) {
         let dir = temp_dir(name);
         std::fs::create_dir_all(&dir).unwrap();
         migrate(&dir).unwrap();
         let mut conns = open_all(&dir).unwrap();
-        assert_eq!(apply(&mut conns[Db::Metrics as usize], clients()).unwrap(), 0);
+        assert_eq!(apply(&mut conns[Db::Metrics as usize], rows).unwrap(), 0);
         (dir, conns)
     }
 
@@ -1304,11 +1312,16 @@ mod tests {
     /// What each client's byte counters rose by in each hour of the run, as the views
     /// add a tier's samples up (`deltas`); without the steps `but` names (client, time).
     fn risen(conns: &Conns, tier: usize, but: impl Fn(&str, Ts) -> bool) -> BTreeMap<(String, Ts), [f64; 2]> {
+        risen_of(&client_samples(conns, tier), but)
+    }
+
+    /// The same of any series with two counters (a step from or to a sample without one counts nothing).
+    fn risen_of(loaded: &crate::series::Loaded, but: impl Fn(&str, Ts) -> bool) -> BTreeMap<(String, Ts), [f64; 2]> {
         let mut out: BTreeMap<(String, Ts), [f64; 2]> = BTreeMap::new();
-        for (mac, (_, samples)) in &client_samples(conns, tier) {
-            for d in crate::series::deltas(samples, RUN.0).filter(|d| !but(mac, d.ts)) {
-                let sum = out.entry((mac.clone(), (d.ts - RUN.0) / 3600)).or_default();
-                *sum = [sum[0] + d.inc(0).unwrap(), sum[1] + d.inc(1).unwrap()];
+        for (key, (_, samples)) in loaded {
+            for d in crate::series::deltas(samples, RUN.0).filter(|d| !but(key, d.ts)) {
+                let sum = out.entry((key.clone(), (d.ts - RUN.0) / 3600)).or_default();
+                *sum = [sum[0] + d.inc(0).unwrap_or(0.0), sum[1] + d.inc(1).unwrap_or(0.0)];
             }
         }
         out
@@ -1415,6 +1428,35 @@ mod tests {
         for hour in 1..8 {
             let key = ("steady".to_string(), hour);
             assert_eq!(five[&key], raw[&key], "hour {hour}");
+        }
+    }
+
+    #[test]
+    fn a_counter_missing_from_a_buckets_last_report_keeps_its_total() {
+        // Five hours of a client every 30 s: its counters start again in the second hour,
+        // and its last report in a bucket of the fourth has no tx_bytes.
+        let tx_at = CLIENT.columns().iter().position(|c| *c == "tx_bytes").unwrap() - 1;
+        let (mut tx, mut rx) = (5_000_000.0, 900_000.0);
+        let mut rows = Vec::new();
+        for t in (0..5 * 3600).step_by(30) {
+            (tx, rx) = if t == 4350 { (0.0, 0.0) } else { (tx + 20_000.0 + (t * 7919 % 30_000) as f64, rx + 3000.0) };
+            let mut row = client_row("gap", RUN.0 + t + 5, "ap1", -50.0, [tx, rx]);
+            if let (12_270, Write::Metric { values, .. }) = (t, &mut row) {
+                values[tx_at] = Value::Null;
+            }
+            rows.push(row);
+        }
+        let (_dir, mut conns) = with_rows("totals-missing", rows);
+        maintain(&mut conns, 300);
+        // After the first hour (a series' first bucket counts nothing), all three tiers count
+        // the same: what the raw tier loses on each side of the missing value, and no more.
+        let raw = risen(&conns, 0, |_, _| false);
+        for tier in [1, 2] {
+            let got = risen(&conns, tier, |_, _| false);
+            for hour in 1..5 {
+                let key = ("gap".to_string(), hour);
+                assert!(got[&key] == raw[&key] && raw[&key][0] > 1_000_000.0, "hour {hour} on {}: {:?}, raw {:?}", TIERS[tier].name, got[&key], raw[&key]);
+            }
         }
     }
 
