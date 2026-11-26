@@ -747,7 +747,8 @@ const onlySpanDiffers = (a: QueryKey, b: QueryKey) => hashKey([a[0], ...a.slice(
  * that often: a view of the metric tables (`metrics`) over a window longer than 6 h, which it reads from the roll-ups, written every
  * 5 minutes; and any view over a window longer than 8 days, whose read of the hourly tier the server reuses for 5 minutes, unless the
  * view is `unmemoised` (it reads rows that change at any time). A view that also shows the present (`present`: who is connected now,
- * the settings) is never settled: it refreshes on a past window too. `C`: the family's choices, after the span.
+ * the settings) keeps refreshing on a settled window, every 5 minutes, for its present parts alone, and goes stale there as on any
+ * other. `C`: the family's choices, after the span.
  */
 function useSpanQuery<T, C extends unknown[] = []>(
   family: (span: TimeSpan, ...choices: C) => QueryKey,
@@ -763,7 +764,7 @@ function useSpanQuery<T, C extends unknown[] = []>(
   return useQuery<T>({
     queryKey: key,
     queryFn: getting<T>(`${path}${qs({ ...spanParams(span), ...extra })}`),
-    refetchInterval: () => (opts.present ? poll : refreshFor(span, poll)),
+    refetchInterval: () => (opts.present && settled(span) ? 300_000 : refreshFor(span, poll)),
     ...(opts.present ? {} : freshFor(span)),
     placeholderData: (prev, prevQuery) => (prevQuery && (opts.keepAcrossChoices || onlySpanDiffers(prevQuery.queryKey, key)) ? prev : undefined),
     ...(opts.structuralSharing && { structuralSharing: opts.structuralSharing }),
