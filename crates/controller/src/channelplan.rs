@@ -82,8 +82,10 @@ fn candidates(radio: &str, width: i64, dfs: bool, available: Option<&[i64]>) -> 
             .map(|c| block("ng", c, 20))
             .collect();
     }
+    // Without DFS, a block none of whose 20 MHz parts is DFS.
+    let dfs_ok = |b: &Block| dfs || !parts(b).any(apcfg::is_dfs_channel);
     if let Some(a) = available.filter(|a| !a.is_empty()) {
-        return a.iter().copied().filter(|c| dfs || !apcfg::is_dfs_channel(*c)).map(|c| block(radio, c, width)).collect();
+        return a.iter().map(|c| block(radio, *c, width)).filter(dfs_ok).collect();
     }
     let mut chans: Vec<i64> = vec![36, 40, 44, 48, 149, 153, 157, 161];
     if dfs {
@@ -93,11 +95,17 @@ fn candidates(radio: &str, width: i64, dfs: bool, available: Option<&[i64]>) -> 
     let mut out: Vec<Block> = Vec::new();
     for c in chans {
         let b = block(radio, c, width);
-        if !out.iter().any(|o| (o.lo - b.lo).abs() < 1.0) {
+        if dfs_ok(&b) && !out.iter().any(|o| (o.lo - b.lo).abs() < 1.0) {
             out.push(b);
         }
     }
     out
+}
+
+/// The 20 MHz channels a 5 GHz block is made of, lowest first.
+fn parts(b: &Block) -> impl Iterator<Item = i64> {
+    let first = ((b.lo + 10.0 - 5000.0) / 5.0).round() as i64;
+    (0..(b.width / 20).max(1)).map(move |i| first + 4 * i)
 }
 
 /// Candidate blocks made only of `allowed` channels (every 20 MHz part of a
@@ -109,9 +117,8 @@ fn allowed_blocks(radio: &str, width: i64, allowed: &[i64]) -> Vec<Block> {
     let mut out: Vec<Block> = Vec::new();
     for c in allowed {
         let b = block(radio, *c, width);
-        let first = ((b.lo + 10.0 - 5000.0) / 5.0).round() as i64;
-        if (0..(width / 20).max(1)).all(|i| allowed.contains(&(first + 4 * i))) && !out.iter().any(|o| (o.lo - b.lo).abs() < 1.0) {
-            out.push(Block { primary: first, ..b });
+        if parts(&b).all(|p| allowed.contains(&p)) && !out.iter().any(|o| (o.lo - b.lo).abs() < 1.0) {
+            out.push(Block { primary: parts(&b).next().unwrap_or(*c), ..b });
         }
     }
     out
@@ -481,6 +488,10 @@ mod tests {
         let eu = [36, 52, 100, 116];
         assert_eq!(candidates("na", 80, false, Some(&eu)).iter().map(|b| b.primary).collect::<Vec<_>>(), vec![36]);
         assert_eq!(candidates("na", 80, true, Some(&eu)).len(), 4);
+        // At 160 MHz without DFS, no block with a DFS part: 36-64 holds 52-64, and the generic 36 too.
+        assert!(candidates("na", 160, false, Some(&[36, 100])).is_empty());
+        assert_eq!(candidates("na", 160, true, Some(&[36, 100])).len(), 2);
+        assert!(!candidates("na", 160, false, None).iter().any(|b| b.primary == 36));
         // Allowed lists (Channel AI): a wide block needs every 20 MHz part allowed.
         let low = [36, 40, 44, 48];
         assert_eq!(allowed_blocks("na", 40, &low).iter().map(|b| b.primary).collect::<Vec<_>>(), vec![36, 44]);
