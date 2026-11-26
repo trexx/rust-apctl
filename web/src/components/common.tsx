@@ -53,19 +53,16 @@ export function Signal({ dbm: v }: { dbm: number | null | undefined }) {
   return <span className={toneClass(signalTone(v))}>{dbm(v)}</span>;
 }
 
-/** A bar for a level (a percentage, or out of `max`), named `label` for screen readers. */
+/** A bar for a percentage, named `label` for screen readers. */
 export function Meter({
   value,
-  max: limit,
   label,
 }: {
   value: number | null | undefined;
-  max?: number;
   label: string;
 }) {
   const known = value !== null && value !== undefined;
-  const max = limit ?? 100;
-  const v = known ? Math.min(100, (value / max) * 100) : 0;
+  const v = known ? Math.min(100, value) : 0;
   const text = known ? `${Math.round(value)}` : "unknown";
   return (
     <span
@@ -74,7 +71,7 @@ export function Meter({
       role="meter"
       aria-label={label}
       aria-valuemin={0}
-      aria-valuemax={max}
+      aria-valuemax={100}
       aria-valuenow={known ? value : undefined}
       aria-valuetext={known ? undefined : text}
     >
