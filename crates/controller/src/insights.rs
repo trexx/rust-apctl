@@ -267,24 +267,31 @@ pub async fn top(State(s): State<AppState>, Query(q): Query<RangeQuery>) -> Resu
 const CLIENT_COLS: [&str; 4] = ["tx_bytes", "rx_bytes", "mcast_tx_pkts", "mcast_rx_pkts"];
 
 /// Per client, what its counters ([`CLIENT_COLS`]) rose by over a window on each AP it was on.
-type ClientRises = HashMap<String, Vec<(String, [f64; 4])>>;
+pub(crate) type ClientRises = HashMap<String, Vec<(String, [f64; 4])>>;
 
 /// Every client's samples of a tier in a window, in time order (the `ts` index's own).
 fn client_rises_sql(suffix: &str) -> String {
     format!("SELECT mac, ts, ap_mac, {} FROM client_stats{suffix} WHERE ts >= ?1 AND ts <= ?2 ORDER BY ts", CLIENT_COLS.join(", "))
 }
 
-/// What each client's counters rose by from `from` to `to`, per AP. A step is
-/// taken between a client's consecutive samples whichever AP each was on, and
-/// counts for the AP of the later one: a rolled-up counter is a total that goes
-/// on across a move, and a raw one that starts again there counts nothing.
-fn client_rises(c: &Connection, tier: usize, from: Ts, to: Ts) -> anyhow::Result<ClientRises> {
-    /// A client's latest sample, and its sums so far.
+/// What each client's counters rose by from `from` to `to`, per AP. A step counts
+/// for the AP of its later sample. Rolled up, a counter is a total that goes on
+/// across a move, so a step is taken between a client's consecutive samples
+/// whichever AP each was on. Raw, a client's counters are per association with one
+/// AP (`store::Table::raw_per`), so a step is taken from its last sample on the same
+/// AP: one that starts again on a move counts nothing, and an AP that still lists a
+/// client gone to another counts only what it saw itself. That last sample is looked
+/// for among those read (from `look_behind` before the window).
+pub(crate) fn client_rises(c: &Connection, tier: usize, from: Ts, to: Ts) -> anyhow::Result<ClientRises> {
+    /// A sample's time and counters.
+    type Sample = (Ts, [Option<f64>; 4]);
+    /// A client's latest sample; and per AP it was on, its latest sample there and its sums so far.
+    #[derive(Default)]
     struct Client {
-        at: Ts,
-        last: [Option<f64>; 4],
-        on: Vec<(String, [f64; 4])>,
+        last: Option<Sample>,
+        on: Vec<(String, Option<Sample>, [f64; 4])>,
     }
+    let per_ap = TIERS[tier].step == 0;
     let mut clients: HashMap<String, Client> = HashMap::new();
     let mut stmt = c.prepare_cached(&client_rises_sql(TIERS[tier].suffix))?;
     // From a sample before the window, so the first step in it is known.
@@ -296,22 +303,25 @@ fn client_rises(c: &Connection, tier: usize, from: Ts, to: Ts) -> anyhow::Result
             *v = r.get(3 + i)?;
         }
         // Strings are made only for a new client, or an AP new to it.
-        let Some(cl) = clients.get_mut(mac) else {
-            clients.insert(mac.to_string(), Client { at: ts, last: now, on: Vec::new() });
-            continue;
-        };
-        if ts >= from && interval(cl.at, ts).is_some() {
-            let i = cl.on.iter().position(|(a, _)| a == ap).unwrap_or_else(|| {
-                cl.on.push((ap.to_string(), [0.0; 4]));
-                cl.on.len() - 1
-            });
-            for ((sum, p), v) in cl.on[i].1.iter_mut().zip(cl.last).zip(now) {
+        if !clients.contains_key(mac) {
+            clients.insert(mac.to_string(), Client::default());
+        }
+        let cl = clients.get_mut(mac).expect("just added");
+        let i = cl.on.iter().position(|(a, ..)| a == ap).unwrap_or_else(|| {
+            cl.on.push((ap.to_string(), None, [0.0; 4]));
+            cl.on.len() - 1
+        });
+        let on = &mut cl.on[i];
+        let before = if per_ap { on.1 } else { cl.last };
+        if let Some((_, prev)) = before.filter(|(pt, _)| ts >= from && interval(*pt, ts).is_some()) {
+            for ((sum, p), v) in on.2.iter_mut().zip(prev).zip(now) {
                 *sum += p.zip(v).map_or(0.0, |(p, v)| increase(p, v));
             }
         }
-        (cl.at, cl.last) = (ts, now);
+        on.1 = Some((ts, now));
+        cl.last = Some((ts, now));
     }
-    Ok(clients.into_iter().map(|(mac, cl)| (mac, cl.on)).collect())
+    Ok(clients.into_iter().map(|(mac, cl)| (mac, cl.on.into_iter().map(|(ap, _, sums)| (ap, sums)).collect())).collect())
 }
 
 /// [`client_rises`] over the query's window: read once for the views that list
@@ -1326,6 +1336,12 @@ mod tests {
         }
         let rises = client_rises(&c, 0, 1000, 2000).unwrap();
         assert_eq!((on(&rises, Some("a")), on(&rises, Some("b"))), (vec![("moves".to_string(), [150.0, 300.0, 0.0])], vec![("moves".to_string(), [50.0, 100.0, 0.0])]));
+        // Raw, an AP that still lists a client gone to another: each AP's steps from its own last sample.
+        for (ts, ap, tx) in [(3005, "b", 1e5), (3010, "a", 5e9), (3015, "b", 1e5 + 40.0), (3020, "a", 5e9 + 900.0), (3025, "b", 1e5 + 60.0)] {
+            row("client_stats", "twice", ts, ap, tx, Some(tx));
+        }
+        let rises = client_rises(&c, 0, 3000, 4000).unwrap();
+        assert_eq!((on(&rises, Some("a")), on(&rises, Some("b"))), (vec![("twice".to_string(), [900.0, 1800.0, 900.0])], vec![("twice".to_string(), [60.0, 120.0, 60.0])]));
     }
 
     #[test]

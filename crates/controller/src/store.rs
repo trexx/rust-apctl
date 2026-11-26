@@ -59,6 +59,12 @@ pub struct Table {
     /// counts them, from zero again whenever it or a client starts anew; a roll-up
     /// keeps them as running totals, which only rise (`total_counters`).
     pub counters: &'static [&'static str],
+    /// A text column the raw counters are kept per, if any: a client's count its
+    /// association with one AP, and an AP that still lists a client gone to another
+    /// reports its own counts beside the new AP's, so a raw step is taken only from
+    /// the series' last row with the same value of it ([`Table::before_sql`]). A
+    /// roll-up's running total is one per series, and stepped through row by row.
+    pub raw_per: Option<&'static str>,
 }
 
 impl Table {
@@ -116,15 +122,17 @@ impl Table {
         &INSERTS[self.name]
     }
 
-    /// A series' rows from `tier`, oldest first: `?1` and `?2` bound the time, the
-    /// keys follow from `?3` in key order. One row before `?1` comes too, so the
-    /// first counter rate in range can be computed.
+    /// A series' rows from `tier`, oldest first, each with its `raw_per` on the raw
+    /// tier (else NULL): `?1` and `?2` bound the time, the keys follow from `?3` in key
+    /// order. One row before `?1` comes too, so the first counter rate in range can be
+    /// computed.
     fn series_sql(&self, tier: Tier) -> String {
         let (name, suffix) = (self.name, tier.suffix);
         let where_keys: Vec<String> = self.keys.iter().enumerate().map(|(i, k)| format!("{k} = ?{}", i + 3)).collect();
         let where_keys = where_keys.join(" AND ");
         format!(
-            "SELECT ts, {} FROM {name}{suffix} WHERE {where_keys} AND ts >= (SELECT COALESCE(MAX(ts), ?1) FROM {name}{suffix} WHERE {where_keys} AND ts < ?1) AND ts <= ?2 ORDER BY ts",
+            "SELECT ts, {}, {} FROM {name}{suffix} WHERE {where_keys} AND ts >= (SELECT COALESCE(MAX(ts), ?1) FROM {name}{suffix} WHERE {where_keys} AND ts < ?1) AND ts <= ?2 ORDER BY ts",
+            self.raw_per.filter(|_| tier.step == 0).unwrap_or("NULL"),
             self.numbers().collect::<Vec<_>>().join(", "),
         )
     }
@@ -164,10 +172,12 @@ impl Table {
     /// at `bucket`, which `rollup_sql` has just made from `src`'s raw rows: a
     /// series' previous roll-up value plus the counter's increase over the bucket,
     /// counted as the views count it in `src` (`series::increase` between
-    /// consecutive rows, the first from the series' last row before the bucket,
-    /// none across a gap: `series::interval`). So a counter that starts again
-    /// inside a bucket costs the roll-ups what it costs the raw tier, one report's
-    /// interval, where the bucket's last value alone would lose the whole bucket.
+    /// consecutive rows, of the same `raw_per` where the table has one, the first
+    /// from the series' last such row before the bucket, none across a gap:
+    /// `series::interval`). So a counter that starts again inside a bucket costs
+    /// the roll-ups what it costs the raw tier, one report's interval, where the
+    /// bucket's last value alone would lose the whole bucket; and an AP that still
+    /// lists a client gone to another adds only what it counted itself.
     /// A counter that never went down gets the bucket's last value either way, but
     /// for a bucket whose last row lacks it. One that no row of the bucket has stays
     /// unknown, as on the raw tier; where the series' previous roll-up row lacks it,
@@ -184,33 +194,47 @@ impl Table {
         let read = |r: &rusqlite::Row, at: usize| -> rusqlite::Result<(Ts, Vec<Option<f64>>)> { Ok((r.get(at)?, (0..n).map(|i| r.get(at + 1 + i)).collect::<rusqlite::Result<_>>()?)) };
         let [before_src, before_dst, update, rows, last_known] = self.totals_sql(src, dst);
         let (mut before_src, mut before_dst, mut update) = (c.prepare_cached(&before_src)?, c.prepare_cached(&before_dst)?, c.prepare_cached(&update)?);
-        let rows: Vec<(Vec<String>, Ts, Vec<Option<f64>>)> = c
+        /// A raw row of the bucket: its keys, `raw_per`, time and counters.
+        type Row = (Vec<String>, Option<String>, Ts, Vec<Option<f64>>);
+        /// The time and counters of a row a step is taken from.
+        type Before<'a> = (Ts, std::borrow::Cow<'a, [Option<f64>]>);
+        let k = self.keys.len();
+        let rows: Vec<Row> = c
             .prepare_cached(&rows)?
             .query_map([bucket, bucket + step], |r| {
-                let (ts, values) = read(r, self.keys.len())?;
-                Ok(((0..self.keys.len()).map(|i| r.get(i)).collect::<rusqlite::Result<_>>()?, ts, values))
+                let (ts, values) = read(r, k + 1)?;
+                Ok(((0..k).map(|i| r.get(i)).collect::<rusqlite::Result<_>>()?, r.get(k)?, ts, values))
             })?
             .collect::<rusqlite::Result<_>>()?;
         for series in rows.chunk_by(|a, b| a.0 == b.0) {
-            let (keys, last) = (series[0].0.iter().map(|k| Value::Text(k.clone())), &series[series.len() - 1].2);
-            let at = || params_from_iter([Value::Integer(bucket)].into_iter().chain(keys.clone()));
-            let Some((_, mut total)) = before_dst.query_row(at(), |r| read(r, 0)).optional()? else { continue };
-            let earlier = before_src.query_row(at(), |r| read(r, 0)).optional()?;
-            let mut prev = earlier.as_ref().map(|(ts, values)| (*ts, values));
+            let (keys, last) = (series[0].0.iter().map(|k| Value::Text(k.clone())), &series[series.len() - 1].3);
+            let at = || [Value::Integer(bucket)].into_iter().chain(keys.clone());
+            let Some((_, mut total)) = before_dst.query_row(params_from_iter(at()), |r| read(r, 0)).optional()? else { continue };
+            // Per value of `raw_per` (one for a table without), its last row: before the bucket for its first in it.
+            let mut prev: Vec<(&Option<String>, Option<Before>)> = Vec::new();
             let mut risen = vec![0.0; n];
-            for (_, ts, values) in series {
-                if let Some((_, before)) = prev.filter(|(pts, _)| crate::series::interval(*pts, *ts).is_some()) {
-                    for ((sum, p), v) in risen.iter_mut().zip(before).zip(values) {
+            for (_, per, ts, values) in series {
+                let i = match prev.iter().position(|(p, _)| *p == per) {
+                    Some(i) => i,
+                    None => {
+                        let per_value = self.raw_per.map(|_| per.clone().map_or(Value::Null, Value::Text));
+                        let earlier = before_src.query_row(params_from_iter(at().chain(per_value)), |r| read(r, 0)).optional()?;
+                        prev.push((per, earlier.map(|(ts, values)| (ts, values.into()))));
+                        prev.len() - 1
+                    }
+                };
+                if let Some((_, before)) = prev[i].1.as_ref().filter(|(pts, _)| crate::series::interval(*pts, *ts).is_some()) {
+                    for ((sum, p), v) in risen.iter_mut().zip(before.iter()).zip(values) {
                         *sum += p.zip(*v).map_or(0.0, |(p, v)| crate::series::increase(p, v));
                     }
                 }
-                prev = Some((*ts, values));
+                prev[i].1 = Some((*ts, values.as_slice().into()));
             }
             // A counter no row of the bucket has stays unknown. One the previous roll-up row
             // lacks goes on from its last value before that, if any (a rare read, so only then).
-            let seen: Vec<bool> = (0..n).map(|i| series.iter().any(|(_, _, values)| values[i].is_some())).collect();
+            let seen: Vec<bool> = (0..n).map(|i| series.iter().any(|(_, _, _, values)| values[i].is_some())).collect();
             if total.iter().zip(&seen).any(|(total, seen)| total.is_none() && *seen) {
-                let known = c.prepare_cached(&last_known)?.query_row(at(), |r| (0..n).map(|i| r.get(i)).collect::<rusqlite::Result<Vec<Option<f64>>>>())?;
+                let known = c.prepare_cached(&last_known)?.query_row(params_from_iter(at()), |r| (0..n).map(|i| r.get(i)).collect::<rusqlite::Result<Vec<Option<f64>>>>())?;
                 for (total, known) in total.iter_mut().zip(known) {
                     *total = total.or(known);
                 }
@@ -227,26 +251,35 @@ impl Table {
         Ok(())
     }
 
-    /// The statements of `total_counters`: a series' last row before the bucket in
-    /// `src`, and in `dst` (`?1` the bucket, the keys from `?2`: one step back through
-    /// the table's key); the update of a series' row in `dst` (the counters, then its
-    /// time and keys); the bucket's rows in `src` (`?1` to `?2`), series by series,
-    /// each oldest first; and each counter's last value in `dst` in the two hours
-    /// before the bucket (as the first two).
+    /// The statements of `total_counters`: a series' last raw row the bucket's rows step
+    /// from (see `before_sql`), and its last row in `dst` before the bucket (`?1` the bucket,
+    /// the keys from `?2`: one step back through the table's key); the update of a series'
+    /// row in `dst` (the counters, then its time and keys); the bucket's rows in `src` (`?1`
+    /// to `?2`) with their `raw_per` (or NULL), series by series, each oldest first; and each
+    /// counter's last value in `dst` in the two hours before the bucket (as the second).
     fn totals_sql(&self, src: &str, dst: &str) -> [String; 5] {
         let (n, keys, counters) = (self.counters.len(), self.keys.join(", "), self.counters.join(", "));
         // The series' keys, as parameters from `first` on.
         let where_keys = |first: usize| self.keys.iter().enumerate().map(|(i, k)| format!("{k} = ?{}", first + i)).collect::<Vec<_>>().join(" AND ");
-        let before = |table: &str| format!("SELECT ts, {counters} FROM {table} WHERE {} AND ts < ?1 ORDER BY ts DESC LIMIT 1", where_keys(2));
         let sets = self.counters.iter().enumerate().map(|(i, k)| format!("{k} = ?{}", i + 1)).collect::<Vec<_>>().join(", ");
         let last_known = |c: &str| format!("(SELECT {c} FROM {dst} WHERE {} AND ts < ?1 AND ts >= ?1 - 7200 AND {c} IS NOT NULL ORDER BY ts DESC LIMIT 1)", where_keys(2));
         [
-            before(src),
-            before(dst),
+            self.before_sql(src),
+            format!("SELECT ts, {counters} FROM {dst} WHERE {} AND ts < ?1 ORDER BY ts DESC LIMIT 1", where_keys(2)),
             format!("UPDATE {dst} SET {sets} WHERE ts = ?{} AND {}", n + 1, where_keys(n + 2)),
-            format!("SELECT {keys}, ts, {counters} FROM {src} WHERE ts >= ?1 AND ts < ?2 ORDER BY {keys}, ts"),
+            format!("SELECT {keys}, {}, ts, {counters} FROM {src} WHERE ts >= ?1 AND ts < ?2 ORDER BY {keys}, ts", self.raw_per.unwrap_or("NULL")),
             format!("SELECT {}", self.counters.iter().map(|c| last_known(c)).collect::<Vec<_>>().join(", ")),
         ]
+    }
+
+    /// The raw row of a series a counter's step to a raw row at `?1` is taken from: its
+    /// last row before `?1`, with the same `raw_per` (`?` after the keys; `IS`, as it may
+    /// be NULL) where the table has one, and no more than two hours before (a step across
+    /// more counts nothing: `series::interval`); the keys from `?2`. Its time and counters.
+    fn before_sql(&self, table: &str) -> String {
+        let mut terms: Vec<String> = self.keys.iter().enumerate().map(|(i, k)| format!("{k} = ?{}", i + 2)).collect();
+        terms.extend(self.raw_per.map(|p| format!("{p} IS ?{}", self.keys.len() + 2)));
+        format!("SELECT ts, {} FROM {table} WHERE {} AND ts < ?1 AND ts >= ?1 - 7200 ORDER BY ts DESC LIMIT 1", self.counters.join(", "), terms.join(" AND "))
     }
 }
 
@@ -257,6 +290,7 @@ pub const AP: Table = Table {
     settings: &[],
     gauges: &["cpu", "mem", "load1", "load5", "load15", "mem_used", "mem_total", "uptime", "satisfaction", "num_sta"],
     counters: &[],
+    raw_per: None,
 };
 pub const UPLINK: Table = Table {
     name: "uplink_stats",
@@ -265,6 +299,7 @@ pub const UPLINK: Table = Table {
     settings: &[],
     gauges: &["speed"],
     counters: &["rx_bytes", "tx_bytes", "rx_packets", "tx_packets", "rx_errors", "tx_errors", "rx_dropped", "tx_dropped"],
+    raw_per: None,
 };
 pub const RADIO: Table = Table {
     name: "radio_stats",
@@ -273,6 +308,7 @@ pub const RADIO: Table = Table {
     settings: &["channel", "bw", "tx_power"],
     gauges: &["cu_total", "cu_self_rx", "cu_self_tx", "cu_interf", "noise_floor", "num_sta"],
     counters: &["tx_packets", "tx_retries"],
+    raw_per: None,
 };
 pub const VAP: Table = Table {
     name: "vap_stats",
@@ -284,6 +320,7 @@ pub const VAP: Table = Table {
         "rx_bytes", "tx_bytes", "rx_packets", "tx_packets", "tx_retries", "tx_dropped", "tx_mcast", "rx_mcast", "wifi_tx_attempts", "wifi_tx_dropped", "tx_bcast",
         "rx_bcast",
     ],
+    raw_per: None,
 };
 pub const CLIENT: Table = Table {
     name: "client_stats",
@@ -292,6 +329,7 @@ pub const CLIENT: Table = Table {
     settings: &["channel"],
     gauges: &["signal", "noise", "tx_rate", "rx_rate", "satisfaction", "latency_avg"],
     counters: &["tx_bytes", "rx_bytes", "tx_packets", "rx_packets", "tx_retries", "mcast_tx_pkts", "mcast_rx_pkts"],
+    raw_per: Some("ap_mac"),
 };
 /// Multicast and broadcast per AP and traffic type, as packet rates: `tx`
 /// delivered to clients (once per network), `rx` sent by clients (summed).
@@ -302,6 +340,7 @@ pub const MCAST: Table = Table {
     settings: &[],
     gauges: &["tx_pps", "rx_pps"],
     counters: &[],
+    raw_per: None,
 };
 
 pub const TABLES: [&Table; 6] = [&AP, &UPLINK, &RADIO, &VAP, &CLIENT, &MCAST];
@@ -1183,8 +1222,10 @@ pub fn tier_for(from: Ts, to: Ts, now: Ts) -> usize {
 }
 
 /// A series of `table`'s numbers, or of those at the places `only` lists (see
-/// `Table::numbers_named`).
+/// `Table::numbers_named`): its counters as rates, each over a step between rows
+/// as `total_counters` takes them (on the raw tier, of the same `raw_per`).
 pub fn series(conn: &Connection, table: &'static Table, keys: &[String], only: Option<&[usize]>, from: Ts, to: Ts, tier: usize) -> Result<Series> {
+    use rusqlite::OptionalExtension;
     let name = TIERS[tier].name;
     let all: Vec<&'static str> = table.numbers().collect();
     // Each field's place among the statement's numbers.
@@ -1199,31 +1240,53 @@ pub fn series(conn: &Connection, table: &'static Table, keys: &[String], only: O
     let mut ts_out = Vec::new();
     // One column per field, in `fields` order; named at the end.
     let mut columns: Vec<Vec<Option<f64>>> = vec![Vec::new(); fields.len()];
-    // This row's values and the previous row's (for the rates), reused for every row.
-    let (mut vals, mut prev): (Vec<Option<f64>>, Vec<Option<f64>>) = (vec![None; fields.len()], vec![None; fields.len()]);
-    let mut prev_ts: Option<Ts> = None;
+    // This row's values, reused for every row.
+    let mut vals: Vec<Option<f64>> = vec![None; fields.len()];
+    // The rows the rates step from: per value of the table's `raw_per` on the raw tier
+    // (one entry else), the time and values of its last row.
+    let mut last: Vec<(Option<String>, Ts, Vec<Option<f64>>)> = Vec::new();
+    let mut before = None;
     while let Some(r) = rows.next()? {
-        let ts: Ts = r.get(0)?;
+        let (ts, per): (Ts, Option<String>) = (r.get(0)?, r.get(1)?);
         for (v, j) in vals.iter_mut().zip(&places) {
-            *v = r.get(j + 1)?;
+            *v = r.get(j + 2)?;
+        }
+        let mut at = last.iter().position(|(p, ..)| *p == per);
+        // A row of a `raw_per` the rows read so far have not had (a client on another AP) steps from the series' last row of it before (`before_sql`).
+        if at.is_none() && ts >= from && table.raw_per.is_some() && TIERS[tier].step == 0 {
+            let stmt = match &mut before {
+                Some(stmt) => stmt,
+                None => before.insert(conn.prepare_cached(&table.before_sql(table.name))?),
+            };
+            let params = [Value::Integer(ts)].into_iter().chain(keys.iter().map(|k| Value::Text(k.clone()))).chain([per.clone().map_or(Value::Null, Value::Text)]);
+            let counters = |r: &rusqlite::Row| (0..table.counters.len()).map(|i| r.get(1 + i)).collect::<rusqlite::Result<Vec<Option<f64>>>>();
+            if let Some((pts, counters)) = stmt.query_row(params_from_iter(params), |r| Ok((r.get::<_, Ts>(0)?, counters(r)?))).optional()? {
+                last.push((per.clone(), pts, places.iter().map(|&p| p.checked_sub(n_gauges).and_then(|c| counters[c])).collect()));
+                at = Some(last.len() - 1);
+            }
         }
         // The look-behind row only feeds the first rate.
         if ts >= from {
             ts_out.push(ts);
+            let prev = at.map(|i| &last[i]);
             for ((j, column), place) in columns.iter_mut().enumerate().zip(&places) {
                 let v = if *place < n_gauges {
                     vals[j]
                 } else {
                     // Rate from the previous row, by the views' rules: nothing for a
                     // counter that went down, and no rate across a gap.
-                    let dt = prev_ts.and_then(|pts| crate::series::interval(pts, ts));
-                    dt.and_then(|dt| Some(crate::series::increase(prev[j]?, vals[j]?) / dt))
+                    prev.and_then(|(_, pts, prev)| Some(crate::series::increase(prev[j]?, vals[j]?) / crate::series::interval(*pts, ts)?))
                 };
                 column.push(v);
             }
         }
-        std::mem::swap(&mut vals, &mut prev);
-        prev_ts = Some(ts);
+        match at {
+            Some(i) => {
+                last[i].1 = ts;
+                last[i].2.clone_from(&vals);
+            }
+            None => last.push((per, ts, vals.clone())),
+        }
     }
     let fields = fields.into_iter().zip(columns).collect();
     Ok(Series { tier: name, ts: ts_out, fields })
@@ -1373,7 +1436,10 @@ mod tests {
     /// - `roamer` moves to another AP and back within the hour, starting again each time;
     /// - `away` is gone for over two hours and `back` too, the first counting on
     ///   meanwhile, the second starting again; `brief` is gone for an hour and a half;
-    /// - `late` is first heard in the third hour.
+    /// - `late` is first heard in the third hour;
+    /// - `twice` is on one AP throughout, and another lists it too for ten minutes in
+    ///   the second hour and for an hour from 2 h 30, its listing taken between each two
+    ///   of the first AP's, with counters of its own far below the first's.
     fn clients() -> Vec<Write> {
         // (client, seconds its reports are off the half minute, the times it is gone for, when its counters are scaled and by what)
         type Client = (&'static str, Ts, std::ops::Range<Ts>, &'static [(Ts, f64)]);
@@ -1400,6 +1466,26 @@ mod tests {
                     out.push(client_row(mac, RUN.0 + t + off, ap, -40.0 - (t / 30 % 25) as f64, [tx as f64, rx as f64]));
                 }
             }
+        }
+        out.extend(twice());
+        out
+    }
+
+    /// When `twice`'s second AP lists it, and from what count each time.
+    const TWICE_ON_AP2: [(std::ops::Range<Ts>, f64); 2] = [(3990..4620, 100_000.0), (9000..12_600, 200_000.0)];
+
+    /// [`clients`]' `twice`: every 30 s on `ap1` from 5 GB, and on `ap2` 15 s before each
+    /// of those while [`TWICE_ON_AP2`] says, its count going up by 500 each time.
+    fn twice() -> Vec<Write> {
+        let mut out = Vec::new();
+        let (mut tx, mut rx) = (5_000_000_000.0, 900_000_000.0);
+        for t in (0..RUN.1).step_by(30) {
+            (tx, rx) = (tx + 20_000.0 + (t * 7919 % 30_000) as f64, rx + 3000.0);
+            if let Some((on, from)) = TWICE_ON_AP2.iter().find(|(on, _)| on.contains(&t)) {
+                let count = from + 500.0 * ((t - on.start) / 30) as f64;
+                out.push(client_row("twice", RUN.0 + t + 14, "ap2", -80.0, [count, count / 2.0]));
+            }
+            out.push(client_row("twice", RUN.0 + t + 29, "ap1", -45.0, [tx, rx]));
         }
         out
     }
@@ -1439,9 +1525,11 @@ mod tests {
         }
     }
 
-    /// The clients' samples in a tier.
+    /// The clients' samples in a tier: on the raw tier per client and AP (`mac ap_mac`),
+    /// as a raw counter is kept (`raw_per`).
     fn client_samples(conns: &Conns, tier: usize) -> crate::series::Loaded {
-        let spec = crate::series::Spec { table: "client_stats", key: "mac", extra: &[], cols: &["tx_bytes", "rx_bytes"], only: None };
+        let key = if tier == 0 { "mac || ' ' || ap_mac" } else { "mac" };
+        let spec = crate::series::Spec { table: "client_stats", key, extra: &[], cols: &["tx_bytes", "rx_bytes"], only: None };
         crate::series::load(&conns[Db::Metrics as usize], spec, tier, RUN.0, RUN.0 + RUN.1).unwrap()
     }
 
@@ -1449,12 +1537,27 @@ mod tests {
     /// add a tier's samples up (`deltas`); without the steps `but` names (client, time).
     /// The fixtures' counters are never missing, so a step from or to a sample without one panics.
     fn risen(conns: &Conns, tier: usize, but: impl Fn(&str, Ts) -> bool) -> BTreeMap<(String, Ts), [f64; 2]> {
-        risen_of(&client_samples(conns, tier), false, but)
+        per_client(risen_of(&client_samples(conns, tier), false, |key, ts| but(client_of(key), ts)))
     }
 
     /// The same, of clients whose counters are missing at times: such a step counts nothing, as in the views.
     fn risen_with_gaps(conns: &Conns, tier: usize, but: impl Fn(&str, Ts) -> bool) -> BTreeMap<(String, Ts), [f64; 2]> {
-        risen_of(&client_samples(conns, tier), true, but)
+        per_client(risen_of(&client_samples(conns, tier), true, |key, ts| but(client_of(key), ts)))
+    }
+
+    /// The client of a key of [`client_samples`].
+    fn client_of(key: &str) -> &str {
+        key.split(' ').next().unwrap_or(key)
+    }
+
+    /// Sums per client and hour of sums per key of [`client_samples`] and hour.
+    fn per_client(sums: BTreeMap<(String, Ts), [f64; 2]>) -> BTreeMap<(String, Ts), [f64; 2]> {
+        let mut out: BTreeMap<(String, Ts), [f64; 2]> = BTreeMap::new();
+        for ((key, hour), [tx, rx]) in sums {
+            let sum = out.entry((client_of(&key).to_string(), hour)).or_default();
+            *sum = [sum[0] + tx, sum[1] + rx];
+        }
+        out
     }
 
     /// The same of any series with two counters; a step from or to a sample without one counts
@@ -1513,7 +1616,7 @@ mod tests {
             assert_eq!(got.len(), expected.len(), "tier {}", TIERS[tier].name);
             // Where no bucket is a first one, that is the raw tier's count as it is.
             for hour in hours.clone().filter(|h| *h > 0) {
-                for mac in ["steady", "restarts", "roamer"] {
+                for mac in ["steady", "restarts", "roamer", "twice"] {
                     let key = (mac.to_string(), hour);
                     assert!(got[&key] == raw[&key] && got[&key][0] > 1_000_000.0, "{mac} in hour {hour} on {}: {:?}, raw {:?}", TIERS[tier].name, got[&key], raw[&key]);
                 }
@@ -1541,6 +1644,45 @@ mod tests {
         for table in ["client_stats_5m", "client_stats_1h"] {
             assert_eq!(all_rows(&late, table, "*"), all_rows(&conns, table, "*"), "{table}");
         }
+    }
+
+    #[test]
+    fn a_client_two_aps_list_at_once_counts_on_each_what_that_ap_saw() {
+        let (_dir, mut conns) = with_clients("totals-twice");
+        maintain(&mut conns, 300);
+        let m = &conns[Db::Metrics as usize];
+        // From the second hour on, `ap1` saw its count rise from its last before to its last;
+        // `ap2` 500 a report (20 in the first listing, 119 in the second) and, from the first
+        // listing's last count to the second's first, under two hours later, 90 000.
+        let ap1: f64 = m
+            .query_row(
+                "SELECT MAX(tx_bytes) - (SELECT tx_bytes FROM client_stats WHERE mac = 'twice' AND ap_mac = 'ap1' AND ts < ?1 ORDER BY ts DESC LIMIT 1) FROM client_stats WHERE mac = 'twice' AND ap_mac = 'ap1'",
+                [RUN.0 + 3600],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let ap2 = 500.0 * (20 + 119) as f64 + 90_000.0;
+        let (from, to) = (RUN.0 + 3600, RUN.0 + RUN.1);
+        let on = |rises: &crate::insights::ClientRises, ap: &str| rises["twice"].iter().filter(|(a, _)| a == ap).map(|(_, sums)| sums[0]).sum::<f64>();
+        let raw = crate::insights::client_rises(m, 0, from, to).unwrap();
+        assert_eq!((on(&raw, "ap1"), on(&raw, "ap2")), (ap1, ap2));
+        // The roll-ups count the same (for each bucket's or hour's last AP).
+        for tier in [1, 2] {
+            let rises = crate::insights::client_rises(m, tier, from, to).unwrap();
+            assert_eq!(on(&rises, "ap1") + on(&rises, "ap2"), ap1 + ap2, "{}", TIERS[tier].name);
+        }
+        // Hour by hour as the tier test counts it: no step from one AP's count to the other's.
+        for (hour, sum) in risen(&conns, 0, |_, _| false).into_iter().filter(|((mac, _), _)| mac == "twice") {
+            assert!(sum[0] < 7_000_000.0, "hour {hour:?}: {sum:?}");
+        }
+        // The client's chart: on each AP's row the rate since that AP's last, the first of `ap2`'s
+        // in the window from before it.
+        let tx = CLIENT.numbers_named("tx_bytes").unwrap();
+        let chart = series(m, &CLIENT, &["twice".into()], Some(&tx), RUN.0 + 9030, RUN.0 + 9100, 0).unwrap();
+        assert_eq!(chart.ts, [9044, 9059, 9074, 9089].map(|t| RUN.0 + t));
+        let rates = &chart.fields["tx_bytes"];
+        assert_eq!((rates[0], rates[2]), (Some(500.0 / 30.0), Some(500.0 / 30.0)));
+        assert!([rates[1], rates[3]].iter().all(|r| r.is_some_and(|r| r > 20_000.0 / 30.0 && r < 50_000.0 / 30.0)), "{rates:?}");
     }
 
     #[test]
@@ -1650,7 +1792,7 @@ mod tests {
             let keys: Vec<String> = t.keys.iter().map(|k| format!("{k}=?")).collect();
             let keys = keys.join(" AND ");
             let [before_src, before_dst, update, rows, last_known] = t.totals_sql(&src, &dst);
-            assert_eq!(plan(&before_src), format!("SEARCH {src} USING PRIMARY KEY ({keys} AND ts<?)"));
+            assert_eq!(plan(&before_src), format!("SEARCH {src} USING PRIMARY KEY ({keys} AND ts>? AND ts<?)"));
             assert_eq!(plan(&before_dst), format!("SEARCH {dst} USING PRIMARY KEY ({keys} AND ts<?)"));
             assert_eq!(plan(&update), format!("SEARCH {dst} USING PRIMARY KEY ({keys} AND ts=?)"));
             assert_eq!(plan(&rows), format!("SEARCH {src} USING INDEX {src}_ts (ts>? AND ts<?)"));
