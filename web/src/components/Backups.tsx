@@ -304,7 +304,7 @@ export function BackupSection() {
   const now = useNow();
   const [days, setDays] = useState(0);
   // Only failures are reported; success shows in the list.
-  const { busy, msg, run } = useRunner([keys.backups()], 300);
+  const { busy, msg, run } = useRunner([keys.backups()]);
   const [confirm, setConfirm] = useState<{
     name?: string;
     staged?: string;

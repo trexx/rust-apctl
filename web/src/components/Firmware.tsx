@@ -67,8 +67,7 @@ export function FirmwarePanel() {
   const now = useNow();
   const [urlFor, setUrlFor] = useState<string | null>(null);
   const [url, setUrl] = useState("");
-  // The engine updates the job list a moment after each request.
-  const { busy, msg, run } = useRunner([keys.firmware()], 1200);
+  const { busy, msg, run } = useRunner([keys.firmware()]);
   if (!f.data) return <QueryNote q={f} panel />;
   const d = f.data;
   const canAct = !!active && !readOnly;

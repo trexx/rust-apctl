@@ -11,8 +11,7 @@ const SEVERITY_LABEL = { high: "High", medium: "Medium", low: "Low" };
 function Finding({ f, readOnly }: { f: ThreatFinding; readOnly: boolean }) {
   const [noting, setNoting] = useState(false);
   const [note, setNote] = useState("");
-  // The engine writes asynchronously: refresh once it has.
-  const { busy, msg, run } = useRunner([keys.threats()], 1500);
+  const { busy, msg, run } = useRunner([keys.threats()]);
   const now = useNow();
   const ack = (on: boolean, why?: string) =>
     void run(async () => {
