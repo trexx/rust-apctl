@@ -325,14 +325,15 @@ async fn serve(args: ServeArgs) -> Result<u8> {
     let alert_clock = clock.clone();
     let tick_tx = in_tx.clone();
     tokio::spawn(async move {
-        let mut every = tokio::time::interval(Duration::from_secs(engine::TICK_SECS as u64));
-        // Ticks missed while the engine's queue was full are not made up back to back.
+        let mut every = tokio::time::interval(Duration::from_secs(CLOCK_READ_SECS as u64));
+        // Readings missed while the engine's queue was full are not made up back to back.
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last_wall = None;
-        loop {
+        for reading in 0.. {
             every.tick().await;
+            let tick = reading % (engine::TICK_SECS / CLOCK_READ_SECS) == 0;
             // The capture's time in shadow mode; a replay ticks itself (see `shadow::Clock`).
-            for input in tick_inputs(&mut last_wall, clock::now_ts(), clock.now()).into_iter().flatten() {
+            for input in tick_inputs(&mut last_wall, clock::now_ts(), clock.now(), tick).into_iter().flatten() {
                 if tick_tx.send(input).await.is_err() {
                     return;
                 }
@@ -411,15 +412,22 @@ async fn serve(args: ServeArgs) -> Result<u8> {
     Ok(state.exit.status().unwrap_or(0))
 }
 
-/// What the engine is sent at a tick, in order: the tick at `now` (the engine's time;
-/// none while a replay ticks in its own), and before it, that the wall clock jumped
-/// ahead, when `wall` is past where the period puts it after the last tick's
-/// (`last_wall`, kept here). The period is the timer's, which runs on the monotonic
-/// clock: the wall clock leaves it when the host is suspended or the clock is set.
-fn tick_inputs(last_wall: &mut Option<model::Ts>, wall: model::Ts, now: Option<model::Ts>) -> [Option<Input>; 2] {
-    let jumped = last_wall.replace(wall).and_then(|last| engine::clock_jump(last, wall));
+/// How often the tick task reads the wall clock; every [`engine::TICK_SECS`] it ticks the
+/// engine too. An inform handled in the moment between a step of the clock and the next
+/// reading is measured across the step, and an AP's uptime may then read as a restart:
+/// read this often, that moment is a second at most.
+const CLOCK_READ_SECS: model::Ts = 1;
+
+/// What the engine is sent at a reading of the wall clock, in order: that it jumped
+/// ahead, when `wall` is past where the period puts it after the last reading
+/// (`last_wall`, kept here), and at a tick (`tick`), the tick at `now`. `now` is the
+/// engine's time; with none (a replay ticks in its own) nothing is sent. The period is
+/// the timer's, which runs on the monotonic clock: the wall clock leaves it when the
+/// host is suspended or the clock is set.
+fn tick_inputs(last_wall: &mut Option<model::Ts>, wall: model::Ts, now: Option<model::Ts>, tick: bool) -> [Option<Input>; 2] {
+    let jumped = last_wall.replace(wall).and_then(|last| engine::clock_jump(last, wall, CLOCK_READ_SECS));
     let Some(now) = now else { return [None, None] };
-    [jumped.map(|by| Input::ClockJumped { now, by }), Some(Input::Tick(now))]
+    [jumped.map(|by| Input::ClockJumped { now, by }), tick.then_some(Input::Tick(now))]
 }
 
 /// The engine thread's loop: `handle` each input in turn, until the queue
@@ -780,25 +788,26 @@ mod tests {
     }
 
     #[test]
-    fn a_tick_that_finds_the_wall_clock_ahead_of_its_period_says_so_first() {
+    fn a_reading_that_finds_the_wall_clock_ahead_of_its_period_says_so_at_once() {
         let mut last = None;
-        let mut at = |wall, now| tick_inputs(&mut last, wall, now).map(|i| match i {
+        let mut at = |wall, now, tick| tick_inputs(&mut last, wall, now, tick).map(|i| match i {
             Some(Input::Tick(now)) => Some((now, 0)),
             Some(Input::ClockJumped { now, by }) => Some((now, by)),
             _ => None,
         });
-        assert_eq!(at(1000, Some(1000)), [None, Some((1000, 0))], "the first tick");
-        assert_eq!(at(1005, Some(1005)), [None, Some((1005, 0))]);
+        assert_eq!(at(1000, Some(1000), true), [None, Some((1000, 0))], "the first tick");
+        assert_eq!(at(1001, Some(1001), false), [None, None], "a reading between ticks");
         // Late by the engine's queue or a busy runtime: no jump yet.
-        assert_eq!(at(1040, Some(1040)), [None, Some((1040, 0))]);
-        // Ten minutes on at the next tick; the engine is told in its own time (a capture's lags).
-        assert_eq!(at(1645, Some(1640)), [Some((1640, 600)), Some((1640, 0))]);
-        assert_eq!(at(1650, Some(1645)), [None, Some((1645, 0))], "once");
+        assert_eq!(at(1032, Some(1032), true), [None, Some((1032, 0))]);
+        // Ten minutes on at the next reading, between ticks: the engine is told then, in its
+        // own time (a capture's lags), not at the next tick.
+        assert_eq!(at(1633, Some(1628), false), [Some((1628, 600)), None]);
+        assert_eq!(at(1634, Some(1629), true), [None, Some((1629, 0))], "once");
         // A replay ticks the engine in the capture's time: the wall clock is still followed.
-        assert_eq!(at(1655, None), [None, None]);
-        assert_eq!(at(1660, Some(1660)), [None, Some((1660, 0))]);
+        assert_eq!(at(1635, None, true), [None, None]);
+        assert_eq!(at(1636, Some(1636), true), [None, Some((1636, 0))]);
         // A clock set back is no jump ahead.
-        assert_eq!(at(900, Some(900)), [None, Some((900, 0))]);
+        assert_eq!(at(900, Some(900), false), [None, None]);
     }
 
     #[tokio::test]

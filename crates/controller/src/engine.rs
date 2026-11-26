@@ -34,16 +34,17 @@ const MIN_OFFLINE_SECS: Ts = 60;
 const DEFAULT_INTERVAL: Ts = 15;
 /// How often the engine is ticked by the wall clock (`Input::Tick`).
 pub const TICK_SECS: Ts = 5;
-/// The wall clock found more than this far past where a tick's period puts it has
-/// jumped ahead (see [`clock_jump`]). Well over what a busy engine or runtime delays
-/// a tick by, under the shortest silence that counts (`MIN_OFFLINE_SECS`).
+/// The wall clock found more than this far past where the period between two of its
+/// readings puts it has jumped ahead (see [`clock_jump`]). Well over what a busy engine
+/// or runtime delays a reading by, under the shortest silence that counts (`MIN_OFFLINE_SECS`).
 const CLOCK_JUMP_SECS: Ts = 30;
 
-/// How far the wall clock jumped ahead between two ticks, from the times it gave at
-/// each: the host or VM was suspended, the process frozen, or the clock stepped.
-/// None while it is within [`CLOCK_JUMP_SECS`] of where the period puts it.
-pub fn clock_jump(last: Ts, now: Ts) -> Option<Ts> {
-    let by = now.saturating_sub(last).saturating_sub(TICK_SECS);
+/// How far the wall clock jumped ahead between two readings `period` seconds apart (by
+/// a timer), from the times it gave at each: the host or VM was suspended, the process
+/// frozen, or the clock stepped. None while it is within [`CLOCK_JUMP_SECS`] of where
+/// the period puts it.
+pub fn clock_jump(last: Ts, now: Ts, period: Ts) -> Option<Ts> {
+    let by = now.saturating_sub(last).saturating_sub(period);
     (by > CLOCK_JUMP_SECS).then_some(by)
 }
 
@@ -67,8 +68,8 @@ pub enum Input {
     Datagram { ts: Ts, src_ip: String, payload: Vec<u8> },
     Reply { ts: Ts, mac: Mac, payload: Value },
     Tick(Ts),
-    /// The wall clock jumped ahead `by` seconds (see [`clock_jump`]), as the tick at
-    /// `now` found; sent before that tick.
+    /// The wall clock jumped ahead `by` seconds (see [`clock_jump`]), as a reading of it
+    /// at `now` found; sent at once, not held for the next tick.
     ClockJumped { now: Ts, by: Ts },
     DecodeError,
     /// A suspicious network found for the first time: record it, and report it
@@ -2542,7 +2543,7 @@ mod tests {
             mac: ap1, name: None, from: None, target: "6.8.2".into(), url: String::new(), md5: None, sha256: None,
             state: crate::firmware::JobState::Sent, sent_at: Some(1), expires: Some(300),
         });
-        // Ten minutes on at the next tick: the host was suspended, or its clock set.
+        // Ten minutes on, found by a reading of the clock, then a tick: the host was suspended, or its clock set.
         let jumped = 10 + 600;
         h.engine.handle(Input::ClockJumped { now: jumped, by: 600 });
         h.engine.handle(Input::Tick(jumped));
