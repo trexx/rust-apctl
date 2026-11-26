@@ -895,14 +895,33 @@ export interface Wlan {
 }
 
 /**
- * `next` with each row that equals the previous row of the same `id` replaced by that row, and `prev` itself when no row changed or
- * moved. React Query's own sharing compares a list by index, so a newest-first list that gains a row would keep none of its rows.
+ * Each row's `id`, numbered among the rows of that id from the list's oldest end (`id#0` is the oldest), so that two rows of one id
+ * keep their numbers when newer rows are put in front of them.
+ */
+function occurrenceIds<T>(rows: readonly T[], id: (row: T) => string): string[] {
+  const seen = new Map<string, number>();
+  const out = new Array<string>(rows.length);
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const k = id(rows[i]!);
+    const n = seen.get(k) ?? 0;
+    seen.set(k, n + 1);
+    out[i] = `${k}#${n}`;
+  }
+  return out;
+}
+
+/**
+ * `next` with each row that equals the previous row of the same `id` (and the same place among that id's rows, `occurrenceIds`)
+ * replaced by that row, and `prev` itself when no row changed or moved. React Query's own sharing compares a list by index, so a
+ * newest-first list that gains a row would keep none of its rows.
  */
 function shareRows<T>(prev: readonly T[] | undefined, next: readonly T[], id: (row: T) => string): readonly T[] {
   if (!prev) return next;
-  const old = new Map(prev.map((r) => [id(r), r]));
-  const rows = next.map((r) => {
-    const o = old.get(id(r));
+  const prevIds = occurrenceIds(prev, id);
+  const nextIds = occurrenceIds(next, id);
+  const old = new Map(prev.map((r, i) => [prevIds[i]!, r]));
+  const rows = next.map((r, i) => {
+    const o = old.get(nextIds[i]!);
     return o === undefined ? r : replaceEqualDeep(o, r);
   });
   return rows.length === prev.length && rows.every((r, i) => r === prev[i]) ? prev : rows;
