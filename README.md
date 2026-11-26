@@ -173,6 +173,11 @@ CI's image and for the tag's Build run to pass, then pins the image's digest in 
 The Build run is checked with `gh`, which must be logged in; without `gh` installed it pins
 without that check, with a note.
 
+`scripts/check.sh --e2e` runs CI's browser tests (web/e2e, Playwright): it builds apctl,
+informdump and web/dist, then drives the UI in the Playwright image against an apctl fed
+by `informdump demo`. Arguments after `--e2e` go to `playwright test`, e.g.
+`scripts/check.sh --e2e ssid` runs one file.
+
 ## License
 
 [MIT](LICENSE)

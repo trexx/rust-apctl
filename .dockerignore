@@ -1,6 +1,7 @@
 **/target
 **/node_modules
 web/dist
+web/e2e
 **/*.tsbuildinfo
 docs
 scripts

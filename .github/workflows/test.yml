@@ -53,3 +53,23 @@ jobs:
       # Lint (React hooks rules), type-check and build, in the Dockerfile's Node image (the
       # runner's own Node may be older). The release gate runs the same check.
       - run: 'scripts/check.sh --web'
+
+  e2e:
+    runs-on: 'ubuntu-26.04'
+    timeout-minutes: 20
+    permissions:
+      contents: 'read'
+    steps:
+      - uses: 'trexx/actions/.github/actions/checkout@main'
+      - uses: 'trexx/actions/.github/actions/rust-toolchain@main'
+        with:
+          toolchain: '1.100'
+      - uses: 'trexx/actions/.github/actions/rust-cache@main'
+      - uses: 'trexx/actions/.github/actions/cache@main'
+        with:
+          path: '~/.npm'
+          key: "npm-e2e-${{ hashFiles('web/package-lock.json', 'web/e2e/package-lock.json') }}"
+          restore-keys: 'npm-e2e-'
+      # Builds apctl, informdump and web/dist, then runs the browser tests (web/e2e) in
+      # the Playwright image against apctl fed by `informdump demo`.
+      - run: 'scripts/check.sh --e2e'
