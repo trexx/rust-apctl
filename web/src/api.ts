@@ -1493,6 +1493,11 @@ export function useLiveUpdates(): void {
             invalidate(keys.wlans());
           }
           if (ADOPTION_EVENTS.has(msg.kind)) invalidate(keys.adoption());
+          // A forgotten AP leaves the cards, and its page says it is gone.
+          if (msg.kind === "ap_forgotten" && msg.device_mac) {
+            invalidate(keys.devices(), 4000);
+            invalidate(keys.device(msg.device_mac));
+          }
           if (NAME_EVENTS.has(msg.kind)) invalidate(keys.deviceNames(), 5000);
           if (msg.kind.startsWith("ap_upgrade")) invalidate(keys.firmware());
           if (RF_EVENTS.has(msg.kind)) {
