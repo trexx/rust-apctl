@@ -256,6 +256,10 @@ pub struct ClientSample {
     pub tx_retries: Option<i64>,
     /// Seconds connected to this AP.
     pub uptime: Option<i64>,
+    /// The AP's uptime in the inform that listed the client: less `uptime`, when the
+    /// association started on the AP's own clock.
+    #[serde(skip_serializing)]
+    pub ap_uptime: Option<i64>,
     pub satisfaction: Option<i64>,
     pub nss: Option<i64>,
     pub wifi_gen: Option<&'static str>,
@@ -437,6 +441,7 @@ pub fn parse_with_scans(ts: Ts, p: &Value) -> anyhow::Result<(Snapshot, Scans)> 
 
     let mut vaps = Vec::new();
     let mut clients = Vec::new();
+    let ap_uptime = int(&p["uptime"]);
     for v in vap_table.into_iter().flatten() {
         // Lower case, as the neighbours' BSSIDs are kept: the two are compared.
         let Some(bssid) = v["bssid"].as_str().filter(|b| !b.is_empty()).map(str::to_ascii_lowercase) else { continue };
@@ -493,6 +498,7 @@ pub fn parse_with_scans(ts: Ts, p: &Value) -> anyhow::Result<(Snapshot, Scans)> 
                 rx_packets: int(&s["rx_packets"]),
                 tx_retries: int(&s["tx_retries"]),
                 uptime: int(&s["uptime"]),
+                ap_uptime,
                 satisfaction: int(&s["satisfaction"]),
                 nss: int(&s["nss"]),
                 wifi_gen: wifi_gen(s),
