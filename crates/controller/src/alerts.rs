@@ -748,11 +748,20 @@ impl Watcher {
         }
         // An AP already reported offline before a restart stays so, down since
         // its last contact the engine restored (the alert may have been raised
-        // well after it, e.g. on the first check after a long stop).
+        // well after it, e.g. on the first check after a long stop). An "is offline"
+        // still open reported that drop, however long ago: it is among those sent,
+        // as a run keeps a down AP's (see `ApWatch::prune`), so the drop is not
+        // reported again an hour on (`LASTING`).
         for (k, a) in &w.book.open {
             if let (Key::ApOffline, Entity::Ap(mac)) = k {
                 let last_seen = restored.get(mac).copied().unwrap_or(i64::MAX);
                 w.aps.down.insert(*mac, last_seen.min(a.ts - OFFLINE_AFTER));
+                if a.severity != FLAPPING {
+                    let sent = w.aps.sent.entry(*mac).or_default();
+                    if !sent.contains(&a.ts) {
+                        sent.insert(sent.partition_point(|t| *t < a.ts), a.ts);
+                    }
+                }
             }
         }
         w
@@ -1434,6 +1443,26 @@ mod tests {
         live.write().unwrap().known_devices.get_mut(&ap).unwrap().last_seen = 6020;
         again.status_tick(6030);
         assert_eq!(told(&mut rx), [("resolved", "ap_offline"), ("raised", "ap_online")]);
+    }
+
+    #[tokio::test]
+    async fn an_ap_down_for_days_with_its_alert_open_is_not_reported_again_after_a_restart() {
+        let (mut w, mut rx, _dir) = watcher();
+        let ap: Mac = "02:00:00:00:00:01".parse().unwrap();
+        w.book.open(1240, Alert::for_device(Key::ApOffline, Category::ApStatus, Severity::High, ap, "t".into(), "m".into()));
+        flushed(&w.book.writer);
+        let live: SharedLive = Default::default();
+        live.write().unwrap().known_devices.insert(ap, crate::engine::KnownDevice { last_seen: 1000, offline: true, ..Default::default() });
+        let restored = last_contacts(&live.read().unwrap());
+        // Two days on, apctl restarts; the AP is still silent an hour after that and more.
+        let start = 1240 + 2 * 86_400;
+        let mut again = Watcher::start(w.store.clone(), w.book.writer.clone(), live, w.book.tx.clone(), start, &restored).await;
+        told(&mut rx);
+        let sent = again.aps.sent.clone();
+        checks(&mut again, start + FIRST_CHECK, start + LASTING + 2 * STATUS_EVERY);
+        assert!(told(&mut rx).is_empty());
+        assert_eq!(again.aps.sent, sent);
+        assert_eq!(again.aps.sent[&ap], [1240]);
     }
 
     #[tokio::test]
