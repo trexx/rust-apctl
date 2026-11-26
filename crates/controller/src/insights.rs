@@ -1742,11 +1742,16 @@ mod tests {
             // Every AP reports every 10 s: a point a minute.
             let minutes = times(&s, q).await;
             assert!(minutes.iter().all(|t| t % 60 == 0) && minutes.iter().any(|t| t % 120 != 0), "{minutes:?}");
+            // Six hours of the raw tier: a point every five minutes, whatever the interval (two minutes is only the floor).
+            let six = |shift| move || Query(RangeQuery { range: None, from: Some(base + 3600 - 6 * 3600 + shift), to: Some(base + 3600), band: None, mac: None });
+            let fives = times(&s, six(0)).await;
+            assert!(fives.len() > 20 && fives.iter().all(|t| t % 300 == 0), "{fives:?}");
             // One reports every 90 s (a site of many APs): a point every two minutes. Another window, as the first is remembered.
             s.live.write().unwrap().devices.get_mut(&A2.parse().unwrap()).unwrap().interval = 90;
             let q = || Query(RangeQuery { range: None, from: Some(base + 1), to: Some(base + 3600), band: None, mac: None });
             let two = times(&s, q).await;
             assert!(two.len() > 20 && two.iter().all(|t| t % 120 == 0), "{two:?}");
+            assert_eq!(times(&s, six(1)).await, fives);
         }
 
         #[tokio::test]
