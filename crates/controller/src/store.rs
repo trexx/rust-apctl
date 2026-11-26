@@ -954,9 +954,11 @@ const ROLLUP_GRACE_SECS: Ts = 150;
 /// True if it was marked as done more than a bucket past what is complete now.
 /// Such a mark was made while the clock was ahead (a host started with a wrong
 /// clock, put right since); waiting for the present to reach it would leave the
-/// tier without rows for as long as the clock was ahead, so all that `src`
-/// still keeps is rolled up again (a bucket done twice is replaced). A mark
-/// one bucket ahead is only a clock set back a little, and is waited for.
+/// tier without rows for as long as the clock was ahead, so it goes on from the
+/// bucket after the tier's last row before the present (a bucket done twice is
+/// replaced), and from no bucket that `src` has begun to delete: one the source
+/// keeps only part of would be rewritten from what is left. A mark one bucket
+/// ahead is only a clock set back a little, and is waited for.
 fn rollup(metrics: &mut Connection, t: &Table, src: &Tier, dst: &Tier, now: Ts) -> Result<bool> {
     let (src_table, dst_table, step) = (format!("{}{}", t.name, src.suffix), format!("{}{}", t.name, dst.suffix), dst.step);
     let state_key = format!("rollup:{dst_table}");
@@ -966,7 +968,12 @@ fn rollup(metrics: &mut Connection, t: &Table, src: &Tier, dst: &Tier, now: Ts) 
     // Only complete buckets, and never further back than the source keeps.
     let upto = ((now - ROLLUP_GRACE_SECS) / step) * step;
     let ahead = done > upto + step;
-    let start = if ahead { 0 } else { done }.max((now - src.keep) / step * step);
+    let start = if ahead {
+        let last: Option<Ts> = metrics.query_row(&format!("SELECT MAX(ts) FROM {dst_table} WHERE ts < ?1"), [upto], |r| r.get(0))?;
+        last.map_or(0, |ts| ts + step).max((now - src.keep + step - 1) / step * step)
+    } else {
+        done.max((now - src.keep) / step * step)
+    };
     if upto <= start {
         return Ok(ahead);
     }
@@ -1529,8 +1536,15 @@ mod tests {
         for dst in ["uplink_stats_5m", "uplink_stats_1h"] {
             write_state(&conns[Db::Metrics as usize], &format!("rollup:{dst}"), end + 86400).unwrap();
         }
+        // The tier's last row before the present is from before the raw tier's oldest, whose
+        // first bucket the raw retention has cut through: only its second half is left.
+        let (cut, m) = (now - TIERS[0].keep, &conns[Db::Metrics as usize]);
+        m.execute("INSERT INTO uplink_stats_5m (mac, ts, speed) VALUES ('aa', ?1, 7)", [end - 3 * 86400]).unwrap();
+        assert_eq!(apply(&mut conns[Db::Metrics as usize], (0..15).map(|i| uplink(cut + i * 10)).collect()).unwrap(), 0);
         maintenance(&mut conns, now, false);
         assert_eq!((rolled_up(&conns), mark(&conns)), (vec![end - 600, end - 300], end));
+        let at = |conns: &Conns, from: Ts| series(&conns[Db::Metrics as usize], &UPLINK, &["aa".into()], None, from, from + 299, 1).unwrap();
+        assert!(at(&conns, cut - cut % 300).ts.is_empty(), "the bucket the source keeps only part of is not rolled up");
         // A mark one bucket ahead (the clock was set back a little) is waited for.
         write_state(&conns[Db::Metrics as usize], "rollup:uplink_stats_5m", end + 600).unwrap();
         assert_eq!(apply(&mut conns[Db::Metrics as usize], (0..90).map(|i| uplink(end + i * 10)).collect()).unwrap(), 0);
@@ -1538,6 +1552,13 @@ mod tests {
         assert_eq!((rolled_up(&conns), mark(&conns)), (vec![end - 600, end - 300], end + 600));
         maintenance(&mut conns, now + 900, false);
         assert_eq!((rolled_up(&conns), mark(&conns)), (vec![end - 600, end - 300, end + 600], end + 900), "on from its mark");
+        // Ahead again: on from the tier's own last row before the present, the rows before it left as they are.
+        conns[Db::Metrics as usize].execute("UPDATE uplink_stats_5m SET speed = 7 WHERE ts = ?1", [end - 600]).unwrap();
+        write_state(&conns[Db::Metrics as usize], "rollup:uplink_stats_5m", end + 86400).unwrap();
+        assert_eq!(apply(&mut conns[Db::Metrics as usize], (0..30).map(|i| uplink(end + 900 + i * 10)).collect()).unwrap(), 0);
+        maintenance(&mut conns, now + 1200, false);
+        assert_eq!((rolled_up(&conns), mark(&conns)), (vec![end - 600, end - 300, end + 600, end + 900], end + 1200));
+        assert_eq!((at(&conns, end - 600).fields["speed"].clone(), at(&conns, end + 900).fields["speed"].clone()), (vec![Some(7.0)], vec![Some(1000.0)]));
     }
 
     #[test]
