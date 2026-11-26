@@ -1315,7 +1315,7 @@ const ADOPTION_EVENTS = new Set(["ap_pending", "ap_adopting", "ap_adopted", "ap_
 /** Event kinds that may change an AP's name, or which APs there are. */
 const NAME_EVENTS = new Set(["ap_seen", "ap_adopted", "ap_forgotten", "config_applied", "settings_changed", "settings_imported"]);
 
-/** Event kinds that change the channel plan and the RF views (a scan's end is told by `useChannelAi`). */
+/** Event kinds that change the channel plan and the RF views (a scan's end is told by `useChannelAi`, after `ap_scan_done`). */
 const RF_EVENTS = new Set(["channel_plan", "radio_changed"]);
 
 /**
@@ -1553,7 +1553,9 @@ export function useLiveUpdates(): void {
             // A plan run or a channel change can change the plan, and what the radios hear.
             for (const key of [keys.rfPlan(), keys.rfRadios(), keys.rfNeighbors(), keys.rfLinks()]) invalidate(key, 5000);
           }
-          if (msg.kind === "channel_plan") invalidate(keys.channelAi());
+          // A scan, including one started in another tab: the status lists it until a later full inform, polls while it does, and
+          // `useChannelAi` refetches the plan, neighbours and links once it is done.
+          if (msg.kind === "channel_plan" || msg.kind === "ap_scan_done") invalidate(keys.channelAi());
           if (msg.kind === "network_threat") invalidate(keys.threats(), 0, true);
           // Connected, gone, roamed, renamed, blocked: its page shows it. Several renames at once name no client: any page may.
           if (msg.client_mac) invalidate(keys.client(msg.client_mac));
