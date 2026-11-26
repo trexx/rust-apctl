@@ -95,8 +95,9 @@ spec:
             - { name: syslog, containerPort: 5514, hostPort: 5514, protocol: UDP }
             - { name: stun, containerPort: 3478, hostPort: 3478, protocol: UDP }
           readinessProbe: { httpGet: { path: /healthz, port: http } }
-          # Restarts an apctl that can no longer store or process anything.
-          livenessProbe: { httpGet: { path: /healthz, port: http } }
+          # Not /healthz: a slow or failing writer (a disk full) must not restart apctl and
+          # lose its queue; a dead engine or writer thread already exits with status 70.
+          livenessProbe: { tcpSocket: { port: http } }
           # Five minutes to start: a restore chosen in the UI is applied before /healthz answers.
           startupProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 5, failureThreshold: 60 }
           volumeMounts:
