@@ -274,7 +274,7 @@ struct ApWatch {
     /// [`ApWatch::checked`]): an AP not heard from since (and not down already)
     /// is given [`UNHEARD_AFTER`] from then.
     started: Ts,
-    /// When the status was last checked.
+    /// When the status was last checked (none while the engine has no time: see [`Watcher::status`]).
     last_check: Option<Ts>,
 }
 
@@ -340,6 +340,12 @@ impl ApWatch {
     /// Whether the drop that began at `since` was reported as offline.
     fn alerted(&self, mac: Mac, since: Ts) -> bool {
         self.sent.get(&mac).and_then(|s| s.last()).is_some_and(|t| *t >= since)
+    }
+
+    /// Expects the first status check [`FIRST_CHECK`] after `now`: where the
+    /// period puts the check before it, so that a jump before it is seen too.
+    fn first_check_after(&mut self, now: Ts) {
+        self.last_check = Some(now + FIRST_CHECK - STATUS_EVERY);
     }
 
     /// Notes a status check at `now`. One later than its period puts it by more
@@ -712,8 +718,6 @@ impl Watcher {
         let mut w = Watcher::new(store, writer, live, tx);
         w.aps.tz = w.site_tz();
         w.aps.started = now;
-        // Where the period puts the check before the first, so that a jump before it is seen too.
-        w.aps.last_check = Some(now + FIRST_CHECK - STATUS_EVERY);
         match load_open(&w.store, now).await {
             Ok(Left { open, seq, offline, cleared }) => {
                 w.book.seq = seq;
@@ -766,6 +770,16 @@ impl Watcher {
     /// The site's time zone, from the settings.
     fn site_tz(&self) -> Option<String> {
         self.live.read().unwrap().state.as_deref().and_then(crate::settings::timezone).map(str::to_string)
+    }
+
+    /// A status check at the engine's time, if it has one. While it has none (a
+    /// capture replayed) no check runs, and the first after it notes its time
+    /// without judging it a jump (see [`ApWatch::checked`]).
+    fn status(&mut self, now: Option<Ts>) {
+        match now {
+            Some(now) => self.status_tick(now),
+            None => self.aps.last_check = None,
+        }
     }
 
     /// AP status: offline after a while without contact, back online.
@@ -921,13 +935,16 @@ pub fn last_contacts(live: &crate::engine::Live) -> HashMap<Mac, Ts> {
 /// `restored` is [`last_contacts`].
 /// It keeps the engine's time (see [`crate::shadow::Clock`]): in shadow mode a
 /// lagging capture's, and while a capture is replayed it checks no AP's status
-/// or health, whose stored figures are then of the capture's time; it makes
+/// or health, whose stored figures are then of the capture's time (nor takes
+/// the first status check after it for a jump of the clock); it makes
 /// no alert of an event that is history, not news (`Clock::is_news`, by the
 /// event's own time). An event's alert carries the event's own time.
 pub fn spawn(store: Arc<Store>, writer: Writer, live: SharedLive, tx: broadcast::Sender<LiveMsg>, mut events: mpsc::Receiver<Event>, engine_clock: Arc<crate::shadow::Clock>, restored: HashMap<Mac, Ts>) {
     tokio::spawn(async move {
         let now = || engine_clock.now().unwrap_or_else(clock::now_ts);
         let mut w = Watcher::start(store, writer, live, tx, now(), &restored).await;
+        // Taken after the start's reads, which the first check's period does not include.
+        w.aps.first_check_after(now());
         let mut status = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(FIRST_CHECK as u64), Duration::from_secs(STATUS_EVERY as u64));
         let mut health = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(120), Duration::from_secs(60));
         loop {
@@ -937,7 +954,7 @@ pub fn spawn(store: Arc<Store>, writer: Writer, live: SharedLive, tx: broadcast:
                     Some(e) => if engine_clock.is_news(e.ts) { w.event(e.ts, &e) },
                     None => return,
                 },
-                _ = status.tick() => if let Some(now) = engine_clock.now() { w.status_tick(now) },
+                _ = status.tick() => w.status(engine_clock.now()),
                 _ = health.tick() => if let Some(now) = engine_clock.now() { w.health_tick(now).await },
             }
         }
@@ -1527,16 +1544,28 @@ mod tests {
         let live: SharedLive = Default::default();
         live.write().unwrap().known_devices.insert(ap, crate::engine::KnownDevice { last_seen: 990, ..Default::default() });
         let none = HashMap::new();
-        let start = || Watcher::start(w.store.clone(), w.book.writer.clone(), live.clone(), w.book.tx.clone(), 1000, &none);
+        // As `spawn` starts it.
+        let start = async || {
+            let mut w = Watcher::start(w.store.clone(), w.book.writer.clone(), live.clone(), w.book.tx.clone(), 1000, &none).await;
+            w.aps.first_check_after(1000);
+            w
+        };
         // The first check on time is no jump.
         let mut on_time = start().await;
-        on_time.status_tick(1000 + FIRST_CHECK);
+        on_time.status(Some(1000 + FIRST_CHECK));
         assert_eq!(on_time.aps.started, 1000);
         // The clock stepped ten minutes ahead before the first check: the AP is given its time from the step.
         let mut stepped = start().await;
-        stepped.status_tick(1000 + FIRST_CHECK + 600);
+        stepped.status(Some(1000 + FIRST_CHECK + 600));
         assert_eq!(stepped.aps.started, 1000 + FIRST_CHECK + 600);
         assert!(told(&mut rx).is_empty() && stepped.aps.down.is_empty());
+        // A capture replayed for ten minutes from the start: no check meanwhile, and the first after it is no jump.
+        let mut replayed = start().await;
+        for _ in 0..20 {
+            replayed.status(None);
+        }
+        replayed.status(Some(1000 + FIRST_CHECK + 600));
+        assert_eq!(replayed.aps.started, 1000);
     }
 
     #[tokio::test]
