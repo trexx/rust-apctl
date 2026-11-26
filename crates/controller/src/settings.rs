@@ -441,6 +441,10 @@ fn wlans_view(state: &Value, informs: &HashMap<inform::Mac, Arc<Value>>) -> Valu
             }
             // The bands as deployed, which an edit starts from (`edit_wlan`).
             v["wlan_bands"] = json!(apcfg::wlan_bands(w));
+            // As the render reads the filter's policy (none: "deny"), and the save the
+            // minimum rates' preference (only a stored "auto" is automatic).
+            v["mac_filter_policy"] = json!(w["mac_filter_policy"].as_str().unwrap_or("deny"));
+            v["minrate_setting_preference"] = json!(if w["minrate_setting_preference"].as_str() == Some("auto") { "auto" } else { "manual" });
             v
         })
         .collect();
@@ -2775,6 +2779,23 @@ mod tests {
         assert!(v.get("name").is_none() && v.get("vwire_enabled").is_none(), "the editor shows neither");
         let d = pick_read(&json!({ "name": "false", "atf_enabled": "true", "green_ap_enabled": false }), DEVICE_FIELDS);
         assert_eq!((&d["name"], &d["atf_enabled"], &d["green_ap_enabled"], &d["jumboframe_enabled"]), (&json!("false"), &json!(true), &json!(false), &Value::Null));
+    }
+
+    #[test]
+    fn the_ssid_editor_gets_the_filter_policy_and_rate_preference_as_they_are_read() {
+        let mut s = state();
+        let view = |s: &Value| {
+            let w = &wlans_view(s, &HashMap::new())["wlans"][0];
+            (w["mac_filter_policy"].clone(), w["minrate_setting_preference"].clone())
+        };
+        let w = s["wlanconf"][0].as_object_mut().unwrap();
+        w.remove("mac_filter_policy");
+        w.remove("minrate_setting_preference");
+        assert_eq!(view(&s), (json!("deny"), json!("manual")), "unset: as the APs have them");
+        (s["wlanconf"][0]["mac_filter_policy"], s["wlanconf"][0]["minrate_setting_preference"]) = (json!("allow"), json!("auto"));
+        assert_eq!(view(&s), (json!("allow"), json!("auto")));
+        s["wlanconf"][0]["minrate_setting_preference"] = json!("Auto");
+        assert_eq!(view(&s).1, json!("manual"), "as a save reads it");
     }
 
     #[test]
