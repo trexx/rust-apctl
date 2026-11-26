@@ -921,7 +921,7 @@ fn maintenance(conns: &mut Conns, now: Ts, hourly: bool) {
         }
     };
     let [config, metrics, logs] = conns;
-    // The roll-ups found marked as done well past now (see `rollup`).
+    // The roll-ups found marked as done well past now that went on below the mark (see `rollup`).
     let mut ahead = 0;
     for t in TABLES {
         for w in TIERS.windows(2) {
@@ -933,7 +933,7 @@ fn maintenance(conns: &mut Conns, now: Ts, hourly: bool) {
         }
     }
     if ahead > 0 {
-        tracing::warn!("{ahead} roll-ups were marked as done past the present (the clock was ahead when they last ran): rolled up again from what the finer tiers keep");
+        tracing::warn!("{ahead} roll-ups were marked done past the present (the clock was ahead when they ran): they went on from their tier's last row before now (one filled up to now waits for now to reach its mark)");
     }
     step("retention of logs", delete_before(logs, "logs", "ts", Rows::Rowid, now - LOG_RETENTION));
     // With nothing due, one probe of the time index each.
@@ -979,14 +979,18 @@ const ROLLUP_GRACE_SECS: Ts = 150;
 /// `dst` tier, a bucket at a time and oldest first: a counter's total builds
 /// on the bucket before.
 ///
-/// True if it was marked as done more than a bucket past what is complete now.
-/// Such a mark was made while the clock was ahead (a host started with a wrong
-/// clock, put right since); waiting for the present to reach it would leave the
-/// tier without rows for as long as the clock was ahead, so it goes on from the
-/// bucket after the tier's last row before the present (a bucket done twice is
-/// replaced), and from no bucket that `src` has begun to delete: one the source
-/// keeps only part of would be rewritten from what is left. A mark one bucket
-/// ahead is only a clock set back a little, and is waited for.
+/// A mark more than a bucket past what is complete now was made while the clock
+/// was ahead (a host started with a wrong clock, put right since); waiting for
+/// the present to reach it would leave the tier without rows for as long as the
+/// clock was ahead, so it goes on from the bucket after the tier's last row
+/// before the present (a bucket done twice is replaced), and from no bucket that
+/// `src` has begun to delete: one the source keeps only part of would be
+/// rewritten from what is left. A tier the runs ahead already filled up to the
+/// present (the clock was ahead for longer than it was ahead by) has nothing to
+/// go on with, and waits until the present reaches the mark: its rows of that
+/// time keep what was rolled up then, as the source's rows of it mix two times.
+/// A mark one bucket ahead is only a clock set back a little, and is waited for.
+/// True if it went on below such a mark and rolled up a bucket.
 fn rollup(metrics: &mut Connection, t: &Table, src: &Tier, dst: &Tier, now: Ts) -> Result<bool> {
     let (src_table, dst_table, step) = (format!("{}{}", t.name, src.suffix), format!("{}{}", t.name, dst.suffix), dst.step);
     let state_key = format!("rollup:{dst_table}");
@@ -1003,15 +1007,16 @@ fn rollup(metrics: &mut Connection, t: &Table, src: &Tier, dst: &Tier, now: Ts) 
         done.max((now - src.keep) / step * step)
     };
     if upto <= start {
-        return Ok(ahead);
+        return Ok(false);
     }
-    let tx = metrics.transaction()?;
+    let (tx, mut rolled) = (metrics.transaction()?, false);
     {
         // The next bucket with rows: a time when nothing reported is passed in one step.
         let mut next = tx.prepare(&format!("SELECT MIN(ts) FROM {src_table} WHERE ts >= ?1 AND ts < ?2"))?;
         let mut roll = tx.prepare(&t.rollup_sql(&src_table, &dst_table, step))?;
         let mut from = start;
         while let Some(first) = next.query_row([from, upto], |r| r.get::<_, Option<Ts>>(0))? {
+            rolled = true;
             let bucket = first / step * step;
             roll.execute([bucket, bucket + step])?;
             // Raw counters start again (an AP restarts, a client reconnects); the totals
@@ -1024,7 +1029,7 @@ fn rollup(metrics: &mut Connection, t: &Table, src: &Tier, dst: &Tier, now: Ts) 
     }
     write_state(&tx, &state_key, upto)?;
     tx.commit()?;
-    Ok(ahead)
+    Ok(ahead && rolled)
 }
 
 /// A mark of the maintenance's: how far a roll-up has got, or when the log
@@ -1758,9 +1763,16 @@ mod tests {
         conns[Db::Metrics as usize].execute("UPDATE uplink_stats_5m SET speed = 7 WHERE ts = ?1", [end - 600]).unwrap();
         write_state(&conns[Db::Metrics as usize], "rollup:uplink_stats_5m", end + 86400).unwrap();
         assert_eq!(apply(&mut conns[Db::Metrics as usize], (0..30).map(|i| uplink(end + 900 + i * 10)).collect()).unwrap(), 0);
-        maintenance(&mut conns, now + 1200, false);
+        assert!(rollup(&mut conns[Db::Metrics as usize], &UPLINK, &TIERS[0], &TIERS[1], now + 1200).unwrap(), "it went on, and says so");
         assert_eq!((rolled_up(&conns), mark(&conns)), (vec![end - 600, end - 300, end + 600, end + 900], end + 1200));
         assert_eq!((at(&conns, end - 600).fields["speed"].clone(), at(&conns, end + 900).fields["speed"].clone()), (vec![Some(7.0)], vec![Some(1000.0)]));
+        // Ahead, with the tier filled up to the present while it was: nothing to go on with, so
+        // it waits for the present to reach the mark, and does not say it went on.
+        write_state(&conns[Db::Metrics as usize], "rollup:uplink_stats_5m", end + 86400).unwrap();
+        conns[Db::Metrics as usize].execute("INSERT INTO uplink_stats_5m (mac, ts, speed) VALUES ('aa', ?1, 7)", [end + 1200]).unwrap();
+        assert_eq!(apply(&mut conns[Db::Metrics as usize], (0..30).map(|i| uplink(end + 1200 + i * 10)).collect()).unwrap(), 0);
+        assert!(!rollup(&mut conns[Db::Metrics as usize], &UPLINK, &TIERS[0], &TIERS[1], now + 1500).unwrap());
+        assert_eq!((mark(&conns), at(&conns, end + 1200).fields["speed"].clone()), (end + 86400, vec![Some(7.0)]));
     }
 
     #[test]
