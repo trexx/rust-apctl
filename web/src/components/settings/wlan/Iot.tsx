@@ -1,12 +1,13 @@
 import { useState } from "react";
 import { Row, Toggle } from "../form";
+import { withDtimLock } from "./form";
 import type { WlanSection } from "./form";
 
 export function Iot({
   w,
   setIot,
 }: Pick<WlanSection, "w"> & { setIot: (on: boolean) => void }) {
-  const { form: f, set, bind } = w;
+  const { form: f, setForm, bind } = w;
   const iot = f.enhanced_iot === true;
   const has2g = (f.wlan_bands ?? []).includes("2g");
   // Open at first when something is on; afterwards the user's choice (a live
@@ -37,10 +38,7 @@ export function Iot({
         <Toggle
           value={f.iot_dtim_lock}
           disabled={!has2g}
-          onChange={(v) => {
-            set("iot_dtim_lock", v);
-            if (v) set("dtim_ng", 3);
-          }}
+          onChange={(v) => setForm((x) => withDtimLock(x, v, w.original))}
           label="Enabled"
         />
       </Row>

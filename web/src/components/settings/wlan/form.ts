@@ -1,4 +1,5 @@
 import type { WlanFields, WlanSettings, WlanSettingsList } from "../../../api";
+import { toggled } from "../form";
 import type { Option, SettingsForm } from "../form";
 
 export type Protection = WlanSettings["protection"];
@@ -60,6 +61,43 @@ export function badName(
 export function badRekey({ form, original }: SettingsForm<WlanForm>) {
   const n = form.group_rekey ?? 0;
   return n !== original.group_rekey && n > 0 && n < 60;
+}
+
+/**
+ * The DTIM lock set to `on`: on holds the 2.4 GHz DTIM at 3, off puts back
+ * the one the editor opened with.
+ */
+export const withDtimLock = (
+  x: WlanForm,
+  on: boolean,
+  original: WlanForm,
+): WlanForm => ({
+  ...x,
+  iot_dtim_lock: on,
+  dtim_ng: on ? 3 : original.dtim_ng,
+});
+
+/**
+ * Band `b` added or removed, with what needs the bands going off with them
+ * (the server refuses them otherwise): band steering unless the bands are
+ * 2.4 and 5 GHz, the IoT locks without 2.4 GHz. Only a switch that is on is
+ * turned off, so an unset one stays unset and out of the patch.
+ */
+export function withBand(
+  x: WlanForm,
+  b: string,
+  on: boolean,
+  original: WlanForm,
+): WlanForm {
+  const bands = toggled(x.wlan_bands ?? [], b, on);
+  let next: WlanForm = { ...x, wlan_bands: bands };
+  const has2g = bands.includes("2g");
+  if (x.no2ghz_oui === true && !(has2g && bands.includes("5g")))
+    next.no2ghz_oui = false;
+  if (!has2g && x.iot_channel_lock === true) next.iot_channel_lock = false;
+  if (!has2g && x.iot_dtim_lock === true)
+    next = withDtimLock(next, false, original);
+  return next;
 }
 
 /** What each section of the SSID editor gets. */
