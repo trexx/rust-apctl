@@ -27,6 +27,7 @@ use rusqlite::Connection;
 use rusqlite::types::Value as Sql;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::time::Instant;
 
 use crate::api::{ApiError, AppState, Json};
 use crate::clock;
@@ -488,7 +489,8 @@ pub fn assess(a: &Assessment) -> Vec<Finding> {
 /// How long after our AP last changed channel or name another AP may still
 /// hear the old ones in its scans and be counted as hearing them: our AP reports
 /// the change at its next inform, up to the longest interval later, and the
-/// write takes a few seconds more.
+/// write takes a few seconds more. A new finding stands this long before it is
+/// announced (see [`Standing`]), for the same reason.
 const CHANGE_SLACK: Ts = crate::active::MAX_INFORM_INTERVAL + 5;
 
 /// How far back the sightings of neighbouring networks are assessed.
@@ -1025,24 +1027,25 @@ fn forget(writer: &Writer, gone: Vec<(Kind, String)>, before: Ts) {
 }
 
 /// The unreported findings of the last assessment, with when each was first
-/// found in the assessments running up to it. One is announced once it has stood
-/// for longer than the longest inform interval, so one that lasts only until our
-/// AP reports its own change of channel or name (a scan that crossed it) is listed
-/// but raises nothing.
+/// found in the assessments running up to it, on the monotonic clock (a step of
+/// the wall clock neither holds one back nor brings one forward). One is announced
+/// once it has stood for longer than [`CHANGE_SLACK`], so one that lasts only until
+/// our AP reports its own change of channel or name (a scan that crossed it) is
+/// listed but raises nothing.
 #[derive(Default)]
-struct Standing(HashMap<(Kind, String), Ts>);
+struct Standing(HashMap<(Kind, String), Instant>);
 
 impl Standing {
     /// The indices of `list`'s unreported findings that have stood for longer
-    /// than [`MAX_INFORM_INTERVAL`](crate::active::MAX_INFORM_INTERVAL) at `now`;
-    /// remembers this assessment's for the next (one it lacks starts again).
-    fn due(&mut self, list: &[Finding], now: Ts) -> Vec<usize> {
+    /// than [`CHANGE_SLACK`] at `at`; remembers this assessment's for the next
+    /// (one it lacks starts again).
+    fn due(&mut self, list: &[Finding], at: Instant) -> Vec<usize> {
         let mut due = Vec::new();
         let mut standing = HashMap::new();
         for (i, f) in list.iter().enumerate().filter(|(_, f)| f.first_reported.is_none()) {
             let k = (f.kind, f.bssid.clone());
-            let since = self.0.get(&k).copied().unwrap_or(now);
-            if now - since > crate::active::MAX_INFORM_INTERVAL {
+            let since = self.0.get(&k).copied().unwrap_or(at);
+            if at.duration_since(since) > Duration::from_secs(CHANGE_SLACK as u64) {
                 due.push(i);
             }
             standing.insert(k, since);
@@ -1053,7 +1056,7 @@ impl Standing {
 }
 
 /// Re-assesses every minute and reports each new finding (its event only when
-/// unacknowledged) once it has stood for longer than the longest inform interval
+/// unacknowledged) once it has stood for longer than an inform can take to come
 /// (see [`Standing`]); forgets the reported ones gone (see [`gone`]).
 pub fn watch(store: Arc<Store>, state: Arc<ThreatState>, live: SharedLive, engine: tokio::sync::mpsc::Sender<Input>, writer: Writer) {
     tokio::spawn(async move {
@@ -1091,7 +1094,7 @@ pub fn watch(store: Arc<Store>, state: Arc<ThreatState>, live: SharedLive, engin
             if !gone.is_empty() {
                 forget(&writer, gone, now - HEARD_SECS);
             }
-            for i in standing.due(&list, now) {
+            for i in standing.due(&list, Instant::now()) {
                 let f = &mut list[i];
                 let device = f.heard_by.first().and_then(|h| h.mac.parse().ok());
                 let notify = f.acknowledged.is_none();
@@ -1411,24 +1414,26 @@ mod tests {
     }
 
     #[test]
-    fn a_finding_is_announced_once_it_has_stood_for_longer_than_an_inform_interval() {
+    fn a_finding_is_announced_once_it_has_stood_for_longer_than_an_inform_can_take() {
         let mut a = site();
         a.heard.push(heard("02:aa:bb:cc:dd:ee", UP, "H0me", 36, "Open", -70));
         let mut standing = Standing::default();
+        let start = Instant::now();
+        let at = |secs: Ts| start + Duration::from_secs(secs as u64);
         assert_eq!(assess(&a).len(), 1, "listed at once");
         // Assessed a minute apart: not announced at 0 or 60 s, which an AP's inform may not yet cover; at 120 s it is.
-        assert!(standing.due(&assess(&a), 1000).is_empty(), "but not announced");
-        assert!(standing.due(&assess(&a), 1060).is_empty(), "nor on the second assessment");
-        assert_eq!(standing.due(&assess(&a), 1120), [0]);
-        // Missed by one assessment: its time starts again, and must pass the longest interval.
-        assert!(standing.due(&assess(&site()), 1180).is_empty());
-        assert!(standing.due(&assess(&a), 1240).is_empty());
-        assert!(standing.due(&assess(&a), 1240 + crate::active::MAX_INFORM_INTERVAL).is_empty());
-        assert_eq!(standing.due(&assess(&a), 1240 + crate::active::MAX_INFORM_INTERVAL + 1), [0]);
+        assert!(standing.due(&assess(&a), at(0)).is_empty(), "but not announced");
+        assert!(standing.due(&assess(&a), at(60)).is_empty(), "nor on the second assessment");
+        assert_eq!(standing.due(&assess(&a), at(120)), [0]);
+        // Missed by one assessment: its time starts again, and must pass the longest interval and a late inform's slack.
+        assert!(standing.due(&assess(&site()), at(180)).is_empty());
+        assert!(standing.due(&assess(&a), at(240)).is_empty());
+        assert!(standing.due(&assess(&a), at(240 + 95)).is_empty());
+        assert_eq!(standing.due(&assess(&a), at(240 + 96)), [0]);
         // Reported: not again.
         a.reported.entry(Kind::Lookalike).or_default().insert("02:aa:bb:cc:dd:ee".into(), a.now);
-        assert!(standing.due(&assess(&a), 1400).is_empty());
-        assert!(standing.due(&assess(&a), 1600).is_empty());
+        assert!(standing.due(&assess(&a), at(400)).is_empty());
+        assert!(standing.due(&assess(&a), at(600)).is_empty());
     }
 
     #[test]
