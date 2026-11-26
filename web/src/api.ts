@@ -1235,9 +1235,13 @@ export const useLogs = (filter: LogFilter) => useNewestList<LogLine>(keys.logs(f
 /** A filter's MAC against a message's (canonical), as the server compares them: it reads the filter in any form it accepts. */
 const sameMac = (filter: Mac | undefined, mac: Mac | null) => !filter || canonicalMac(filter) === mac;
 
-/** Whether a list fetched with `f` would show the event, filtered as the server does: MACs exactly, kinds by comma-separated prefixes. */
+/**
+ * Whether a list fetched with `f` would show the event, filtered as the server does: MACs exactly, kinds by comma-separated prefixes.
+ * Several renames at once are announced as one `client_renamed` of no client (engine.rs `set_aliases`): any list may show them.
+ */
 function eventMatches(f: EventFilter, e: { kind: string; device_mac: Mac | null; client_mac: Mac | null }): boolean {
-  if (!sameMac(f.device, e.device_mac) || !sameMac(f.client, e.client_mac)) return false;
+  const anyone = e.kind === "client_renamed" && !e.client_mac;
+  if (!anyone && (!sameMac(f.device, e.device_mac) || !sameMac(f.client, e.client_mac))) return false;
   const kinds = (f.kind ?? "").split(",").map((k) => k.trim().toLowerCase()).filter(Boolean);
   return kinds.length === 0 || kinds.some((k) => e.kind.toLowerCase().startsWith(k));
 }
@@ -1497,8 +1501,9 @@ export function useLiveUpdates(): void {
           }
           if (msg.kind === "channel_plan") invalidate(keys.channelAi());
           if (msg.kind === "network_threat") invalidate(keys.threats(), 0, true);
-          // Connected, gone, roamed, renamed, blocked: its page shows it.
+          // Connected, gone, roamed, renamed, blocked: its page shows it. Several renames at once name no client: any page may.
           if (msg.client_mac) invalidate(keys.client(msg.client_mac));
+          else if (msg.kind === "client_renamed") invalidate(keys.client());
           if (msg.kind === "client_renamed") invalidate(keys.clientNames());
           // A client without a name may have reported one as it connected.
           else if (msg.kind === "client_connected" && msg.client_mac && !qc.getQueryData<Names>(keys.clientNames())?.[msg.client_mac])
