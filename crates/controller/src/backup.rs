@@ -956,7 +956,9 @@ fn kept_tables() -> impl Iterator<Item = &'static str> {
 /// read. The copy can be made again (cut off after its commit, before the restore
 /// is marked as begun, or staged again after it was set aside) and takes `live` as
 /// it is then: the history tables, empty in a backup without history, are emptied
-/// first, and the clients and alerts are told apart by their keys.
+/// first, and the clients and alerts are told apart by their keys. Only a client or
+/// alert that `live` has forgotten since the first copy stays, until retention
+/// forgets it again.
 fn keep_history(staged: &Path, live: &Path) -> Result<()> {
     let mut c = Connection::open_with_flags(staged, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI)
         .with_context(|| format!("opening {}", staged.display()))?;
@@ -1859,8 +1861,9 @@ mod tests {
 
     /// A data directory as [`data`] makes it, with settings and a row in every history table;
     /// a settings-only backup of it; then a day's changes: new settings, more history, the named
-    /// client renamed by its AP and seen again (and its name cleared) and a new one, the open alert resolved and then raised again (a new id, the same
-    /// key and entity), and another raised. The backup is staged and marked to be restored.
+    /// client renamed by its AP and seen again (and its name cleared) and a new one, the open
+    /// alert resolved and then raised again (a new id, the same key and entity), and another
+    /// raised. The backup is staged and marked to be restored.
     fn settings_only_restore(name: &str) -> (TestDir, Backups, String) {
         let src = data(name);
         let c = Connection::open(src.join("config.db")).unwrap();

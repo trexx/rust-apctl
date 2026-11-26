@@ -415,8 +415,10 @@ async fn serve(args: ServeArgs) -> Result<u8> {
 /// How often the tick task reads the wall clock; every [`engine::TICK_SECS`] it ticks the
 /// engine too. An inform handled in the moment between a step of the clock and the next
 /// reading is measured across the step, and an AP's uptime may then read as a restart:
-/// read this often, that moment is a second at most.
+/// read this often, that moment is a second at most, unless the reading waits for room
+/// in a full engine queue, when the informs that take the room first are measured so too.
 const CLOCK_READ_SECS: model::Ts = 1;
+const _: () = assert!(engine::TICK_SECS % CLOCK_READ_SECS == 0, "the engine ticks at a reading");
 
 /// What the engine is sent at a reading of the wall clock, in order: that it jumped
 /// ahead, when `wall` is past where the period puts it after the last reading
