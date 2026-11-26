@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import {
+  HttpError,
   createBackup,
   deleteBackup,
   keys,
@@ -60,6 +61,10 @@ const ON_MONTHDAY = Array.from(
   { length: 28 },
   (_, i) => [i + 1, `on day ${i + 1}`] as const,
 );
+/** The largest upload the server takes (backup.rs `UPLOAD_LIMIT`), and its refusal. */
+const UPLOAD_LIMIT = 2 ** 30;
+const TOO_LARGE = "the backup is too large (1 GiB at most)";
+
 const KIND: Record<BackupMeta["kind"], string> = {
   auto: "Automatic",
   manual: "Manual",
@@ -406,9 +411,11 @@ export function BackupSection() {
             accept=".apb"
             disabled={busy}
             onFile={(f) =>
-              void run(async () =>
-                setUploaded({ ...(await uploadBackup(f)), file: f.name }),
-              )
+              void run(async () => {
+                // Refused at once: the server would read it up to the limit first.
+                if (f.size > UPLOAD_LIMIT) throw new Error(TOO_LARGE);
+                setUploaded({ ...(await uploadBackup(f)), file: f.name });
+              })
             }
           >
             Restore from a file…
@@ -450,10 +457,23 @@ export function BackupSection() {
           onConfirm={() =>
             void run(async () => {
               const before = await whoAnswers();
-              await restoreBackup({
-                name: confirm.name,
-                staged: confirm.staged,
-              });
+              try {
+                await restoreBackup({
+                  name: confirm.name,
+                  staged: confirm.staged,
+                });
+              } catch (e) {
+                // The staged upload expired (kept an hour): its banner goes.
+                if (
+                  confirm.staged &&
+                  e instanceof HttpError &&
+                  e.status === 404
+                ) {
+                  setUploaded(null);
+                  setConfirm(null);
+                }
+                throw e;
+              }
               setRestarting({ before });
             })
           }
