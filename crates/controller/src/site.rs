@@ -159,7 +159,7 @@ fn site_syslog(doc: &mut Value, r: &Value) -> Result<(), String> {
     for key in ["ip", "netconsole_host"] {
         if let Some(h) = str_field(r, key)?.map(str::trim) {
             if !h.is_empty() && !is_ntp_server(h) {
-                return Err(format!("{h} is not a host name or address"));
+                return Err(format!("{h} is not a host name or IPv4 address"));
             }
             doc[key] = json!(h);
         }
@@ -293,7 +293,7 @@ fn set_ssh_password(doc: &mut Value, pw: &str) -> Result<(), String> {
     let classes = [|c: char| c.is_ascii_uppercase(), |c: char| c.is_ascii_lowercase(), |c: char| c.is_ascii_digit(), |c: char| c.is_ascii_punctuation() || c == ' '];
     let mixed = classes.iter().all(|f| pw.chars().any(f));
     if pw.len() > 128 || !pw.chars().all(|c| (' '..='~').contains(&c)) || !(pw.len() >= 20 || pw.len() >= 12 && mixed) {
-        return Err("the SSH password must be printable ASCII: 12 or more characters with upper and lower case, a digit and a symbol, or 20 or more of any kind".into());
+        return Err("the SSH password must be at most 128 printable ASCII characters: 12 or more with upper and lower case, a digit and a symbol, or 20 or more of any kind".into());
     }
     doc["x_ssh_password"] = json!(pw);
     doc["x_ssh_sha512passwd"] = json!(crate::ssh::sha512_crypt(pw));
@@ -439,6 +439,7 @@ mod tests {
         let m = setting(&s, "mgmt");
         assert!(m["x_ssh_sha512passwd"].as_str().unwrap().starts_with("$6$") && m["x_ssh_md5passwd"].is_null());
         assert!(edit(&mut s, json!({ "mgmt": { "x_ssh_password": "short" } })).is_err());
+        assert!(edit(&mut s, json!({ "mgmt": { "x_ssh_password": "Aa1!".repeat(33) } })).unwrap_err().contains("at most 128"));
         assert!(edit(&mut s, json!({ "mgmt": { "x_ssh_username": "root" } })).is_err());
         assert!(edit(&mut s, json!({ "mgmt": { "x_ssh_auth_password_enabled": false } })).unwrap_err().contains("key"));
         let line = format!("ssh-ed25519 {} me@laptop", "A".repeat(68));
@@ -622,7 +623,7 @@ mod tests {
         assert!(edit(&mut s, json!({ "rsyslogd": { "mode": "server" } })).unwrap_err().contains("server"));
         edit(&mut s, json!({ "rsyslogd": { "mode": "server", "ip": "logs.example.net", "port": 514 } })).unwrap();
         assert!(edit(&mut s, json!({ "rsyslogd": { "port": 70000 } })).is_err());
-        assert!(edit(&mut s, json!({ "rsyslogd": { "mode": "server", "ip": "fd00::1" } })).is_err(), "IPv4 or a name");
+        assert!(edit(&mut s, json!({ "rsyslogd": { "mode": "server", "ip": "fd00::1" } })).unwrap_err().contains("IPv4 address"), "IPv4 or a name");
         edit(&mut s, json!({ "rsyslogd": { "mode": "controller" } })).unwrap();
         let r = setting(&s, "rsyslogd");
         assert_eq!((r["this_controller"].as_bool(), r["log_all_contents"].as_bool(), r["netconsole_enabled"].as_bool()), (Some(true), Some(true), Some(false)));

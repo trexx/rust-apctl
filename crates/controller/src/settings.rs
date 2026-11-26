@@ -441,6 +441,10 @@ fn wlans_view(state: &Value, informs: &HashMap<inform::Mac, Arc<Value>>) -> Valu
             }
             // The bands as deployed, which an edit starts from (`edit_wlan`).
             v["wlan_bands"] = json!(apcfg::wlan_bands(w));
+            // As the render reads the filter's policy (none: "deny"), and the save the
+            // minimum rates' preference (only a stored "auto" is automatic).
+            v["mac_filter_policy"] = json!(w["mac_filter_policy"].as_str().unwrap_or("deny"));
+            v["minrate_setting_preference"] = json!(if w["minrate_setting_preference"].as_str() == Some("auto") { "auto" } else { "manual" });
             v
         })
         .collect();
@@ -547,9 +551,17 @@ pub async fn device(State(s): State<AppState>, MacPath(mac): MacPath) -> Result<
         "reported": inform.is_some(), "site_outdoor": site_outdoor, "advanced_features": advanced, "antennas": antennas,
     });
     if let Value::Object(o) = &mut out {
-        o.extend(pick_read(d, DEVICE_FIELDS));
+        o.extend(device_view_fields(d));
     }
     Ok(Json(out))
+}
+
+/// An AP's [`DEVICE_FIELDS`] as the editor shows them: as [`pick_read`] reads
+/// them, and airtime fairness as the render reads it (unset is on, but on four models).
+fn device_view_fields(d: &Value) -> serde_json::Map<String, Value> {
+    let mut o = pick_read(d, DEVICE_FIELDS);
+    o.insert("atf_enabled".into(), json!(apcfg::airtime_fairness(d)));
+    o
 }
 
 /// One radio of an AP's record (its `radio_table` entry) as the AP editor shows it;
@@ -1522,7 +1534,10 @@ fn wlan_power_saving(p: &Value, w: &mut Value) -> Result<(), String> {
 fn wlan_links(state: &mut Value, p: &Value, w: &mut Value) -> Result<(), String> {
     // Speed limit: a user group; empty means the default group (no limit).
     if let Some(g) = str_field(p, "usergroup_id")? {
-        let id = if g.is_empty() { ensure_default_usergroup(state) } else { g.to_string() };
+        // Made whenever a group is named: the speed-limit list shows the default before it
+        // is made, with the id it will keep, which the editor may send for "No limit".
+        let default = ensure_default_usergroup(state);
+        let id = if g.is_empty() { default } else { g.to_string() };
         if doc_by_id(state, "usergroup", &id).is_none() {
             return Err("unknown speed limit".into());
         }
@@ -2775,6 +2790,45 @@ mod tests {
         assert!(v.get("name").is_none() && v.get("vwire_enabled").is_none(), "the editor shows neither");
         let d = pick_read(&json!({ "name": "false", "atf_enabled": "true", "green_ap_enabled": false }), DEVICE_FIELDS);
         assert_eq!((&d["name"], &d["atf_enabled"], &d["green_ap_enabled"], &d["jumboframe_enabled"]), (&json!("false"), &json!(true), &json!(false), &Value::Null));
+    }
+
+    #[test]
+    fn the_ap_editor_shows_airtime_fairness_as_the_render_reads_it() {
+        let atf = |d: Value| device_view_fields(&d)["atf_enabled"].clone();
+        assert_eq!(atf(json!({ "model": "U6M" })), json!(true), "unset: on");
+        assert_eq!(atf(json!({ "model": "UFLHD" })), json!(false), "unset on one of the four models: off");
+        assert_eq!(atf(json!({ "model": "UFLHD", "atf_enabled": true })), json!(true));
+        assert_eq!(atf(json!({ "model": "U6M", "atf_enabled": "false" })), json!(false));
+    }
+
+    #[test]
+    fn the_ssid_editor_gets_the_filter_policy_and_rate_preference_as_they_are_read() {
+        let mut s = state();
+        let view = |s: &Value| {
+            let w = &wlans_view(s, &HashMap::new())["wlans"][0];
+            (w["mac_filter_policy"].clone(), w["minrate_setting_preference"].clone())
+        };
+        let w = s["wlanconf"][0].as_object_mut().unwrap();
+        w.remove("mac_filter_policy");
+        w.remove("minrate_setting_preference");
+        assert_eq!(view(&s), (json!("deny"), json!("manual")), "unset: as the APs have them");
+        (s["wlanconf"][0]["mac_filter_policy"], s["wlanconf"][0]["minrate_setting_preference"]) = (json!("allow"), json!("auto"));
+        assert_eq!(view(&s), (json!("allow"), json!("auto")));
+        s["wlanconf"][0]["minrate_setting_preference"] = json!("Auto");
+        assert_eq!(view(&s).1, json!("manual"), "as a save reads it");
+    }
+
+    #[test]
+    fn an_ssid_may_be_given_the_default_speed_limit_by_the_id_it_will_keep() {
+        // No default group; another SSID points at a missing one, this one at a limit.
+        let mut s = state();
+        s["usergroup"] = json!([{ "_id": "ug-slow", "site_id": "s1", "name": "Slow", "qos_rate_max_down": 2000, "qos_rate_max_up": 1000 }]);
+        s["wlanconf"][0]["usergroup_id"] = json!("ug-slow");
+        s["wlanconf"].as_array_mut().unwrap().push(json!({ "_id": "w2", "site_id": "s1", "name": "Guest", "usergroup_id": "ug-old" }));
+        // The speed-limit list shows the default as "ug-old"; the editor sends that for "No limit".
+        edit(&mut s, json!({ "usergroup_id": "ug-old" })).unwrap();
+        assert_eq!(crate::usergroups::default_usergroup(&s).as_deref(), Some("ug-old"));
+        assert_eq!(s["wlanconf"][0]["usergroup_id"], "ug-old");
     }
 
     #[test]

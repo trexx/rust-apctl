@@ -3,9 +3,10 @@
 //! controller does it:
 //! `{"_type":"cmd","cmd":"rate-update","mac","dl_max","dl_min":64,"ul_max","ul_min":64}`
 //! (kbps, -1 unlimited). It is sent when the client connects, roams to another
-//! AP or associates again (its uptime drops, as when it changes band on the same
-//! AP), and again when its limit or the group changes; when the client's own limit is removed,
-//! its SSID's limit is sent instead. SSID-wide limits are in the config (`apcfg`).
+//! AP or associates again (its association started later than the latest start
+//! kept, as when it changes band on the same AP), and again when its limit or the
+//! group changes; when the client's own limit is removed, its SSID's limit is sent
+//! instead. SSID-wide limits are in the config (`apcfg`).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -16,6 +17,7 @@ use serde_json::{Value, json};
 
 use crate::api::AppState;
 use crate::engine::Live;
+use crate::model::Ts;
 use crate::settings::{MadeFrom, doc_mac, docs, id_of};
 
 /// What was last sent for a client.
@@ -24,9 +26,14 @@ struct Sent {
     essid: String,
     /// (down, up) kbps.
     limit: (i64, i64),
-    /// The client's association uptime when last looked at: a drop is a new association.
-    uptime: Option<i64>,
+    /// When the client's association started (the sample's time less its uptime),
+    /// the latest seen: a later one is a new association.
+    start: Option<Ts>,
 }
+
+/// How much later than the one kept an association's start must be to be a new
+/// association: the inform's time and the uptime are each rounded to the second.
+const START_SLACK: Ts = 2;
 
 /// What the limits depend on in the settings, worked out again only when they
 /// change (every change replaces the settings' Arc).
@@ -114,12 +121,14 @@ fn due(live: &Live, l: &mut Limits) -> Vec<(Mac, Value)> {
     let mut out = Vec::new();
     for client in &candidates {
         let Some(c) = live.clients.get(client).filter(|c| c.connected) else { continue };
-        let (ap, essid, uptime) = (c.sample.ap_mac, c.sample.essid.as_deref().unwrap_or_default(), c.sample.uptime);
+        let (ap, essid, start) = (c.sample.ap_mac, c.sample.essid.as_deref().unwrap_or_default(), c.sample.uptime.map(|u| c.last_seen - u));
         let before = l.sent.get(client);
-        // A roam, a new association on the same AP (as the official controller
-        // tells by a drop in uptime) or an SSID change starts afresh: the AP
-        // has forgotten earlier commands.
-        let reassociated = |b: &Sent| matches!((b.uptime, uptime), (Some(was), Some(now)) if now < was);
+        // A roam, a new association on the same AP or an SSID change starts afresh:
+        // the AP has forgotten earlier commands. The official controller tells a new
+        // association by an uptime shorter than the time since the latest start it
+        // kept, which catches one that follows a short association (its uptime need
+        // not drop below the one seen before).
+        let reassociated = |b: &Sent| matches!((b.start, start), (Some(was), Some(now)) if now > was + START_SLACK);
         let same_place = before.is_some_and(|b| b.ap == ap && b.essid == essid && !reassociated(b));
         let Some(limit) = l.groups.wanted(client, essid, same_place) else {
             l.sent.remove(client);
@@ -127,14 +136,14 @@ fn due(live: &Live, l: &mut Limits) -> Vec<(Mac, Value)> {
         };
         if same_place && before.is_some_and(|b| b.limit == limit) {
             if let Some(b) = l.sent.get_mut(client) {
-                b.uptime = uptime;
+                b.start = b.start.max(start);
             }
             continue;
         }
         let (down, up) = limit;
         out.push((ap, json!({ "_type": "cmd", "cmd": "rate-update", "mac": client.to_string(), "dl_max": down, "dl_min": 64, "ul_max": up, "ul_min": 64 })));
         tracing::info!("{client}: speed limit down {down} up {up} kbps via {ap}");
-        l.sent.insert(*client, Sent { ap, essid: essid.to_string(), limit, uptime });
+        l.sent.insert(*client, Sent { ap, essid: essid.to_string(), limit, start });
     }
     out
 }
@@ -217,27 +226,48 @@ mod tests {
         assert_eq!(sent_to(&mut live, AP2).len(), 1, "the new AP gets it");
     }
 
+    /// The client as its AP's inform at `ts` reports it.
+    fn sample(live: &mut Live, ts: Ts, uptime: i64, radio: &str) {
+        let c = live.clients.get_mut(&C.parse().unwrap()).unwrap();
+        c.last_seen = ts;
+        let s = std::sync::Arc::make_mut(&mut c.sample);
+        (s.uptime, s.radio) = (Some(uptime), Some(radio.into()));
+    }
+
     #[test]
     fn a_new_association_on_the_same_ap_is_sent_the_limit_again() {
         let mut live = live(Some("slow"));
-        let set = |live: &mut Live, uptime, radio: &str| {
-            let s = std::sync::Arc::make_mut(&mut live.clients.get_mut(&C.parse().unwrap()).unwrap().sample);
-            (s.uptime, s.radio) = (Some(uptime), Some(radio.into()));
-        };
-        set(&mut live, 100, "na");
+        sample(&mut live, 1000, 100, "na");
         let mut sent = Limits::default();
         tick(&mut live, &mut sent);
         assert_eq!(sent_to(&mut live, AP1).len(), 1);
-        set(&mut live, 400, "na");
+        sample(&mut live, 1300, 400, "na");
         tick(&mut live, &mut sent);
         assert!(sent_to(&mut live, AP1).is_empty(), "still the same association");
+        sample(&mut live, 1310, 409, "na");
+        tick(&mut live, &mut sent);
+        assert!(sent_to(&mut live, AP1).is_empty(), "a second of rounding is no new association");
         // Off to the other band (or back after a moment away): its uptime starts again.
-        set(&mut live, 3, "ng");
+        sample(&mut live, 1320, 3, "ng");
         tick(&mut live, &mut sent);
         assert_eq!(sent_to(&mut live, AP1).len(), 1, "the AP is told again");
-        set(&mut live, 20, "ng");
+        sample(&mut live, 1340, 23, "ng");
         tick(&mut live, &mut sent);
         assert!(sent_to(&mut live, AP1).is_empty());
+    }
+
+    #[test]
+    fn a_new_association_after_a_short_one_is_sent_the_limit_again() {
+        let mut live = live(Some("slow"));
+        // Sampled 4 s into an association; 2 s later it moves to the other band, and is
+        // next sampled 8 s into that one: its uptime is higher than at the last look.
+        sample(&mut live, 1000, 4, "ng");
+        let mut sent = Limits::default();
+        tick(&mut live, &mut sent);
+        assert_eq!(sent_to(&mut live, AP1).len(), 1);
+        sample(&mut live, 1010, 8, "na");
+        tick(&mut live, &mut sent);
+        assert_eq!(sent_to(&mut live, AP1).len(), 1, "it started after the one the limit was sent for");
     }
 
     #[test]

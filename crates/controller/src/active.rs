@@ -63,6 +63,14 @@ struct Managed {
     gcm: bool,
     /// The last render (memory only): reused while its inputs are unchanged.
     render: Option<Arc<Render>>,
+    /// The last render's failure, when it failed (memory only): not tried again while what it was made from is unchanged.
+    failed: Option<Arc<Failed>>,
+}
+
+/// What a render that failed was made from.
+struct Failed {
+    state: MadeFrom,
+    inputs: Value,
 }
 
 /// A render of an AP's config with the placeholder cfgversion, and what it
@@ -243,7 +251,7 @@ impl Active {
                     let content = r.get::<_, Option<String>>(2)?.and_then(|c| stored_digest(&c));
                     let cfgversion: Option<String> = r.get(1)?;
                     let adopted = cfgversion.as_deref() == Some("");
-                    let managed = Managed { cfgversion: cfgversion.filter(|v| !v.is_empty()), adopted, content, gcm: r.get::<_, i64>(3)? != 0, render: None };
+                    let managed = Managed { cfgversion: cfgversion.filter(|v| !v.is_empty()), adopted, content, gcm: r.get::<_, i64>(3)? != 0, ..Default::default() };
                     Ok((r.get::<_, String>(0)?, managed))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -309,17 +317,39 @@ impl Active {
     /// The AP's config with the placeholder cfgversion: `last` (its
     /// [`Self::current_render`]) while what it read of the inform is unchanged
     /// (most informs), else a new one. The lock is not held while rendering.
-    fn placeholder_render(&self, last: Option<Arc<Render>>, state: &Arc<Value>, mac: Mac, payload: &Value) -> anyhow::Result<Arc<Render>> {
+    /// `None` when it cannot be rendered: logged at error once per version of
+    /// the settings, and not tried again while neither they nor what it read of
+    /// the inform changed (it would fail the same way).
+    fn placeholder_render(&self, last: Option<Arc<Render>>, state: &Arc<Value>, mac: Mac, payload: &Value) -> Option<Arc<Render>> {
         if let Some(r) = last.filter(|r| apcfg::inform_inputs_match(&r.inputs, payload)) {
-            return Ok(r);
+            return Some(r);
         }
-        let out = self.render(state, mac, payload, PLACEHOLDER)?;
+        let failed = self.devices.lock().unwrap().get(&mac).and_then(|d| d.failed.clone()).filter(|f| f.state.is(state));
+        if failed.as_ref().is_some_and(|f| apcfg::inform_inputs_match(&f.inputs, payload)) {
+            tracing::debug!("{mac}: cannot render config (nothing it reads changed since), replying noop");
+            return None;
+        }
+        let inputs = apcfg::inform_inputs(payload);
+        let out = match self.render(state, mac, payload, PLACEHOLDER) {
+            Ok(out) => out,
+            Err(e) => {
+                if failed.is_some() {
+                    tracing::debug!("{mac}: cannot render config, replying noop: {e:#}");
+                } else {
+                    tracing::error!("{mac}: cannot render config, replying noop: {e:#}");
+                }
+                self.devices.lock().unwrap().entry(mac).or_default().failed = Some(Arc::new(Failed { state: MadeFrom::of(state), inputs }));
+                return None;
+            }
+        };
         let site_id = crate::adopt::device_doc(state, &mac).and_then(|d| d["site_id"].as_str()).unwrap_or("");
         let blocked = apcfg::blocked_sta(state, site_id);
         let digest = content_digest(&out.rendered.mgmt_cfg, &out.rendered.system_cfg, &blocked);
-        let r = Arc::new(Render { state: MadeFrom::of(state), inputs: apcfg::inform_inputs(payload), out, blocked, digest });
-        self.devices.lock().unwrap().entry(mac).or_default().render = Some(r.clone());
-        Ok(r)
+        let r = Arc::new(Render { state: MadeFrom::of(state), inputs, out, blocked, digest });
+        let mut devices = self.devices.lock().unwrap();
+        let d = devices.entry(mac).or_default();
+        (d.render, d.failed) = (Some(r.clone()), None);
+        Some(r)
     }
 
     /// The reply that adopts an AP: only `mgmt_cfg`, which carries its own key
@@ -415,12 +445,8 @@ impl Active {
 
         // What would we push, ignoring the cfgversion token? Rendered once: the
         // token is patched into mgmt_cfg where a version is needed.
-        let render = match self.placeholder_render(last, &state, mac, payload) {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::error!("{mac}: cannot render config, replying noop: {e:#}");
-                return noop(interval(mac, n_devices));
-            }
+        let Some(render) = self.placeholder_render(last, &state, mac, payload) else {
+            return noop(interval(mac, n_devices));
         };
         let cfgversion = self.decide_version(mac, reported, &render, force);
         if reported == cfgversion {
@@ -1406,9 +1432,11 @@ mod tests {
         payload["uptime"] = json!(987654);
         payload["bytes"] = json!(123);
         payload["cfgversion"] = json!("2");
+        // Nor is the port in use (the speed limits list the AP's Ethernet devices).
+        payload["uplink"] = json!("eth1");
         assert!(Arc::ptr_eq(&first, &render(&state, &payload)), "reused");
         // Each field the generator reads makes a new render, equal to one made from scratch.
-        for (field, value) in [("inform_ip", json!("192.0.2.99")), ("has_eth1", json!(true)), ("wifi_caps", json!(0)), ("uplink", json!("eth1"))] {
+        for (field, value) in [("inform_ip", json!("192.0.2.99")), ("has_eth1", json!(true)), ("wifi_caps", json!(0))] {
             let before = render(&state, &payload);
             payload[field] = value;
             let after = render(&state, &payload);
@@ -1421,6 +1449,37 @@ mod tests {
         let copy = Arc::new((*state).clone());
         assert!(!Arc::ptr_eq(&latest, &render(&copy, &payload)));
         assert_eq!(Arc::strong_count(&copy), 1, "the cached render does not keep the settings");
+    }
+
+    #[test]
+    fn a_failed_render_is_tried_again_only_when_the_settings_or_what_it_reads_change() {
+        let Some(_) = fixtures() else { return };
+        let rig = rig(true, None);
+        let ap: Mac = AP.parse().unwrap();
+        let mut broken = (*rig.live.read().unwrap().state.clone().unwrap()).clone();
+        broken["devices"].as_array_mut().unwrap().iter_mut().find(|d| d["mac"] == AP).unwrap().as_object_mut().unwrap().remove("site_id");
+        let broken = Arc::new(broken);
+        let mut payload = ap_payload("1");
+        let failed = || rig.active.devices.lock().unwrap().get(&ap).and_then(|d| d.failed.clone()).unwrap();
+        let render = |state: &Arc<Value>, p: &Value| rig.active.placeholder_render(rig.active.current_render(state, ap), state, ap, p);
+        assert!(render(&broken, &payload).is_none());
+        let first = failed();
+        // Unchanged: not rendered again, so the failure kept is the same one.
+        payload["uptime"] = json!(987654);
+        assert!(render(&broken, &payload).is_none());
+        assert!(Arc::ptr_eq(&first, &failed()), "not tried again");
+        // A field the render reads, or new settings: tried again.
+        payload["inform_ip"] = json!("192.0.2.99");
+        assert!(render(&broken, &payload).is_none());
+        let second = failed();
+        assert!(!Arc::ptr_eq(&first, &second), "inform changed");
+        let copy = Arc::new((*broken).clone());
+        assert!(render(&copy, &payload).is_none());
+        assert!(!Arc::ptr_eq(&second, &failed()), "settings changed");
+        // Settings it can be rendered from: rendered, and the failure is forgotten.
+        let state = rig.live.read().unwrap().state.clone().unwrap();
+        assert!(render(&state, &payload).is_some());
+        assert!(rig.active.devices.lock().unwrap()[&ap].failed.is_none());
     }
 
     #[tokio::test]

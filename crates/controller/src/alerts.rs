@@ -4,7 +4,10 @@
 //! AP status follows the official controller: an AP is reported offline only
 //! after 4 minutes without contact, at most twice a day per AP (after that,
 //! one "keeps dropping off" alert a day), and its return is reported with how
-//! long it was gone. Suspicious networks, AP restarts, firmware changes,
+//! long it was gone. A drop past that limit that lasts an hour is reported as
+//! offline after all (apctl's own: what the official does then is not known);
+//! a restart during the drop counts the hour from the restart.
+//! Suspicious networks, AP restarts, firmware changes,
 //! radar and applied configs come from events as they happen. Wi-Fi health
 //! thresholds are apctl's own (the official controller has none): sustained
 //! TX retries, channel use, interference and clients failing to connect,
@@ -37,6 +40,16 @@ const OFFLINE_AFTER: Ts = 240;
 /// the start: as long as the engine gives it before it lists the AP offline
 /// (its interval is not known yet, so the longest active mode asks for).
 const UNHEARD_AFTER: Ts = crate::active::MAX_INFORM_INTERVAL * crate::engine::OFFLINE_INTERVALS;
+/// A drop not reported as offline (the day's two were used up) is reported once
+/// it has lasted this long, counted from the watcher's start or a jump of the
+/// wall clock if later (as the silence of an AP not heard from since is).
+const LASTING: Ts = 3600;
+/// The AP status is checked this often (seconds).
+const STATUS_EVERY: Ts = 30;
+/// The first status check comes this long after the start, giving APs a chance to report after a restart.
+const FIRST_CHECK: Ts = 90;
+/// A status check later than its period puts it by more than this follows a jump of the wall clock.
+const JUMP: Ts = 30;
 /// How long a Wi-Fi health condition must hold.
 const HEALTH_WINDOW: Ts = 900;
 /// The same health alert is not raised again sooner than this after it cleared.
@@ -249,7 +262,7 @@ struct ApWatch {
     /// Offline alerts sent per AP: times, for the two-a-day limit.
     sent: HashMap<Mac, Vec<Ts>>,
     /// Every drop per AP in the last day, alerted or not: the count a "keeps
-    /// dropping off" alert gives (after a restart, those alerted only).
+    /// dropping off" alert gives (after a restart, those alerted only, once each).
     drops: HashMap<Mac, Vec<Ts>>,
     /// APs currently considered offline, with the last contact time.
     down: HashMap<Mac, Ts>,
@@ -257,9 +270,12 @@ struct ApWatch {
     flapping_day: HashMap<Mac, Ts>,
     /// The site's time zone (UTC without one): its days, and the times of day alerts name.
     tz: Option<String>,
-    /// When the watcher started: an AP not heard from since (and not down
-    /// already) is given [`UNHEARD_AFTER`] from then.
+    /// When the watcher started, or the wall clock last jumped ahead (see
+    /// [`ApWatch::checked`]): an AP not heard from since (and not down already)
+    /// is given [`UNHEARD_AFTER`] from then.
     started: Ts,
+    /// When the status was last checked (none while the engine has no time: see [`Watcher::status`]).
+    last_check: Option<Ts>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -306,13 +322,44 @@ impl ApWatch {
                     None
                 }
             }
+            // A drop past the day's limit that lasts (a cable or PoE giving out after a
+            // few drops): reported as offline once, after `LASTING` (counted from the
+            // watcher's start or a jump at the latest, as for an AP not heard from since).
+            (true, Some(since)) if !self.alerted(mac, since) && now - since.max(self.started) >= LASTING => {
+                self.sent.entry(mac).or_default().push(now);
+                Some(ApChange::Offline { last_seen: since })
+            }
             (false, Some(since)) => {
                 self.down.remove(&mac);
-                let alerted = self.sent.get(&mac).and_then(|s| s.last()).is_some_and(|t| *t >= since);
-                Some(ApChange::Online { down_for: now - since, alerted })
+                Some(ApChange::Online { down_for: now - since, alerted: self.alerted(mac, since) })
             }
             _ => None,
         }
+    }
+
+    /// Whether the drop that began at `since` was reported as offline.
+    fn alerted(&self, mac: Mac, since: Ts) -> bool {
+        self.sent.get(&mac).and_then(|s| s.last()).is_some_and(|t| *t >= since)
+    }
+
+    /// Expects the first status check [`FIRST_CHECK`] after `now`: where the
+    /// period puts the check before it, so that a jump before it is seen too.
+    fn first_check_after(&mut self, now: Ts) {
+        self.last_check = Some(now + FIRST_CHECK - STATUS_EVERY);
+    }
+
+    /// Notes a status check at `now`. One later than its period puts it by more
+    /// than [`JUMP`] follows a forward jump of the wall clock (the host suspended
+    /// and resumed, a step of its clock), which counts as a restart: an AP not
+    /// heard from since is given its time from now, as after the start. The jump
+    /// in seconds, if there was one.
+    fn checked(&mut self, now: Ts) -> Option<Ts> {
+        let late = self.last_check.map(|t| now - t - STATUS_EVERY).filter(|late| *late > JUMP);
+        if late.is_some() {
+            self.started = now;
+        }
+        self.last_check = Some(now);
+        late
     }
 
     /// Forgets what no longer counts: drops and offline alerts over a day old
@@ -538,9 +585,10 @@ struct Left {
     open: Vec<Alert>,
     /// The highest number a stored alert's id carries (`{ts}-{number}`).
     seq: u64,
-    /// The AP offline alerts of the day before now, oldest first: (AP, when,
-    /// whether it was a "keeps dropping off" one).
-    offline: Vec<(Mac, Ts, bool)>,
+    /// The AP offline alerts of the day before now, and the "keeps dropping off"
+    /// ones from before it still open or resolved within it, oldest first: (AP,
+    /// when, whether it was a "keeps dropping off" one, when it was resolved).
+    offline: Vec<(Mac, Ts, bool, Option<Ts>)>,
     /// When each health alert closed within the cooldown before now last closed.
     cleared: Vec<(OpenKey, Ts)>,
 }
@@ -550,10 +598,12 @@ async fn load_open(store: &Arc<Store>, now: Ts) -> anyhow::Result<Left> {
     let store = store.clone();
     tokio::task::spawn_blocking(move || {
         store.read(Db::Config, |c| {
-            let mut stmt = c.prepare("SELECT entity, ts, severity = ?2 FROM alerts WHERE key = 'ap_offline' AND ts > ?1 ORDER BY ts")?;
+            // A "keeps dropping off" from before the day still tells which "is offline" of the day took its place (a full scan, once).
+            let sql = "SELECT entity, ts, severity = ?2, resolved_ts FROM alerts WHERE key = 'ap_offline' AND (ts > ?1 OR (severity = ?2 AND (resolved_ts IS NULL OR resolved_ts > ?1))) ORDER BY ts";
+            let mut stmt = c.prepare(sql)?;
             let offline = stmt
-                .query_map(rusqlite::params![now - 86400, FLAPPING.as_str()], |r| Ok((r.get::<_, String>(0)?.parse().ok(), r.get(1)?, r.get(2)?)))?
-                .filter_map(|r| r.map(|(mac, ts, flapping)| Some((mac?, ts, flapping))).transpose())
+                .query_map(rusqlite::params![now - 86400, FLAPPING.as_str()], |r| Ok((r.get::<_, String>(0)?.parse().ok(), r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .filter_map(|r| r.map(|(mac, ts, flapping, resolved)| Some((mac?, ts, flapping, resolved))).transpose())
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let sql = "SELECT COALESCE(MAX(CAST(substr(id, instr(id, '-') + 1) AS INTEGER)), 0) FROM alerts";
             let seq = c.query_row(sql, [], |r| r.get::<_, i64>(0))?;
@@ -675,11 +725,21 @@ impl Watcher {
                 for a in open {
                     w.book.open.insert((a.key, a.entity.clone()), a);
                 }
-                for (mac, ts, flapping) in offline {
-                    w.aps.drops.entry(mac).or_default().push(ts);
+                // Each AP's last "keeps dropping off": when it was resolved, if it was.
+                // Only those of the day count as drops; every "is offline" read is of the day.
+                let mut flapping_until: HashMap<Mac, Option<Ts>> = HashMap::new();
+                for (mac, ts, flapping, resolved) in offline {
                     if flapping {
-                        w.aps.flapping_day.insert(mac, w.aps.day(ts));
+                        if ts > now - 86400 {
+                            w.aps.drops.entry(mac).or_default().push(ts);
+                            w.aps.flapping_day.insert(mac, w.aps.day(ts));
+                        }
+                        flapping_until.insert(mac, resolved);
                     } else {
+                        // One raised as its "keeps dropping off" was resolved (a drop that lasted: both at one moment) is the same drop.
+                        if flapping_until.remove(&mac) != Some(Some(ts)) {
+                            w.aps.drops.entry(mac).or_default().push(ts);
+                        }
                         w.aps.sent.entry(mac).or_default().push(ts);
                     }
                 }
@@ -712,19 +772,34 @@ impl Watcher {
         self.live.read().unwrap().state.as_deref().and_then(crate::settings::timezone).map(str::to_string)
     }
 
+    /// A status check at the engine's time, if it has one. While it has none (a
+    /// capture replayed) no check runs, and the first after it notes its time
+    /// without judging it a jump (see [`ApWatch::checked`]).
+    fn status(&mut self, now: Option<Ts>) {
+        match now {
+            Some(now) => self.status_tick(now),
+            None => self.aps.last_check = None,
+        }
+    }
+
     /// AP status: offline after a while without contact, back online.
     fn status_tick(&mut self, now: Ts) {
+        if let Some(late) = self.aps.checked(now) {
+            tracing::info!("the wall clock jumped ahead by about {late} s: APs not heard from since are given their time from now");
+        }
         self.aps.tz = self.site_tz();
         self.aps.prune(now);
-        let seen: Vec<(Mac, Option<String>, Ts)> = {
+        // `forgetting`: APs whose forget waits for their next inform (see `adopt::FORGET_TIMEOUT`),
+        // which a silent one is not given: neither offline nor back while it lasts.
+        let (seen, forgetting) = {
             let l = self.live.read().unwrap();
-            let mut v: Vec<_> = l.devices.iter().map(|(m, d)| (*m, d.snapshot.ap.hostname.clone(), d.last_seen)).collect();
+            let mut v: Vec<(Mac, Option<String>, Ts)> = l.devices.iter().map(|(m, d)| (*m, d.snapshot.ap.hostname.clone(), d.last_seen)).collect();
             for (m, k) in &l.known_devices {
                 if !l.devices.contains_key(m) {
                     v.push((*m, k.hostname.clone(), k.last_seen));
                 }
             }
-            v
+            (v, l.adoption.forgetting.keys().copied().collect::<HashSet<Mac>>())
         };
         // APs neither reporting nor remembered (forgotten, replaced): their offline alert closes.
         let known: HashSet<Mac> = seen.iter().map(|(m, _, _)| *m).collect();
@@ -742,11 +817,16 @@ impl Watcher {
         }
         // Those without an open alert too (one past the day's limit): it would never come back to clear them.
         self.aps.down.retain(|m, _| known.contains(m));
-        for (mac, name, last_seen) in seen {
+        for (mac, name, last_seen) in seen.into_iter().filter(|(m, _, _)| !forgetting.contains(m)) {
             let name = name.unwrap_or_else(|| mac.to_string());
             let status = |key: Key, severity: Severity, title: String, message: String| Alert::for_device(key, Category::ApStatus, severity, mac, title, message).tagged(format!("ap-status:{mac}"));
             match self.aps.check(now, mac, last_seen) {
                 Some(ApChange::Offline { last_seen }) => {
+                    // A drop that lasted past the day's limit: its "keeps dropping off" gives way.
+                    let k = (Key::ApOffline, Entity::Ap(mac));
+                    if self.book.open.get(&k).is_some_and(|a| a.severity == FLAPPING) {
+                        self.book.resolve(now, &k, || format!("Still offline after {}: reported on its own.", human(now - last_seen)));
+                    }
                     let message = format!("No contact for {} (last seen {}).", human(now - last_seen), time_of_day(self.aps.tz.as_deref(), last_seen));
                     self.book.open(now, status(Key::ApOffline, Severity::High, format!("{name} is offline"), message));
                 }
@@ -855,15 +935,17 @@ pub fn last_contacts(live: &crate::engine::Live) -> HashMap<Mac, Ts> {
 /// `restored` is [`last_contacts`].
 /// It keeps the engine's time (see [`crate::shadow::Clock`]): in shadow mode a
 /// lagging capture's, and while a capture is replayed it checks no AP's status
-/// or health, whose stored figures are then of the capture's time; it makes
+/// or health, whose stored figures are then of the capture's time (nor takes
+/// the first status check after it for a jump of the clock); it makes
 /// no alert of an event that is history, not news (`Clock::is_news`, by the
 /// event's own time). An event's alert carries the event's own time.
 pub fn spawn(store: Arc<Store>, writer: Writer, live: SharedLive, tx: broadcast::Sender<LiveMsg>, mut events: mpsc::Receiver<Event>, engine_clock: Arc<crate::shadow::Clock>, restored: HashMap<Mac, Ts>) {
     tokio::spawn(async move {
         let now = || engine_clock.now().unwrap_or_else(clock::now_ts);
         let mut w = Watcher::start(store, writer, live, tx, now(), &restored).await;
-        // Give APs a chance to report after a restart before judging them.
-        let mut status = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(90), Duration::from_secs(30));
+        // Taken after the start's reads, which the first check's period does not include.
+        w.aps.first_check_after(now());
+        let mut status = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(FIRST_CHECK as u64), Duration::from_secs(STATUS_EVERY as u64));
         let mut health = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(120), Duration::from_secs(60));
         loop {
             // Events wait in the channel while a check runs.
@@ -872,7 +954,7 @@ pub fn spawn(store: Arc<Store>, writer: Writer, live: SharedLive, tx: broadcast:
                     Some(e) => if engine_clock.is_news(e.ts) { w.event(e.ts, &e) },
                     None => return,
                 },
-                _ = status.tick() => if let Some(now) = engine_clock.now() { w.status_tick(now) },
+                _ = status.tick() => w.status(engine_clock.now()),
                 _ = health.tick() => if let Some(now) = engine_clock.now() { w.health_tick(now).await },
             }
         }
@@ -983,6 +1065,26 @@ mod tests {
         // The next day it is reported again.
         w.check(4100, ap, 4099);
         assert!(matches!(w.check(1000 + 90_000, ap, 1000 + 90_000 - 300), Some(ApChange::Offline { .. })));
+    }
+
+    #[test]
+    fn a_drop_past_the_days_limit_is_reported_once_it_lasts_an_hour() {
+        let mut w = ApWatch::default();
+        let ap: Mac = "02:00:00:00:00:01".parse().unwrap();
+        for t in [1000, 2000] {
+            w.check(t, ap, t - 300);
+            w.check(t + 100, ap, t + 99);
+        }
+        // A short third drop: summarised, never reported on its own.
+        assert_eq!(w.check(3000, ap, 2700), Some(ApChange::Flapping { times: 3 }));
+        assert_eq!(w.check(3600, ap, 2700), None);
+        assert_eq!(w.check(3700, ap, 3699), Some(ApChange::Online { down_for: 1000, alerted: false }));
+        // A fourth that lasts: silent at first, offline an hour after its last contact, once.
+        assert_eq!(w.check(4100, ap, 3800), None);
+        assert_eq!(w.check(3800 + LASTING - 30, ap, 3800), None);
+        assert_eq!(w.check(3800 + LASTING, ap, 3800), Some(ApChange::Offline { last_seen: 3800 }));
+        assert_eq!(w.check(3800 + LASTING + 30, ap, 3800), None);
+        assert_eq!(w.check(9000, ap, 8999), Some(ApChange::Online { down_for: 9000 - 3800, alerted: true }));
     }
 
     #[test]
@@ -1101,6 +1203,13 @@ mod tests {
         (Watcher::new(t.store, t.writer, Default::default(), tx), rx, t.dir)
     }
 
+    /// Checks the AP status every [`STATUS_EVERY`] from `from` to `to`, as the watcher does.
+    fn checks(w: &mut Watcher, from: Ts, to: Ts) {
+        for now in (from..=to).step_by(STATUS_EVERY as usize) {
+            w.status_tick(now);
+        }
+    }
+
     /// What live subscribers were told: (action, alert key).
     fn told(rx: &mut broadcast::Receiver<LiveMsg>) -> Vec<(&'static str, &'static str)> {
         let mut out = Vec::new();
@@ -1169,12 +1278,78 @@ mod tests {
         // The third drop is summarised, as without the restart.
         let mut again = restart(2700).await;
         assert_eq!(again.aps.check(3000, ap, 2700), Some(ApChange::Flapping { times: 3 }));
+        // Had it lasted, it would have been reported an hour after the restart (here also its last contact).
+        let mut lasting = restart(2700).await;
+        lasting.aps.check(3000, ap, 2700);
+        assert_eq!(lasting.aps.check(2700 + LASTING, ap, 2700), Some(ApChange::Offline { last_seen: 2700 }));
         again.book.raise(3000, offline(FLAPPING).resolved(3100));
         flushed(&w.book.writer);
         // The fourth is not reported, even after another restart.
         assert_eq!(restart(3700).await.aps.check(4000, ap, 3700), None);
         // A day after the first two, a drop is reported again.
         assert!(matches!(restart(90_700).await.aps.check(91_000, ap, 90_700), Some(ApChange::Offline { .. })));
+    }
+
+    #[tokio::test]
+    async fn after_a_restart_a_lasting_drop_counts_once() {
+        let (mut w, _rx, _dir) = watcher();
+        let ap: Mac = "02:00:00:00:00:01".parse().unwrap();
+        let offline = |severity| Alert::for_device(Key::ApOffline, Category::ApStatus, severity, ap, "t".into(), "m".into());
+        // Two drops reported; the third summarised, and reported an hour on in its place; the AP back at 7000.
+        w.book.raise(1000, offline(Severity::High).resolved(1060));
+        w.book.raise(2000, offline(Severity::High).resolved(2100));
+        w.book.raise(3000, offline(FLAPPING).resolved(6600));
+        w.book.raise(6600, offline(Severity::High).resolved(7000));
+        flushed(&w.book.writer);
+        let live: SharedLive = Default::default();
+        live.write().unwrap().known_devices.insert(ap, crate::engine::KnownDevice { last_seen: 86_450, ..Default::default() });
+        let mut again = Watcher::start(w.store.clone(), w.book.writer.clone(), live, broadcast::channel(4).0, 86_400, &HashMap::new()).await;
+        assert_eq!(again.aps.drops[&ap], [1000, 2000, 3000]);
+        // The next day, within a day of the first: summarised with the three drops and this one.
+        checks(&mut again, 86_400 + FIRST_CHECK, 86_700);
+        let a = &again.book.open[&(Key::ApOffline, Entity::Ap(ap))];
+        assert_eq!((a.severity, a.message.as_str()), (FLAPPING, "Offline 4 times in the last day; further drops today are not reported separately."));
+    }
+
+    #[tokio::test]
+    async fn after_a_restart_a_drop_after_a_summarised_one_counts_on_its_own() {
+        let (mut w, _rx, _dir) = watcher();
+        let (a, b): (Mac, Mac) = ("02:00:00:00:00:01".parse().unwrap(), "02:00:00:00:00:02".parse().unwrap());
+        let offline = |ap, severity| Alert::for_device(Key::ApOffline, Category::ApStatus, severity, ap, "t".into(), "m".into());
+        for ap in [a, b] {
+            w.book.raise(1000, offline(ap, Severity::High).resolved(1060));
+            w.book.raise(2000, offline(ap, Severity::High).resolved(2100));
+        }
+        // The third drop summarised, the AP back at 3500; a fourth that lasted, reported at 8000.
+        w.book.raise(3000, offline(a, FLAPPING).resolved(3500));
+        w.book.raise(8000, offline(a, Severity::High));
+        // The same, but the clock stepped back between the two: the summary resolved after the fourth was reported.
+        w.book.raise(3000, offline(b, FLAPPING).resolved(9000));
+        w.book.raise(8000, offline(b, Severity::High).resolved(9500));
+        flushed(&w.book.writer);
+        let again = Watcher::start(w.store.clone(), w.book.writer.clone(), Default::default(), broadcast::channel(4).0, 10_000, &HashMap::new()).await;
+        for ap in [a, b] {
+            assert_eq!(again.aps.drops[&ap], [1000, 2000, 3000, 8000], "{ap}");
+            assert_eq!(again.aps.sent[&ap], [1000, 2000, 8000], "{ap}");
+        }
+    }
+
+    #[tokio::test]
+    async fn after_a_restart_a_day_old_summary_still_takes_its_lasting_drop() {
+        let (mut w, _rx, _dir) = watcher();
+        let ap: Mac = "02:00:00:00:00:01".parse().unwrap();
+        let offline = |severity| Alert::for_device(Key::ApOffline, Category::ApStatus, severity, ap, "t".into(), "m".into());
+        // The third drop summarised at 3000 and reported an hour on in its place.
+        w.book.raise(1000, offline(Severity::High).resolved(1060));
+        w.book.raise(2000, offline(Severity::High).resolved(2100));
+        w.book.raise(3000, offline(FLAPPING).resolved(6600));
+        w.book.raise(6600, offline(Severity::High).resolved(7000));
+        flushed(&w.book.writer);
+        // A day after the summary, but not yet after its report: the drop is over a day old, and no other drop is counted.
+        let again = Watcher::start(w.store.clone(), w.book.writer.clone(), Default::default(), broadcast::channel(4).0, 3000 + 86_400 + 600, &HashMap::new()).await;
+        assert_eq!(again.aps.drops.get(&ap), None);
+        assert_eq!(again.aps.sent[&ap], [6600]);
+        assert_eq!(again.aps.flapping_day.get(&ap), None);
     }
 
     #[tokio::test]
@@ -1202,12 +1377,11 @@ mod tests {
         let live: SharedLive = Default::default();
         let known = crate::engine::KnownDevice { last_seen: 1000, ..Default::default() };
         live.write().unwrap().known_devices.insert(ap, known);
-        // apctl was away for an hour: the first check, 90 s in, does not call it offline yet,
+        // apctl was away for an hour: the checks from 90 s in do not call it offline yet,
         // nor 4 minutes in, while the engine still lists it as online.
         let restored = last_contacts(&live.read().unwrap());
         let mut again = Watcher::start(w.store.clone(), w.book.writer.clone(), live, w.book.tx.clone(), 4600, &restored).await;
-        again.status_tick(4690);
-        again.status_tick(4600 + OFFLINE_AFTER);
+        checks(&mut again, 4690, 4600 + UNHEARD_AFTER - STATUS_EVERY);
         assert!(told(&mut rx).is_empty());
         // Still silent when the engine lists it offline: offline, since its real last contact.
         again.status_tick(4600 + UNHEARD_AFTER);
@@ -1291,6 +1465,107 @@ mod tests {
         assert!(w.aps.down.is_empty());
         w.status_tick(now + 86400);
         assert!(w.aps.sent.is_empty() && w.aps.flapping_day.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_ap_being_forgotten_is_not_reported_offline() {
+        let (mut w, mut rx, _dir) = watcher();
+        let ap: Mac = "02:00:00:00:00:01".parse().unwrap();
+        w.live.write().unwrap().known_devices.insert(ap, crate::engine::KnownDevice { last_seen: 1000, ..Default::default() });
+        // Forget pressed a minute after its last inform; it stays silent until the forget is finished.
+        w.live.write().unwrap().adoption.forgetting.insert(ap, 1060);
+        checks(&mut w, 1030, 1060 + crate::adopt::FORGET_TIMEOUT);
+        assert!(told(&mut rx).is_empty() && w.aps.down.is_empty());
+        // Out of the list again: judged as any other AP.
+        w.live.write().unwrap().adoption.forgetting.clear();
+        w.status_tick(1060 + crate::adopt::FORGET_TIMEOUT + STATUS_EVERY);
+        assert_eq!(told(&mut rx), [("raised", "ap_offline")]);
+    }
+
+    #[tokio::test]
+    async fn a_lasting_drop_past_the_limit_takes_the_place_of_its_keeps_dropping_off() {
+        let (mut w, mut rx, _dir) = watcher();
+        let ap: Mac = "02:00:00:00:00:01".parse().unwrap();
+        let k = (Key::ApOffline, Entity::Ap(ap));
+        w.live.write().unwrap().known_devices.insert(ap, crate::engine::KnownDevice { last_seen: 1000, ..Default::default() });
+        // Two offline alerts sent today: this drop is summarised.
+        let now = 1000 + OFFLINE_AFTER;
+        w.aps.sent.insert(ap, vec![now - 600, now - 300]);
+        w.status_tick(now);
+        assert_eq!(told(&mut rx), [("raised", "ap_offline")]);
+        assert_eq!(w.book.open[&k].severity, FLAPPING);
+        // An hour on: the summary is closed, and the AP is reported offline.
+        checks(&mut w, now + STATUS_EVERY, 1000 + LASTING);
+        assert_eq!(told(&mut rx), [("resolved", "ap_offline"), ("raised", "ap_offline")]);
+        assert_eq!((w.book.open[&k].severity, w.book.open[&k].title.as_str()), (Severity::High, "02:00:00:00:00:01 is offline"));
+        w.status_tick(1000 + LASTING + 30);
+        assert!(told(&mut rx).is_empty(), "once");
+        // A restart remembers that it was reported.
+        flushed(&w.book.writer);
+        let restored = last_contacts(&w.live.read().unwrap());
+        let mut again = Watcher::start(w.store.clone(), w.book.writer.clone(), w.live.clone(), w.book.tx.clone(), 1000 + LASTING + 60, &restored).await;
+        for now in [1000 + LASTING + 150, 1000 + 3 * LASTING] {
+            again.status_tick(now);
+        }
+        assert!(told(&mut rx).is_empty());
+        assert_eq!(again.book.open[&k].severity, Severity::High);
+    }
+
+    #[tokio::test]
+    async fn a_jump_of_the_clock_between_checks_counts_as_a_restart() {
+        let (mut w, mut rx, _dir) = watcher();
+        let (quiet, back): (Mac, Mac) = ("02:00:00:00:00:01".parse().unwrap(), "02:00:00:00:00:02".parse().unwrap());
+        for ap in [quiet, back] {
+            w.live.write().unwrap().known_devices.insert(ap, crate::engine::KnownDevice { last_seen: 1000, ..Default::default() });
+        }
+        checks(&mut w, 1030, 1150);
+        // The host slept for ten minutes: neither AP is offline at the first check after it.
+        w.status_tick(1750);
+        assert!(told(&mut rx).is_empty() && w.aps.down.is_empty());
+        assert_eq!(w.aps.started, 1750);
+        // One reports again; the other stays silent, and is offline when the engine would list it so.
+        for now in (1780..=1750 + UNHEARD_AFTER - STATUS_EVERY).step_by(STATUS_EVERY as usize) {
+            w.live.write().unwrap().known_devices.get_mut(&back).unwrap().last_seen = now - 10;
+            w.status_tick(now);
+        }
+        assert!(told(&mut rx).is_empty());
+        w.status_tick(1750 + UNHEARD_AFTER);
+        assert_eq!(told(&mut rx), [("raised", "ap_offline")]);
+        assert!(w.book.open.contains_key(&(Key::ApOffline, Entity::Ap(quiet))));
+        // A check a few seconds late is no jump.
+        w.status_tick(1750 + UNHEARD_AFTER + STATUS_EVERY + JUMP);
+        assert_eq!(w.aps.started, 1750);
+    }
+
+    #[tokio::test]
+    async fn a_jump_of_the_clock_before_the_first_check_counts_as_a_restart() {
+        let (w, mut rx, _dir) = watcher();
+        let ap: Mac = "02:00:00:00:00:01".parse().unwrap();
+        let live: SharedLive = Default::default();
+        live.write().unwrap().known_devices.insert(ap, crate::engine::KnownDevice { last_seen: 990, ..Default::default() });
+        let none = HashMap::new();
+        // As `spawn` starts it.
+        let start = async || {
+            let mut w = Watcher::start(w.store.clone(), w.book.writer.clone(), live.clone(), w.book.tx.clone(), 1000, &none).await;
+            w.aps.first_check_after(1000);
+            w
+        };
+        // The first check on time is no jump.
+        let mut on_time = start().await;
+        on_time.status(Some(1000 + FIRST_CHECK));
+        assert_eq!(on_time.aps.started, 1000);
+        // The clock stepped ten minutes ahead before the first check: the AP is given its time from the step.
+        let mut stepped = start().await;
+        stepped.status(Some(1000 + FIRST_CHECK + 600));
+        assert_eq!(stepped.aps.started, 1000 + FIRST_CHECK + 600);
+        assert!(told(&mut rx).is_empty() && stepped.aps.down.is_empty());
+        // A capture replayed for ten minutes from the start: no check meanwhile, and the first after it is no jump.
+        let mut replayed = start().await;
+        for _ in 0..20 {
+            replayed.status(None);
+        }
+        replayed.status(Some(1000 + FIRST_CHECK + 600));
+        assert_eq!(replayed.aps.started, 1000);
     }
 
     #[tokio::test]
