@@ -92,7 +92,7 @@ export function Basics({
         <Row
           label="Password"
           hint={
-            wlan
+            wlan?.has_passphrase
               ? "leave empty to keep it"
               : // WPA3 alone takes longer passwords; WPA2 (also in transition) stops at 63.
                 `8 to ${f.protection === "wpa3" ? 255 : 63} characters`
@@ -100,7 +100,7 @@ export function Basics({
         >
           <TextInput
             autoComplete="off"
-            placeholder={wlan?.has_passphrase ? "unchanged" : ""}
+            placeholder={wlan?.has_passphrase ? "unchanged" : "required"}
             value={password}
             onChange={setPassword}
           />

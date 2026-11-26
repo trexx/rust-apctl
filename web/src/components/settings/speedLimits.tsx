@@ -17,6 +17,12 @@ const mbpsField = (k: number | undefined) =>
 const kbps = (v: string) =>
   v.trim() === "" ? -1 : Math.round(Number(v) * 1000);
 
+/** A limit the server refuses: it takes 2 to 100000 kbps, or none (-1). */
+const outOfRange = (v: string) => {
+  const k = kbps(v);
+  return k !== -1 && !(k >= 2 && k <= 100_000);
+};
+
 function SpeedLimitEditor({
   group,
   onClose,
@@ -42,6 +48,9 @@ function SpeedLimitEditor({
     patch.qos_rate_max_down = kbps(form.down);
   if (kbps(form.up) !== kbps(original.up))
     patch.qos_rate_max_up = kbps(form.up);
+  // Only what is sent: a stored limit unchanged is not.
+  const refused = (k: "down" | "up") =>
+    kbps(form[k]) !== kbps(original[k]) && outOfRange(form[k]);
   const rate = (k: "down" | "up", label: string) => (
     <Row label={label} hint="Mbps per client; empty for no limit">
       <TextInput
@@ -57,13 +66,24 @@ function SpeedLimitEditor({
           setUnreadable((u) => ({ ...u, [k]: bad }));
         }}
       />
+      {refused(k) && (
+        <span className="error small">
+          0.002 to 100 Mbps, or empty for none
+        </span>
+      )}
     </Row>
   );
   return (
     <EditorShell
       target={{ kind: "usergroup", id: group?.id ?? null }}
       patch={patch}
-      invalid={!form.name.trim() || unreadable.down || unreadable.up}
+      invalid={
+        !form.name.trim() ||
+        unreadable.down ||
+        unreadable.up ||
+        refused("down") ||
+        refused("up")
+      }
       onClose={onClose}
     >
       <Row label="Name">

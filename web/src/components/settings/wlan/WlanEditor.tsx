@@ -7,6 +7,7 @@ import {
   badName,
   badRekey,
   hiddenFields,
+  needsPassword,
   takesPassword,
   wlanForm,
 } from "./form";
@@ -88,7 +89,11 @@ export function WlanEditor({
     <EditorShell
       target={{ kind: "wlan", id: wlan?.id ?? null }}
       patch={patch}
-      invalid={badName(w, !wlan) || badRekey(w)}
+      invalid={
+        badName(w, !wlan) ||
+        badRekey(w) ||
+        needsPassword(form.protection, wlan, password)
+      }
       onClose={onClose}
     >
       <Basics

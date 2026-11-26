@@ -130,6 +130,16 @@ export interface WlanSection {
 export const takesPassword = (p: Protection, wlan: WlanSettings | null) =>
   p === null ? wlan?.psk === true : p !== "open";
 
+/**
+ * A password needed and not typed: the SSID takes one and has none stored
+ * (a new one, or one switched from open), which the server refuses.
+ */
+export const needsPassword = (
+  p: Protection,
+  wlan: WlanSettings | null,
+  password: string,
+) => takesPassword(p, wlan) && !password && !wlan?.has_passphrase;
+
 export const PROTECTION: Option<NonNullable<Protection>>[] = [
   ["wpa2_wpa3", "WPA2/WPA3 Personal"],
   ["wpa2", "WPA2 Personal"],
