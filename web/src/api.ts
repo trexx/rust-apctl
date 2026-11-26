@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { hashKey, keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
+import { hashKey, keepPreviousData, replaceEqualDeep, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { QueryKey } from "@tanstack/react-query";
 import { canonicalMac } from "./format";
 
@@ -743,8 +743,12 @@ const onlySpanDiffers = (a: QueryKey, b: QueryKey) => hashKey([a[0], ...a.slice(
 /**
  * A query over a time span, keyed `family(span, ...choices)`: refreshes while the span is live, and keeps the old data on screen
  * (`isPlaceholderData`) while another span loads. Another choice (a band, an AP) shows as loading instead, unless `keepAcrossChoices`,
- * for a caller that dims the old data while it shows it. The server keeps a view's answer for a window longer than 8 days for 5 minutes,
- * so such a window is asked again only that often, unless the view is `unmemoised`. `C`: the family's choices, after the span.
+ * for a caller that dims the old data while it shows it. It refreshes every minute, and every 5 minutes where an answer changes only
+ * that often: a view of the metric tables (`metrics`) over a window longer than 6 h, which it reads from the roll-ups, written every
+ * 5 minutes; and any view over a window longer than 8 days, whose read of the hourly tier the server reuses for 5 minutes, unless the
+ * view is `unmemoised` (it reads rows that change at any time). A view that also shows the present (`present`: who is connected now,
+ * the settings) keeps refreshing on a settled window, every 5 minutes, for its present parts alone, and goes stale there as on any
+ * other. `C`: the family's choices, after the span.
  */
 function useSpanQuery<T, C extends unknown[] = []>(
   family: (span: TimeSpan, ...choices: C) => QueryKey,
@@ -752,34 +756,37 @@ function useSpanQuery<T, C extends unknown[] = []>(
   choices: C,
   path: string,
   extra: Record<string, string | number | undefined> = {},
-  opts: { keepAcrossChoices?: boolean; unmemoised?: boolean } = {},
+  opts: { keepAcrossChoices?: boolean; metrics?: boolean; present?: boolean; unmemoised?: boolean; structuralSharing?: (prev: unknown, next: unknown) => unknown } = {},
 ) {
   const key = family(span, ...choices);
+  const len = spanLength(span);
+  const poll = (opts.metrics && len > 6 * 3600) || (!opts.unmemoised && len > 8 * 86400) ? 300_000 : 60_000;
   return useQuery<T>({
     queryKey: key,
     queryFn: getting<T>(`${path}${qs({ ...spanParams(span), ...extra })}`),
-    refetchInterval: () => refreshFor(span, !opts.unmemoised && spanLength(span) > 8 * 86400 ? 300_000 : 60_000),
-    ...freshFor(span),
+    refetchInterval: () => (opts.present && settled(span) ? 300_000 : refreshFor(span, poll)),
+    ...(opts.present ? {} : freshFor(span)),
     placeholderData: (prev, prevQuery) => (prevQuery && (opts.keepAcrossChoices || onlySpanDiffers(prevQuery.queryKey, key)) ? prev : undefined),
+    ...(opts.structuralSharing && { structuralSharing: opts.structuralSharing }),
   });
 }
 
 export const useSiteActivity = (span: TimeSpan, band: string) =>
-  useSpanQuery<SiteActivity, [string]>(keys.siteActivity, span, [band], "/api/site/activity", { band: bandParam(band) });
+  useSpanQuery<SiteActivity, [string]>(keys.siteActivity, span, [band], "/api/site/activity", { band: bandParam(band) }, { metrics: true });
 
 /** One radio's client activity alone (`parts=activity`), with its packet rates and dropped share: the server skips the airtime, which its radio's own series chart. */
 export const useRadioActivity = (span: TimeSpan, band: string, mac: Mac) =>
-  useSpanQuery<{ activity: Activity & { tx_pps: number[]; rx_pps: number[]; tx_dropped_pct: (number | null)[] } }, [string, Mac]>(keys.radioActivity, span, [band, mac], "/api/site/activity", { band: bandParam(band), mac, parts: "activity" });
+  useSpanQuery<{ activity: Activity & { tx_pps: number[]; rx_pps: number[]; tx_dropped_pct: (number | null)[] } }, [string, Mac]>(keys.radioActivity, span, [band, mac], "/api/site/activity", { band: bandParam(band), mac, parts: "activity" }, { metrics: true });
 
-/** The busiest APs and clients by traffic: the server lists 15 clients site-wide, 10 on an AP's page (`mac`). */
+/** The busiest APs and clients by traffic: the server lists 15 clients site-wide, 10 on an AP's page (`mac`); whether each is connected now. */
 export const useSiteTop = (span: TimeSpan, mac?: Mac) =>
-  useSpanQuery<{ aps: TopEntry[]; clients: TopEntry[] }, [Mac | undefined]>(keys.siteTop, span, [mac], "/api/site/top", { mac });
+  useSpanQuery<{ aps: TopEntry[]; clients: TopEntry[] }, [Mac | undefined]>(keys.siteTop, span, [mac], "/api/site/top", { mac }, { metrics: true, present: true });
 
 export const useConnectivity = (span: TimeSpan) => useSpanQuery<{ bands: Record<string, Connectivity> }>(keys.connectivity, span, [], "/api/site/connectivity");
 
-export const useRetries = (span: TimeSpan) => useSpanQuery<RadioRetries[]>(keys.retries, span, [], "/api/site/retries");
+export const useRetries = (span: TimeSpan) => useSpanQuery<RadioRetries[]>(keys.retries, span, [], "/api/site/retries", {}, { metrics: true });
 
-export const useDensity = (span: TimeSpan) => useSpanQuery<{ aps: DensityAp[] }>(keys.density, span, [], "/api/site/density");
+export const useDensity = (span: TimeSpan) => useSpanQuery<{ aps: DensityAp[] }>(keys.density, span, [], "/api/site/density", {}, { metrics: true });
 
 /** Milliseconds each stage of joining took. */
 export interface Timings {
@@ -888,6 +895,59 @@ export interface Wlan {
   series: { ts: number[]; clients: number[]; download_bps: number[]; upload_bps: number[] };
 }
 
+/**
+ * Each row's `id`, numbered among the rows of that id from the list's oldest end (`id#0` is the oldest), so that two rows of one id
+ * keep their numbers when newer rows are put in front of them.
+ */
+function occurrenceIds<T>(rows: readonly T[], id: (row: T) => string): string[] {
+  const seen = new Map<string, number>();
+  const out = new Array<string>(rows.length);
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const k = id(rows[i]!);
+    const n = seen.get(k) ?? 0;
+    seen.set(k, n + 1);
+    out[i] = `${k}#${n}`;
+  }
+  return out;
+}
+
+/**
+ * `next` with each row that equals the previous row of the same `id` (and the same place among that id's rows, `occurrenceIds`)
+ * replaced by that row, and `prev` itself when no row changed or moved. React Query's own sharing compares a list by index, so a
+ * newest-first list that gains a row would keep none of its rows.
+ */
+function shareRows<T>(prev: readonly T[] | undefined, next: readonly T[], id: (row: T) => string): readonly T[] {
+  if (!prev) return next;
+  const prevIds = occurrenceIds(prev, id);
+  const nextIds = occurrenceIds(next, id);
+  const old = new Map(prev.map((r, i) => [prevIds[i]!, r]));
+  const rows = next.map((r, i) => {
+    const o = old.get(nextIds[i]!);
+    return o === undefined ? r : replaceEqualDeep(o, r);
+  });
+  return rows.length === prev.length && rows.every((r, i) => r === prev[i]) ? prev : rows;
+}
+
+/** A `structuralSharing` for an answer whose lists named in `rows` keep their rows by id (`shareRows`); the rest is shared as React Query does. */
+function sharingRows<T extends object>(rows: { [K in keyof T]?: T[K] extends readonly (infer R)[] ? (row: R) => string : never }) {
+  return (prev: unknown, next: unknown): unknown => {
+    const p = prev as T | undefined;
+    const n = next as T;
+    const out = { ...n };
+    let same = p !== undefined && Object.keys(p).length === Object.keys(n).length;
+    for (const k of Object.keys(n) as (keyof T)[]) {
+      const id = rows[k] as ((row: unknown) => string) | undefined;
+      out[k] = (id ? shareRows(p?.[k] as unknown[] | undefined, n[k] as unknown[], id) : replaceEqualDeep(p?.[k], n[k])) as T[keyof T];
+      same &&= out[k] === p?.[k];
+    }
+    return same ? p : out;
+  };
+}
+
+/** What identifies an attempt, and a roam, in a list of them. */
+const attemptKey = (a: ConnAttempt) => `${a.ts}-${a.client}-${a.ap}`;
+const roamKey = (r: Roam) => `${r.ts}-${r.client}-${r.from.ap}-${r.to.ap}`;
+
 /** What `useConnections` returns. */
 export type Connections = { attempts: ConnAttempt[]; roams: Roam[]; ap_names: Record<string, string>; client_names: Record<string, string> };
 
@@ -902,12 +962,12 @@ export const useConnections = (span: TimeSpan, opts: { client?: Mac; failed?: bo
     [opts],
     "/api/connections",
     { client: opts.client, failed: opts.failed ? "true" : undefined, limit: opts.limit, roams: opts.roams === false ? "false" : undefined },
-    { keepAcrossChoices: true, unmemoised: true },
+    { keepAcrossChoices: true, unmemoised: true, structuralSharing: sharingRows<Connections>({ attempts: attemptKey, roams: roamKey }) },
   );
 
-export const useRoaming = (span: TimeSpan) => useSpanQuery<Roaming>(keys.roaming, span, [], "/api/roaming");
+export const useRoaming = (span: TimeSpan) => useSpanQuery<Roaming>(keys.roaming, span, [], "/api/roaming", {}, { structuralSharing: sharingRows<Roaming>({ roams: roamKey }) });
 
-export const useWlans = (span: TimeSpan) => useSpanQuery<{ wlans: Wlan[] }>(keys.wlans, span, [], "/api/wlans");
+export const useWlans = (span: TimeSpan) => useSpanQuery<{ wlans: Wlan[] }>(keys.wlans, span, [], "/api/wlans", {}, { metrics: true, present: true });
 
 export interface BackupSettings {
   enabled: boolean;
@@ -1020,10 +1080,10 @@ export const upgradeFirmwareUrl = (mac: Mac, url: string) => send<{ queued: numb
 export const cancelFirmware = () => send<{ cancelled: number }>("POST", "/api/firmware/cancel", {});
 export const resumeFirmware = () => send<{ resumed: boolean }>("POST", "/api/firmware/resume", {});
 
-export const useMulticast = (span: TimeSpan, mac?: Mac) => useSpanQuery<SiteMulticast, [Mac | undefined]>(keys.multicast, span, [mac], "/api/site/multicast", { mac });
+export const useMulticast = (span: TimeSpan, mac?: Mac) => useSpanQuery<SiteMulticast, [Mac | undefined]>(keys.multicast, span, [mac], "/api/site/multicast", { mac }, { metrics: true, present: true });
 
 // The RF views cover the last `range` seconds.
-export const useRadios = (range: number) => useSpanQuery<RadioOverview[]>(keys.rfRadios, { last: range }, [], "/api/rf/radios");
+export const useRadios = (range: number) => useSpanQuery<RadioOverview[]>(keys.rfRadios, { last: range }, [], "/api/rf/radios", {}, { metrics: true });
 
 export const useNeighbors = (range: number, band: string) =>
   useSpanQuery<{ neighbors: Neighbor[] }, [string]>(keys.rfNeighbors, { last: range }, [band], "/api/rf/neighbors", { band: bandParam(band), neighbors_only: "true" }, { unmemoised: true });
@@ -1084,8 +1144,11 @@ export function useDeviceNamesQuery() {
   return useQuery({
     queryKey: keys.deviceNames(),
     // Through the devices query, so that a page showing both (the overview, at mount) makes one request; always
-    // a new one, unless that query's is under way, since a name may have changed since it was cached.
+    // a new one, unless that query's is under way, since a name may have changed since it was cached. The inner
+    // fetch's retries are the only ones (the client's default): this query retrying too would repeat them, and
+    // turning them off there would write `retry: false` onto the shared devices query.
     queryFn: async () => deviceNames(await qc.fetchQuery({ queryKey: keys.devices(), queryFn: fetchDevices, staleTime: 0 })),
+    retry: false,
     refetchInterval: 300_000,
   });
 }
@@ -1165,7 +1228,10 @@ function mergeNewest<T extends { id: number; ts: number }>(prev: T[], add: T[], 
 /**
  * A newest-first list whose rows have rising ids (events, log lines). A refetch with something
  * cached asks only for the rows stored after its newest, and keeps the `limit` newest; the
- * previous list stays up (`isPlaceholderData`) while another filter's loads.
+ * previous list stays up (`isPlaceholderData`) while another filter's loads. The rows kept are
+ * the previous objects, so a memoised row re-renders only when it is new: React Query's own
+ * sharing, by index, would copy every row once one is prepended, so rows are shared by id
+ * (`shareRows`), which also keeps the unchanged rows of a whole refetch (after a reconnect).
  */
 function useNewestList<T extends { id: number; ts: number }>(queryKey: QueryKey, path: string, filter: Record<string, string | number | undefined> & { limit: number }) {
   const qc = useQueryClient();
@@ -1182,6 +1248,7 @@ function useNewestList<T extends { id: number; ts: number }>(queryKey: QueryKey,
       return get<T[]>(`${path}${qs(filter)}`, signal);
     },
     placeholderData: keepPreviousData,
+    structuralSharing: (p, n) => (n === p ? p : shareRows(p as T[] | undefined, n as T[], (r) => String(r.id))),
   });
 }
 
@@ -1192,9 +1259,13 @@ export const useLogs = (filter: LogFilter) => useNewestList<LogLine>(keys.logs(f
 /** A filter's MAC against a message's (canonical), as the server compares them: it reads the filter in any form it accepts. */
 const sameMac = (filter: Mac | undefined, mac: Mac | null) => !filter || canonicalMac(filter) === mac;
 
-/** Whether a list fetched with `f` would show the event, filtered as the server does: MACs exactly, kinds by comma-separated prefixes. */
+/**
+ * Whether a list fetched with `f` would show the event, filtered as the server does: MACs exactly, kinds by comma-separated prefixes.
+ * Several renames at once are announced as one `client_renamed` of no client (engine.rs `set_aliases`): any list may show them.
+ */
 function eventMatches(f: EventFilter, e: { kind: string; device_mac: Mac | null; client_mac: Mac | null }): boolean {
-  if (!sameMac(f.device, e.device_mac) || !sameMac(f.client, e.client_mac)) return false;
+  const anyone = e.kind === "client_renamed" && !e.client_mac;
+  if (!anyone && (!sameMac(f.device, e.device_mac) || !sameMac(f.client, e.client_mac))) return false;
   const kinds = (f.kind ?? "").split(",").map((k) => k.trim().toLowerCase()).filter(Boolean);
   return kinds.length === 0 || kinds.some((k) => e.kind.toLowerCase().startsWith(k));
 }
@@ -1245,14 +1316,15 @@ const ADOPTION_EVENTS = new Set(["ap_pending", "ap_adopting", "ap_adopted", "ap_
 /** Event kinds that may change an AP's name, or which APs there are. */
 const NAME_EVENTS = new Set(["ap_seen", "ap_adopted", "ap_forgotten", "config_applied", "settings_changed", "settings_imported"]);
 
-/** Event kinds that change the channel plan and the RF views. */
-const RF_EVENTS = new Set(["ap_scan_done", "channel_plan", "radio_changed"]);
+/** Event kinds that change the channel plan and the RF views (a scan's end is told by `useChannelAi`, after `ap_scan_done`). */
+const RF_EVENTS = new Set(["channel_plan", "radio_changed"]);
 
 /**
- * How long after queuing a write the server has committed it: its writer commits a write within ~1.25 s (a batch at most 1 s
- * after its first write, checked every 250 ms). A stored row (an event, a log line, a dry-run result, an alert, a threat) is
- * announced when queued, and a request like marking the alerts read answers then: a refetch sooner can miss the change, and
- * nothing would fetch it again until the next message.
+ * How long after queuing a write the server has committed it: its writer commits a batch once the batch's first write is a second
+ * old (store.rs `BATCH`), so a write is in within about a second of being queued (sooner when it joins an older batch), later only
+ * behind a commit or maintenance already under way or a backlog of writes. A stored row (an event, a log line, a dry-run result, an alert, a threat) is announced
+ * when queued, and a request like marking the alerts read answers then: a refetch sooner can miss the change, and nothing would
+ * fetch it again until the next message.
  */
 export const STORED = 1500;
 
@@ -1263,32 +1335,58 @@ export interface Watchdog {
 }
 
 /**
+ * What a socket's watchdog makes of a check at `now` (wall-clock ms): the socket was last heard at `heard` and last checked at
+ * `checked`. Silence for longer than two of the server's pings is "dead"; but just after a pause (`woke`: the page shown again or
+ * back online, or a check that comes over 30 s after the one before) it is "wait": the frames queued during it are not heard yet.
+ */
+function verdict(now: number, heard: number, checked: number, woke: boolean): "alive" | "dead" | "wait" {
+  if (now - heard <= 75_000) return "alive";
+  return woke || now - checked > 30_000 ? "wait" : "dead";
+}
+
+/**
  * Watches an open socket of apctl's (the live one, a terminal) that a path which died without closing (a suspended laptop, a
  * NAT that forgot it, a frozen phone tab) leaves open but silent. The server sends `{"type":"ping"}` with each of its pings
  * (every 30 s, api.rs `PING`), so silence for longer than two of them means it is gone: `onDead` is called, once.
  *
  * Silence is measured on the wall clock (time asleep counts, which timers skip), checked every 15 s and as soon as the page
- * is shown again or back online: after a sleep a dead socket is noticed at once.
+ * is shown again or back online. After a pause (a sleep, a frozen tab) it is judged a second later, once the frames that
+ * arrived meanwhile have been let in: a healthy socket has a ping among them, a dead one is noticed then.
  */
 export function watchdog(onDead: () => void): Watchdog {
   let lastHeard = Date.now();
-  const check = () => {
+  let lastCheck = lastHeard;
+  let later: number | undefined;
+  const judge = () => {
+    later = undefined;
     if (Date.now() - lastHeard <= 75_000) return;
     stop();
     onDead();
   };
-  const shown = () => {
-    if (!document.hidden) check();
+  const check = (woke: boolean) => {
+    const now = Date.now();
+    const v = verdict(now, lastHeard, lastCheck, woke);
+    lastCheck = now;
+    // A wait already under way judges for this check too.
+    if (later !== undefined || v === "alive") return;
+    if (v === "dead") judge();
+    else later = window.setTimeout(judge, 1000);
   };
-  const timer = window.setInterval(check, 15_000);
+  const tick = () => check(false);
+  const wake = () => check(true);
+  const shown = () => {
+    if (!document.hidden) wake();
+  };
+  const timer = window.setInterval(tick, 15_000);
   document.addEventListener("visibilitychange", shown);
-  window.addEventListener("pageshow", check);
-  window.addEventListener("online", check);
+  window.addEventListener("pageshow", wake);
+  window.addEventListener("online", wake);
   const stop = () => {
     window.clearInterval(timer);
+    window.clearTimeout(later);
     document.removeEventListener("visibilitychange", shown);
-    window.removeEventListener("pageshow", check);
-    window.removeEventListener("online", check);
+    window.removeEventListener("pageshow", wake);
+    window.removeEventListener("online", wake);
   };
   return {
     heard() {
@@ -1296,6 +1394,57 @@ export function watchdog(onDead: () => void): Watchdog {
     },
     stop,
   };
+}
+
+/** An invalidation waiting in `useLiveUpdates`: when it may run, its key's gap, and when one more is due after it (`again`). */
+interface Waiting {
+  key: QueryKey;
+  gap: number;
+  due: number;
+  again?: number;
+}
+
+/**
+ * Queues an invalidation of `key` (`id`) 750 ms after `now` (ms on `performance.now()`), or `STORED` ms for a stored row's message
+ * (`stored`), but no sooner than `gap` ms after the key's `last` one; another message for a waiting key rides on its refetch. A stored
+ * row's message that comes while its key waits and would be due later is remembered: its batch may commit after that refetch, so one
+ * more invalidation follows, at its own time, once the waiting one has run. A steady stream so gets one refetch per gap, none put off.
+ */
+function enqueue(pending: Map<string, Waiting>, last: ReadonlyMap<string, number>, id: string, key: QueryKey, now: number, gap: number, stored: boolean) {
+  const at = now + (stored ? STORED : 750);
+  const p = pending.get(id);
+  if (!p) pending.set(id, { key, gap, due: Math.max(at, (last.get(id) ?? -Infinity) + gap) });
+  else if (stored && at > p.due) p.again = at;
+}
+
+/** Takes the invalidations due at `now` out of `pending` and returns their keys; one with a follow-up waits again, for it and its gap. */
+function takeDue(pending: Map<string, Waiting>, last: Map<string, number>, now: number): QueryKey[] {
+  const due: QueryKey[] = [];
+  for (const [id, p] of pending) {
+    if (p.due > now) continue;
+    due.push(p.key);
+    last.set(id, now);
+    if (p.again === undefined) pending.delete(id);
+    else pending.set(id, { key: p.key, gap: p.gap, due: Math.max(p.again, now + p.gap) });
+  }
+  return due;
+}
+
+/**
+ * The tab is hidden: each waiting invalidation's key is marked `stale`, for React Query's refetch on return, and a stored row's
+ * follow-up (`again`) is kept, due at its own time, since that refetch may come before the row is committed.
+ */
+function sleepWaiting(pending: Map<string, Waiting>, stale: (key: QueryKey) => void) {
+  for (const [id, p] of pending) {
+    stale(p.key);
+    if (p.again === undefined) pending.delete(id);
+    else pending.set(id, { key: p.key, gap: p.gap, due: p.again });
+  }
+}
+
+/** The tab is shown again at `now`: the follow-ups due by then are covered by the refetch on return, which their keys are stale for. */
+function wakeWaiting(pending: Map<string, Waiting>, now: number) {
+  for (const [id, p] of pending) if (p.due <= now) pending.delete(id);
 }
 
 /**
@@ -1306,7 +1455,8 @@ export function watchdog(onDead: () => void): Watchdog {
  * Invalidations are batched (a burst of messages causes one refetch), the busy
  * lists are refreshed at most every few seconds, and nothing is refetched while
  * the tab is hidden: what changed meanwhile is only marked stale, and React
- * Query's own refetch on return catches it up (once). After a reconnect
+ * Query's own refetch on return catches it up (once), followed by one more for a
+ * stored row announced less than `STORED` ms before the return. After a reconnect
  * everything is refetched, since messages sent meanwhile are lost.
  */
 export function useLiveUpdates(): void {
@@ -1321,28 +1471,35 @@ export function useLiveUpdates(): void {
     let dog: Watchdog | undefined;
     let flushTimer: number | undefined;
     let flushAt = Infinity;
-    // Waiting invalidations by key, each with the earliest time it may run.
-    const pending = new Map<string, { key: QueryKey; due: number }>();
-    // When each key was last invalidated, for the minimum gaps.
+    // Waiting invalidations by key, and when each key was last invalidated (for the minimum gaps): times on `performance.now()`,
+    // which a change of the clock doesn't move.
+    const pending = new Map<string, Waiting>();
     const last = new Map<string, number>();
+    // Set from the tab's hiding until it is shown: `pending` then holds only the stored rows' follow-ups (`sleepWaiting`).
+    let asleep = false;
 
     /** Marks `key` stale without refetching: the refetch on the tab's return picks it up. */
     const markStale = (key: QueryKey) => void qc.invalidateQueries({ queryKey: key, refetchType: "none" });
+    const sleep = () => {
+      if (asleep) return;
+      asleep = true;
+      window.clearTimeout(flushTimer);
+      flushTimer = undefined;
+      flushAt = Infinity;
+      sleepWaiting(pending, markStale);
+    };
+    const shown = () => {
+      if (document.hidden) return sleep();
+      if (!asleep) return;
+      asleep = false;
+      wakeWaiting(pending, performance.now());
+      schedule();
+    };
     const flush = () => {
       flushTimer = undefined;
       flushAt = Infinity;
-      if (document.hidden) {
-        for (const p of pending.values()) markStale(p.key);
-        pending.clear();
-        return;
-      }
-      const now = Date.now();
-      for (const [id, p] of pending) {
-        if (p.due > now) continue;
-        pending.delete(id);
-        last.set(id, now);
-        void qc.invalidateQueries({ queryKey: p.key });
-      }
+      if (document.hidden) return sleep();
+      for (const key of takeDue(pending, last, performance.now())) void qc.invalidateQueries({ queryKey: key });
       schedule();
     };
     // One timer, for the earliest due invalidation.
@@ -1352,27 +1509,33 @@ export function useLiveUpdates(): void {
       if (due >= flushAt) return;
       window.clearTimeout(flushTimer);
       flushAt = due;
-      flushTimer = window.setTimeout(flush, Math.max(0, due - Date.now()));
+      flushTimer = window.setTimeout(flush, Math.max(0, due - performance.now()));
     };
     /**
-     * Invalidates `key` in `delay` ms (a burst of messages in that time causes one refetch), but no sooner
-     * than `gap` ms after the last time. While the tab is hidden, it is only marked stale.
+     * Invalidates `key` in 750 ms, or `STORED` ms for a row the server announces before it commits it (`stored`), as `enqueue`
+     * queues it: a burst of messages in that time causes one refetch, and no sooner than `gap` ms after the last. While the tab
+     * is hidden, it is only marked stale, and a stored row's message is followed up at its own time once the tab is shown.
      */
-    const invalidate = (key: QueryKey, gap = 0, delay = 750) => {
-      if (document.hidden) return markStale(key);
-      const id = JSON.stringify(key);
-      if (pending.has(id)) return;
-      pending.set(id, { key, due: Math.max(Date.now() + delay, (last.get(id) ?? 0) + gap) });
+    const invalidate = (key: QueryKey, gap = 0, stored = false) => {
+      if (document.hidden) {
+        sleep();
+        markStale(key);
+        if (stored) {
+          const id = JSON.stringify(key);
+          pending.set(id, { key, gap, due: Math.max(pending.get(id)?.due ?? -Infinity, performance.now() + STORED) });
+        }
+        return;
+      }
+      enqueue(pending, last, JSON.stringify(key), key, performance.now(), gap, stored);
       schedule();
     };
     /**
-     * Invalidates (as above, `STORED` ms on: these are rows the server announces before it commits them) each query in `family`
-     * on screen whose filter `matches`. The rest
-     * are only marked stale, all at once, so that they refetch when shown again.
+     * Invalidates (as above, stored rows) each query in `family` on screen whose filter `matches`. The rest are only marked stale,
+     * all at once, so that they refetch when shown again.
      */
     const invalidateWhere = <F>(family: QueryKey, matches: (filter: F) => boolean, gap: number) => {
       for (const q of qc.getQueryCache().findAll({ queryKey: family, type: "active" })) {
-        if (matches((q.queryKey[1] ?? {}) as F)) invalidate(q.queryKey, gap, STORED);
+        if (matches((q.queryKey[1] ?? {}) as F)) invalidate(q.queryKey, gap, true);
       }
       void qc.invalidateQueries({ queryKey: family, type: "inactive", refetchType: "none" });
     };
@@ -1408,25 +1571,35 @@ export function useLiveUpdates(): void {
           invalidateWhere<EventFilter>(keys.events(), (f) => eventMatches(f, e), 2000);
           if (msg.kind === "dryrun_compared" || msg.kind === "settings_imported") {
             // Each AP pushed to records one, and every fetch renders and compares every AP's config: follow at most every 5 s.
-            invalidate(keys.dryrun(), 5000, STORED);
+            invalidate(keys.dryrun(), 5000, true);
           }
           if (msg.kind === "settings_changed" || msg.kind === "settings_imported") {
             // An editor keeps what it was opened with (it saves only the fields changed in it); the rest follows,
             // and the summary of the settings (their SSIDs and networks) too.
             invalidate(keys.settings());
             invalidate(keys.settingsState());
+            // The networks' panels show their settings now, whatever their window.
+            invalidate(keys.wlans());
           }
           if (ADOPTION_EVENTS.has(msg.kind)) invalidate(keys.adoption());
+          // A forgotten AP leaves the cards, and its page says it is gone.
+          if (msg.kind === "ap_forgotten" && msg.device_mac) {
+            invalidate(keys.devices(), 4000);
+            invalidate(keys.device(msg.device_mac));
+          }
           if (NAME_EVENTS.has(msg.kind)) invalidate(keys.deviceNames(), 5000);
           if (msg.kind.startsWith("ap_upgrade")) invalidate(keys.firmware());
           if (RF_EVENTS.has(msg.kind)) {
-            // A scan, a plan run or a channel change can change the plan, and what the radios hear.
+            // A plan run or a channel change can change the plan, and what the radios hear.
             for (const key of [keys.rfPlan(), keys.rfRadios(), keys.rfNeighbors(), keys.rfLinks()]) invalidate(key, 5000);
           }
-          if (msg.kind === "channel_plan") invalidate(keys.channelAi());
-          if (msg.kind === "network_threat") invalidate(keys.threats(), 0, STORED);
-          // Connected, gone, roamed, renamed, blocked: its page shows it.
+          // A scan, including one started in another tab: the status lists it until a later full inform, polls while it does, and
+          // `useChannelAi` refetches the plan, neighbours and links once it is done.
+          if (msg.kind === "channel_plan" || msg.kind === "ap_scan_done") invalidate(keys.channelAi());
+          if (msg.kind === "network_threat") invalidate(keys.threats(), 0, true);
+          // Connected, gone, roamed, renamed, blocked: its page shows it. Several renames at once name no client: any page may.
           if (msg.client_mac) invalidate(keys.client(msg.client_mac));
+          else if (msg.kind === "client_renamed") invalidate(keys.client());
           if (msg.kind === "client_renamed") invalidate(keys.clientNames());
           // A client without a name may have reported one as it connected.
           else if (msg.kind === "client_connected" && msg.client_mac && !qc.getQueryData<Names>(keys.clientNames())?.[msg.client_mac])
@@ -1439,7 +1612,7 @@ export function useLiveUpdates(): void {
           break;
         }
         case "alert":
-          invalidate(keys.alerts(), 0, STORED);
+          invalidate(keys.alerts(), 0, true);
           // The notifier decides whether this browser shows it.
           window.dispatchEvent(new CustomEvent("apctl:alert", { detail: msg }));
           break;
@@ -1484,6 +1657,7 @@ export function useLiveUpdates(): void {
       };
       socket.onclose = (e) => lost(e.code);
     };
+    document.addEventListener("visibilitychange", shown);
     connect();
     return () => {
       closed = true;
@@ -1491,6 +1665,7 @@ export function useLiveUpdates(): void {
       window.clearTimeout(reconnectTimer);
       dog?.stop();
       window.clearTimeout(flushTimer);
+      document.removeEventListener("visibilitychange", shown);
     };
   }, [qc]);
 }
@@ -1760,13 +1935,30 @@ export interface ChannelAiStatus {
   allowed: { ng: number[] | null; na: number[] | null };
 }
 
-/** Polls quickly while a run or a scan is under way. */
-export const useChannelAi = () =>
-  useQuery({
+/** The bands `prev` lists scans on and `next` lists none on: the server counts their scans as done. */
+const scansDone = (prev: ChannelAiStatus | undefined, next: ChannelAiStatus): string[] =>
+  [...new Set(prev?.scans.map((s) => s.band))].filter((band) => !next.scans.some((s) => s.band === band));
+
+/**
+ * Polls quickly while a run or a scan is under way. When a band's scans are done, the plan, the neighbours and the links are fetched
+ * again, `STORED` ms on: the scan's results come with each AP's next full inform, whose rows commit up to a second later.
+ */
+export function useChannelAi() {
+  const qc = useQueryClient();
+  return useQuery({
     queryKey: keys.channelAi(),
-    queryFn: getting<ChannelAiStatus>("/api/rf/channel-ai"),
+    queryFn: async ({ signal }) => {
+      const prev = qc.getQueryData<ChannelAiStatus>(keys.channelAi());
+      const next = await get<ChannelAiStatus>("/api/rf/channel-ai", signal);
+      if (scansDone(prev, next).length)
+        window.setTimeout(() => {
+          for (const key of [keys.rfPlan(), keys.rfNeighbors(), keys.rfLinks()]) void qc.invalidateQueries({ queryKey: key });
+        }, STORED);
+      return next;
+    },
     refetchInterval: (q) => (q.state.data?.running || q.state.data?.scans.length ? 5_000 : 60_000),
   });
+}
 export const startScan = (band: string) => send<{ scanning: Mac[] }>("POST", "/api/rf/scan", { band });
 export const runChannelAi = (bands?: string[]) => send<{ started: boolean }>("POST", "/api/rf/channel-ai/run", { bands });
 export const applyChannelPlan = (band: string, changes: { mac: Mac; name: string | null; from: number | null; to: number }[]) =>

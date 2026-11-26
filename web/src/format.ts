@@ -75,27 +75,18 @@ export function clock(ts: number, now: number): string {
 
 const unixNow = () => Math.floor(Date.now() / 1000);
 
-/** A clock shared by the components that show times relative to now: one timer per interval, while they're shown. */
-interface Ticker {
-  subscribe: (onTick: () => void) => () => void;
-  read: () => number;
-}
-
-const tickers = new Map<number, Ticker>();
-
-function ticker(ms: number): Ticker {
-  const known = tickers.get(ms);
-  if (known) return known;
+/** A clock shared by the components that show times relative to now: one timer, every minute while they're shown. */
+const ticker = (() => {
   const listeners = new Set<() => void>();
   let timer: number | undefined;
   let now = unixNow();
-  const t: Ticker = {
-    subscribe(onTick) {
+  return {
+    subscribe(onTick: () => void) {
       listeners.add(onTick);
       timer ??= window.setInterval(() => {
         now = unixNow();
         for (const l of listeners) l();
-      }, ms);
+      }, 60_000);
       return () => {
         listeners.delete(onTick);
         if (listeners.size > 0) return;
@@ -109,18 +100,13 @@ function ticker(ms: number): Ticker {
       return now;
     },
   };
-  tickers.set(ms, t);
-  return t;
-}
+})();
 
 /**
- * The time (Unix seconds), renewed every `ms`: what `ago` and `clock` measure from. Read during render, the
+ * The time (Unix seconds), renewed every minute: what `ago` and `clock` measure from. Read during render, the
  * time would be kept by React Compiler's memoisation; this re-renders the component as it passes instead.
  */
-export function useNow(ms = 60_000): number {
-  const t = ticker(ms);
-  return useSyncExternalStore(t.subscribe, t.read);
-}
+export const useNow = (): number => useSyncExternalStore(ticker.subscribe, ticker.read);
 
 /** `v` in the largest of `units` (each `step` times the one before) it reaches: "1.5 MB", "120 kbps", "950 B". */
 function scaled(v: number, step: number, units: readonly string[]): string {

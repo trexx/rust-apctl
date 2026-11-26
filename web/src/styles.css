@@ -814,7 +814,6 @@ input.search {
 }
 
 .page > .panel + .panel,
-.page > .panel + .grid2,
 .page > .grid2 + .panel {
   margin-top: 12px;
 }
@@ -900,9 +899,6 @@ input.search {
   flex-wrap: wrap;
   gap: 2px 10px;
   margin-top: 2px;
-}
-.grid2 + .grid2 {
-  margin-top: 12px;
 }
 
 .range-picker {
