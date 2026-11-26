@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useSiteActivity } from "../../api";
-import { bytes, pct, rate } from "../../format";
+import { bytes, pct, rate, whole } from "../../format";
 import { COLORS, Chart, RangePicker, useTimeSpan } from "../Chart";
 import { QueryState, Segmented } from "../common";
 import { SpanScope } from "../span";
@@ -41,7 +41,7 @@ export function SiteActivity() {
                   ts={activity.ts}
                   height={200}
                   format={rate}
-                  formatRight={(v) => `${Math.round(v)}`}
+                  formatRight={whole}
                   series={[
                     {
                       label: "Download",

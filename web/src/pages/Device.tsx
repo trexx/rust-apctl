@@ -37,6 +37,7 @@ import {
   rates,
   uplinkText,
   useNow,
+  whole,
 } from "../format";
 import { MulticastPanel } from "../components/insights/Multicast";
 import {
@@ -311,7 +312,7 @@ function ApCharts({ mac, range }: { mac: string; range: TimeSpan }) {
             title="CPU and memory"
             ts={ts}
             maxGap={SERIES_GAP}
-            format={(v) => `${Math.round(v)}%`}
+            format={pct}
             min={0}
             max={100}
             series={[
@@ -324,7 +325,7 @@ function ApCharts({ mac, range }: { mac: string; range: TimeSpan }) {
             ts={ts}
             maxGap={SERIES_GAP}
             height={120}
-            format={(v) => `${Math.round(v)}`}
+            format={whole}
             series={[
               {
                 label: "Clients",

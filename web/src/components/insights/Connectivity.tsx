@@ -1,6 +1,7 @@
 import { useConnectivity } from "../../api";
 import { stageTone, toneClass } from "../../format";
 import { useTimeSpan } from "../Chart";
+import { ms } from "../Connections";
 import { BandInsight } from "./shared";
 
 const STAGES = [
@@ -9,6 +10,8 @@ const STAGES = [
   ["dhcp_pct", "DHCP"],
   ["dns_pct", "DNS"],
 ] as const;
+
+const orDash = (v: number | null) => (v === null ? "—" : ms(v));
 
 export function Connectivity() {
   const [span] = useTimeSpan(86400);
@@ -53,7 +56,7 @@ export function Connectivity() {
                   .map(([k, n]) => `${k} ${n}`)
                   .join(", ")})`}
               {d.latency_ms?.total != null &&
-                ` · average time to connect ${d.latency_ms.total} ms (associate ${d.latency_ms.association ?? "—"}, authenticate ${d.latency_ms.authentication ?? "—"}, DHCP ${d.latency_ms.dhcp ?? "—"}, DNS ${d.latency_ms.dns ?? "—"})`}
+                ` · average time to connect ${ms(d.latency_ms.total)} (associate ${orDash(d.latency_ms.association)}, authenticate ${orDash(d.latency_ms.authentication)}, DHCP ${orDash(d.latency_ms.dhcp)}, DNS ${orDash(d.latency_ms.dns)})`}
             </div>
           </>
         );

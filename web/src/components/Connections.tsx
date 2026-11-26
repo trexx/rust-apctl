@@ -29,7 +29,8 @@ const STAGE_NAME = [
   "",
 ];
 
-const ms = (v: number) =>
+/** A time in milliseconds: "120 ms", "2.3 s", "1.5 min". */
+export const ms = (v: number) =>
   v < 1000
     ? `${Math.round(v)} ms`
     : v < 60000

@@ -2,7 +2,7 @@ import { useState } from "react";
 import { Link } from "react-router";
 import { useMulticast } from "../../api";
 import type { SiteMulticast, TimeSpan } from "../../api";
-import { compact, spanText } from "../../format";
+import { compact, perSecond, spanText } from "../../format";
 import { COLORS, Chart } from "../Chart";
 import { QueryState, Segmented, THead } from "../common";
 
@@ -121,7 +121,7 @@ function MulticastView({
           ts={data.ts}
           height={160}
           min={0}
-          format={(v) => `${v.toFixed(v < 10 ? 1 : 0)}/s`}
+          format={perSecond}
           series={kinds.map(([k, v]) => ({
             label: mcastLabel(k),
             values: v[`${dir}_pps`],

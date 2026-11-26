@@ -17,6 +17,7 @@ import {
   Dot,
   ErrorNote,
   EventList,
+  Outcome,
   QueryState,
   Signal,
   Stat,
@@ -36,6 +37,7 @@ import {
   moved,
   rate,
   rates,
+  tenths,
   useNow,
   wifiText,
 } from "../format";
@@ -247,7 +249,7 @@ function ClientPage({ mac }: { mac: string }) {
                 title="Retries and latency"
                 ts={ts}
                 maxGap={SERIES_GAP}
-                format={(v) => v.toFixed(v < 10 ? 1 : 0)}
+                format={tenths}
                 series={[
                   {
                     label: "TX retries/s",
@@ -349,7 +351,7 @@ function AliasHeader(p: {
         <button type="button" className="btn" onClick={() => setEditing(false)}>
           Cancel
         </button>
-        {msg && !msg.ok && <span className="error small">{msg.text}</span>}
+        <Outcome msg={msg} inline />
         <span className="muted small">
           Leave both empty to remove the alias.
         </span>

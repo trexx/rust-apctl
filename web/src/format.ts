@@ -292,3 +292,12 @@ export function canonicalMac(s: string): string {
   const hex = /^[0-9a-f]{12}$/i.test(s) || /^[0-9a-f]{2}([:-])([0-9a-f]{2}\1){4}[0-9a-f]{2}$/i.test(s) ? s.replace(/[:-]/g, "").toLowerCase() : null;
   return hex ? (hex.match(/../g) ?? []).join(":") : s;
 }
+
+/** A chart value as a whole number: "12". */
+export const whole = (v: number) => `${Math.round(v)}`;
+
+/** One decimal below 10, none from 10: "2.5", "14". */
+export const tenths = (v: number) => v.toFixed(v < 10 ? 1 : 0);
+
+/** A rate per second, one decimal below 10: "2.5/s", "14/s". */
+export const perSecond = (v: number) => `${tenths(v)}/s`;

@@ -21,6 +21,7 @@ import {
 import {
   ago,
   band,
+  compact,
   dbm,
   duration,
   pct,
@@ -91,10 +92,10 @@ export function Overview() {
         />
         <Stat
           label={s?.mode === "shadow" ? "Shadow feed" : "AP reports"}
-          value={s ? s.counters.informs : "—"}
+          value={s ? compact(s.counters.informs) : "—"}
           sub={
             s
-              ? `informs since start, ${s.counters.decode_errors} errors; syslog: ${s.counters.log_errors} unreadable, ${s.counters.syslog_dropped} dropped`
+              ? `informs since start, ${compact(s.counters.decode_errors)} errors; syslog: ${compact(s.counters.log_errors)} unreadable, ${compact(s.counters.syslog_dropped)} dropped`
               : ""
           }
         />
