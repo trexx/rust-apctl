@@ -1526,7 +1526,10 @@ fn wlan_power_saving(p: &Value, w: &mut Value) -> Result<(), String> {
 fn wlan_links(state: &mut Value, p: &Value, w: &mut Value) -> Result<(), String> {
     // Speed limit: a user group; empty means the default group (no limit).
     if let Some(g) = str_field(p, "usergroup_id")? {
-        let id = if g.is_empty() { ensure_default_usergroup(state) } else { g.to_string() };
+        // Made whenever a group is named: the speed-limit list shows the default before it
+        // is made, with the id it will keep, which the editor may send for "No limit".
+        let default = ensure_default_usergroup(state);
+        let id = if g.is_empty() { default } else { g.to_string() };
         if doc_by_id(state, "usergroup", &id).is_none() {
             return Err("unknown speed limit".into());
         }
@@ -2796,6 +2799,19 @@ mod tests {
         assert_eq!(view(&s), (json!("allow"), json!("auto")));
         s["wlanconf"][0]["minrate_setting_preference"] = json!("Auto");
         assert_eq!(view(&s).1, json!("manual"), "as a save reads it");
+    }
+
+    #[test]
+    fn an_ssid_may_be_given_the_default_speed_limit_by_the_id_it_will_keep() {
+        // No default group; another SSID points at a missing one, this one at a limit.
+        let mut s = state();
+        s["usergroup"] = json!([{ "_id": "ug-slow", "site_id": "s1", "name": "Slow", "qos_rate_max_down": 2000, "qos_rate_max_up": 1000 }]);
+        s["wlanconf"][0]["usergroup_id"] = json!("ug-slow");
+        s["wlanconf"].as_array_mut().unwrap().push(json!({ "_id": "w2", "site_id": "s1", "name": "Guest", "usergroup_id": "ug-old" }));
+        // The speed-limit list shows the default as "ug-old"; the editor sends that for "No limit".
+        edit(&mut s, json!({ "usergroup_id": "ug-old" })).unwrap();
+        assert_eq!(crate::usergroups::default_usergroup(&s).as_deref(), Some("ug-old"));
+        assert_eq!(s["wlanconf"][0]["usergroup_id"], "ug-old");
     }
 
     #[test]
