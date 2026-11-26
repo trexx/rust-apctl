@@ -746,7 +746,8 @@ const onlySpanDiffers = (a: QueryKey, b: QueryKey) => hashKey([a[0], ...a.slice(
  * for a caller that dims the old data while it shows it. It refreshes every minute, and every 5 minutes where an answer changes only
  * that often: a view of the metric tables (`metrics`) over a window longer than 6 h, which it reads from the roll-ups, written every
  * 5 minutes; and any view over a window longer than 8 days, whose read of the hourly tier the server reuses for 5 minutes, unless the
- * view is `unmemoised` (it reads rows that change at any time). `C`: the family's choices, after the span.
+ * view is `unmemoised` (it reads rows that change at any time). A view that also shows the present (`present`: who is connected now,
+ * the settings) is never settled: it refreshes on a past window too. `C`: the family's choices, after the span.
  */
 function useSpanQuery<T, C extends unknown[] = []>(
   family: (span: TimeSpan, ...choices: C) => QueryKey,
@@ -754,16 +755,16 @@ function useSpanQuery<T, C extends unknown[] = []>(
   choices: C,
   path: string,
   extra: Record<string, string | number | undefined> = {},
-  opts: { keepAcrossChoices?: boolean; metrics?: boolean; unmemoised?: boolean; structuralSharing?: (prev: unknown, next: unknown) => unknown } = {},
+  opts: { keepAcrossChoices?: boolean; metrics?: boolean; present?: boolean; unmemoised?: boolean; structuralSharing?: (prev: unknown, next: unknown) => unknown } = {},
 ) {
   const key = family(span, ...choices);
   const len = spanLength(span);
-  const slow = (opts.metrics && len > 6 * 3600) || (!opts.unmemoised && len > 8 * 86400);
+  const poll = (opts.metrics && len > 6 * 3600) || (!opts.unmemoised && len > 8 * 86400) ? 300_000 : 60_000;
   return useQuery<T>({
     queryKey: key,
     queryFn: getting<T>(`${path}${qs({ ...spanParams(span), ...extra })}`),
-    refetchInterval: () => refreshFor(span, slow ? 300_000 : 60_000),
-    ...freshFor(span),
+    refetchInterval: () => (opts.present ? poll : refreshFor(span, poll)),
+    ...(opts.present ? {} : freshFor(span)),
     placeholderData: (prev, prevQuery) => (prevQuery && (opts.keepAcrossChoices || onlySpanDiffers(prevQuery.queryKey, key)) ? prev : undefined),
     ...(opts.structuralSharing && { structuralSharing: opts.structuralSharing }),
   });
@@ -776,9 +777,9 @@ export const useSiteActivity = (span: TimeSpan, band: string) =>
 export const useRadioActivity = (span: TimeSpan, band: string, mac: Mac) =>
   useSpanQuery<{ activity: Activity & { tx_pps: number[]; rx_pps: number[]; tx_dropped_pct: (number | null)[] } }, [string, Mac]>(keys.radioActivity, span, [band, mac], "/api/site/activity", { band: bandParam(band), mac, parts: "activity" }, { metrics: true });
 
-/** The busiest APs and clients by traffic: the server lists 15 clients site-wide, 10 on an AP's page (`mac`). */
+/** The busiest APs and clients by traffic: the server lists 15 clients site-wide, 10 on an AP's page (`mac`); whether each is connected now. */
 export const useSiteTop = (span: TimeSpan, mac?: Mac) =>
-  useSpanQuery<{ aps: TopEntry[]; clients: TopEntry[] }, [Mac | undefined]>(keys.siteTop, span, [mac], "/api/site/top", { mac }, { metrics: true });
+  useSpanQuery<{ aps: TopEntry[]; clients: TopEntry[] }, [Mac | undefined]>(keys.siteTop, span, [mac], "/api/site/top", { mac }, { metrics: true, present: true });
 
 export const useConnectivity = (span: TimeSpan) => useSpanQuery<{ bands: Record<string, Connectivity> }>(keys.connectivity, span, [], "/api/site/connectivity");
 
@@ -946,7 +947,7 @@ export const useConnections = (span: TimeSpan, opts: { client?: Mac; failed?: bo
 
 export const useRoaming = (span: TimeSpan) => useSpanQuery<Roaming>(keys.roaming, span, [], "/api/roaming", {}, { structuralSharing: sharingRows<Roaming>({ roams: roamKey }) });
 
-export const useWlans = (span: TimeSpan) => useSpanQuery<{ wlans: Wlan[] }>(keys.wlans, span, [], "/api/wlans", {}, { metrics: true });
+export const useWlans = (span: TimeSpan) => useSpanQuery<{ wlans: Wlan[] }>(keys.wlans, span, [], "/api/wlans", {}, { metrics: true, present: true });
 
 export interface BackupSettings {
   enabled: boolean;
@@ -1059,7 +1060,7 @@ export const upgradeFirmwareUrl = (mac: Mac, url: string) => send<{ queued: numb
 export const cancelFirmware = () => send<{ cancelled: number }>("POST", "/api/firmware/cancel", {});
 export const resumeFirmware = () => send<{ resumed: boolean }>("POST", "/api/firmware/resume", {});
 
-export const useMulticast = (span: TimeSpan, mac?: Mac) => useSpanQuery<SiteMulticast, [Mac | undefined]>(keys.multicast, span, [mac], "/api/site/multicast", { mac }, { metrics: true });
+export const useMulticast = (span: TimeSpan, mac?: Mac) => useSpanQuery<SiteMulticast, [Mac | undefined]>(keys.multicast, span, [mac], "/api/site/multicast", { mac }, { metrics: true, present: true });
 
 // The RF views cover the last `range` seconds.
 export const useRadios = (range: number) => useSpanQuery<RadioOverview[]>(keys.rfRadios, { last: range }, [], "/api/rf/radios", {}, { metrics: true });
@@ -1484,6 +1485,8 @@ export function useLiveUpdates(): void {
             // and the summary of the settings (their SSIDs and networks) too.
             invalidate(keys.settings());
             invalidate(keys.settingsState());
+            // The networks' panels show their settings now, whatever their window.
+            invalidate(keys.wlans());
           }
           if (ADOPTION_EVENTS.has(msg.kind)) invalidate(keys.adoption());
           if (NAME_EVENTS.has(msg.kind)) invalidate(keys.deviceNames(), 5000);
