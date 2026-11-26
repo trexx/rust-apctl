@@ -579,8 +579,9 @@ struct Left {
     open: Vec<Alert>,
     /// The highest number a stored alert's id carries (`{ts}-{number}`).
     seq: u64,
-    /// The AP offline alerts of the day before now, oldest first: (AP, when,
-    /// whether it was a "keeps dropping off" one, when it was resolved).
+    /// The AP offline alerts of the day before now, and the "keeps dropping off"
+    /// ones from before it still open or resolved within it, oldest first: (AP,
+    /// when, whether it was a "keeps dropping off" one, when it was resolved).
     offline: Vec<(Mac, Ts, bool, Option<Ts>)>,
     /// When each health alert closed within the cooldown before now last closed.
     cleared: Vec<(OpenKey, Ts)>,
@@ -591,7 +592,9 @@ async fn load_open(store: &Arc<Store>, now: Ts) -> anyhow::Result<Left> {
     let store = store.clone();
     tokio::task::spawn_blocking(move || {
         store.read(Db::Config, |c| {
-            let mut stmt = c.prepare("SELECT entity, ts, severity = ?2, resolved_ts FROM alerts WHERE key = 'ap_offline' AND ts > ?1 ORDER BY ts")?;
+            // A "keeps dropping off" from before the day still tells which "is offline" of the day took its place (a full scan, once).
+            let sql = "SELECT entity, ts, severity = ?2, resolved_ts FROM alerts WHERE key = 'ap_offline' AND (ts > ?1 OR (severity = ?2 AND (resolved_ts IS NULL OR resolved_ts > ?1))) ORDER BY ts";
+            let mut stmt = c.prepare(sql)?;
             let offline = stmt
                 .query_map(rusqlite::params![now - 86400, FLAPPING.as_str()], |r| Ok((r.get::<_, String>(0)?.parse().ok(), r.get(1)?, r.get(2)?, r.get(3)?)))?
                 .filter_map(|r| r.map(|(mac, ts, flapping, resolved)| Some((mac?, ts, flapping, resolved))).transpose())
@@ -719,15 +722,18 @@ impl Watcher {
                     w.book.open.insert((a.key, a.entity.clone()), a);
                 }
                 // Each AP's last "keeps dropping off": when it was resolved, if it was.
+                // Only those of the day count as drops; every "is offline" read is of the day.
                 let mut flapping_until: HashMap<Mac, Option<Ts>> = HashMap::new();
                 for (mac, ts, flapping, resolved) in offline {
                     if flapping {
-                        w.aps.drops.entry(mac).or_default().push(ts);
-                        w.aps.flapping_day.insert(mac, w.aps.day(ts));
+                        if ts > now - 86400 {
+                            w.aps.drops.entry(mac).or_default().push(ts);
+                            w.aps.flapping_day.insert(mac, w.aps.day(ts));
+                        }
                         flapping_until.insert(mac, resolved);
                     } else {
-                        // One that took the place of a "keeps dropping off" still open (a drop that lasted) is the same drop.
-                        if !flapping_until.remove(&mac).is_some_and(|r| r.is_none_or(|r| r >= ts)) {
+                        // One raised as its "keeps dropping off" was resolved (a drop that lasted: both at one moment) is the same drop.
+                        if flapping_until.remove(&mac) != Some(Some(ts)) {
                             w.aps.drops.entry(mac).or_default().push(ts);
                         }
                         w.aps.sent.entry(mac).or_default().push(ts);
@@ -1286,6 +1292,47 @@ mod tests {
         checks(&mut again, 86_400 + FIRST_CHECK, 86_700);
         let a = &again.book.open[&(Key::ApOffline, Entity::Ap(ap))];
         assert_eq!((a.severity, a.message.as_str()), (FLAPPING, "Offline 4 times in the last day; further drops today are not reported separately."));
+    }
+
+    #[tokio::test]
+    async fn after_a_restart_a_drop_after_a_summarised_one_counts_on_its_own() {
+        let (mut w, _rx, _dir) = watcher();
+        let (a, b): (Mac, Mac) = ("02:00:00:00:00:01".parse().unwrap(), "02:00:00:00:00:02".parse().unwrap());
+        let offline = |ap, severity| Alert::for_device(Key::ApOffline, Category::ApStatus, severity, ap, "t".into(), "m".into());
+        for ap in [a, b] {
+            w.book.raise(1000, offline(ap, Severity::High).resolved(1060));
+            w.book.raise(2000, offline(ap, Severity::High).resolved(2100));
+        }
+        // The third drop summarised, the AP back at 3500; a fourth that lasted, reported at 8000.
+        w.book.raise(3000, offline(a, FLAPPING).resolved(3500));
+        w.book.raise(8000, offline(a, Severity::High));
+        // The same, but the clock stepped back between the two: the summary resolved after the fourth was reported.
+        w.book.raise(3000, offline(b, FLAPPING).resolved(9000));
+        w.book.raise(8000, offline(b, Severity::High).resolved(9500));
+        flushed(&w.book.writer);
+        let again = Watcher::start(w.store.clone(), w.book.writer.clone(), Default::default(), broadcast::channel(4).0, 10_000, &HashMap::new()).await;
+        for ap in [a, b] {
+            assert_eq!(again.aps.drops[&ap], [1000, 2000, 3000, 8000], "{ap}");
+            assert_eq!(again.aps.sent[&ap], [1000, 2000, 8000], "{ap}");
+        }
+    }
+
+    #[tokio::test]
+    async fn after_a_restart_a_day_old_summary_still_takes_its_lasting_drop() {
+        let (mut w, _rx, _dir) = watcher();
+        let ap: Mac = "02:00:00:00:00:01".parse().unwrap();
+        let offline = |severity| Alert::for_device(Key::ApOffline, Category::ApStatus, severity, ap, "t".into(), "m".into());
+        // The third drop summarised at 3000 and reported an hour on in its place.
+        w.book.raise(1000, offline(Severity::High).resolved(1060));
+        w.book.raise(2000, offline(Severity::High).resolved(2100));
+        w.book.raise(3000, offline(FLAPPING).resolved(6600));
+        w.book.raise(6600, offline(Severity::High).resolved(7000));
+        flushed(&w.book.writer);
+        // A day after the summary, but not yet after its report: the drop is over a day old, and no other drop is counted.
+        let again = Watcher::start(w.store.clone(), w.book.writer.clone(), Default::default(), broadcast::channel(4).0, 3000 + 86_400 + 600, &HashMap::new()).await;
+        assert_eq!(again.aps.drops.get(&ap), None);
+        assert_eq!(again.aps.sent[&ap], [6600]);
+        assert_eq!(again.aps.flapping_day.get(&ap), None);
     }
 
     #[tokio::test]
