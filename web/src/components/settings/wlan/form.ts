@@ -104,6 +104,19 @@ export function withBand(
   return next;
 }
 
+/**
+ * The fields the form hides behind a switch or a mode: a value typed and then
+ * hidden is not sent.
+ */
+export function hiddenFields(f: WlanForm): (keyof WlanForm)[] {
+  const out: (keyof WlanForm)[] = [];
+  if (f.dns_assistance_mode !== "manual") out.push("dns_assistance_servers");
+  if (f.mac_filter_enabled !== true)
+    out.push("mac_filter_policy", "mac_filter_list");
+  if (f.mdns_proxy_mode !== "custom") out.push("mdns_proxy_custom");
+  return out;
+}
+
 /** What each section of the SSID editor gets. */
 export interface WlanSection {
   w: SettingsForm<WlanForm>;

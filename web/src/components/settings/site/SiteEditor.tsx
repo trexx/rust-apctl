@@ -6,7 +6,15 @@ import { EditPanel, useImportGate } from "../EditPanel";
 import { useSettingsForm } from "../form";
 import type { Fields } from "../form";
 import { EditorShell } from "../Review";
-import { mgmtForm, ntpForm, snmpForm, syslogForm, topForm } from "./form";
+import {
+  mgmtForm,
+  ntpForm,
+  snmpForm,
+  snmpHidden,
+  syslogForm,
+  syslogHidden,
+  topForm,
+} from "./form";
 import {
   ApDefaults,
   CountryTimezone,
@@ -28,9 +36,12 @@ function SiteEditor({ d, onClose }: { d: SiteSettings; onClose: () => void }) {
   const m: Fields = mgmt.changes();
   if (password) m.x_ssh_password = password;
   if (Object.keys(m).length) patch.mgmt = m;
-  const r = syslog.changes();
+  // A value goes only while its field shows.
+  const r: Fields = syslog.changes();
+  for (const k of syslogHidden(syslog.form, syslog.original)) delete r[k];
   if (Object.keys(r).length) patch.rsyslogd = r;
   const sn: Fields = snmp.changes();
+  for (const k of snmpHidden(snmp.form)) delete sn[k];
   // Only while its field shows, with SNMPv3 on.
   if (v3password && snmp.form.enabledV3) sn.x_password = v3password;
   if (Object.keys(sn).length) patch.snmp = sn;

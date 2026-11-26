@@ -10,7 +10,7 @@ import {
   onePerLine,
 } from "../form";
 import type { SettingsForm } from "../form";
-import { NTP_SERVERS } from "./form";
+import { NTP_SERVERS, strayNetconsole } from "./form";
 import type { MgmtForm, NtpForm, SnmpForm, SyslogForm, TopForm } from "./form";
 import { randomPassword } from "./randomPassword";
 
@@ -135,10 +135,7 @@ export function Logging({
 }) {
   const { form: f, bind, original } = syslog;
   const port = d.syslog_port;
-  // Netconsole stored with syslog off (saved before Off cleared it, or
-  // imported): the APs are still sent it, so it shows, to be turned off.
-  const strayNetconsole =
-    f.mode === "off" && original.mode === "off" && original.netconsole_enabled;
+  const stray = strayNetconsole(f, original);
   return (
     <details>
       <summary>Logging</summary>
@@ -205,7 +202,7 @@ export function Logging({
           )}
         </Row>
       )}
-      {strayNetconsole && (
+      {stray && (
         <Row
           label="Netconsole"
           hint="still sent to the APs while syslog is off"

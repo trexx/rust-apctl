@@ -53,6 +53,31 @@ export const syslogForm = ({ rsyslogd: r }: SiteSettings): SyslogForm => ({
   netconsole_port: Number(r.netconsole_port ?? 514),
 });
 
+/**
+ * Netconsole stored with syslog off (saved before Off cleared it, or
+ * imported): the APs are still sent it, so it shows, to be turned off.
+ */
+export const strayNetconsole = (f: SyslogForm, original: SyslogForm) =>
+  f.mode === "off" && original.mode === "off" && original.netconsole_enabled;
+
+/**
+ * The syslog fields the form hides behind the mode or the netconsole switch:
+ * a value typed and then hidden is not sent.
+ */
+export function syslogHidden(
+  f: SyslogForm,
+  original: SyslogForm,
+): (keyof SyslogForm)[] {
+  const server = f.mode === "server";
+  const out: (keyof SyslogForm)[] = [];
+  if (!server) out.push("ip", "port");
+  if (f.mode === "off") out.push("debug");
+  if (!server && !strayNetconsole(f, original)) out.push("netconsole_enabled");
+  if (!server || !f.netconsole_enabled)
+    out.push("netconsole_host", "netconsole_port");
+  return out;
+}
+
 export type SnmpForm = {
   enabled: boolean;
   community: string;
@@ -66,6 +91,14 @@ export const snmpForm = ({ snmp }: SiteSettings): SnmpForm => ({
   enabledV3: snmp.enabledV3,
   username: snmp.username ?? "",
 });
+
+/** The SNMP fields hidden by their switches, which are not sent. */
+export function snmpHidden(f: SnmpForm): (keyof SnmpForm)[] {
+  const out: (keyof SnmpForm)[] = [];
+  if (!f.enabled) out.push("community");
+  if (!f.enabledV3) out.push("username");
+  return out;
+}
 
 export const NTP_SERVERS = [
   "ntp_server_1",
