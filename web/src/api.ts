@@ -1700,7 +1700,6 @@ export interface SiteSettings {
     x_ssh_enabled: boolean;
     x_ssh_username: string;
     x_ssh_auth_password_enabled: boolean;
-    x_ssh_bind_wildcard: boolean;
     x_ssh_keys: SshKey[] | null;
   };
   /** `debug` and `netconsole_enabled` as the APs are given them, as `mgmt`'s flags. */

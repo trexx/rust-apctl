@@ -15,7 +15,6 @@ export type MgmtForm = {
   x_ssh_enabled: boolean;
   x_ssh_username: string;
   x_ssh_auth_password_enabled: boolean;
-  x_ssh_bind_wildcard: boolean;
   /** One OpenSSH key line each. */
   x_ssh_keys: string[];
 };
@@ -29,7 +28,6 @@ export const mgmtForm = ({ mgmt }: SiteSettings): MgmtForm => ({
   x_ssh_enabled: mgmt.x_ssh_enabled,
   x_ssh_username: mgmt.x_ssh_username,
   x_ssh_auth_password_enabled: mgmt.x_ssh_auth_password_enabled,
-  x_ssh_bind_wildcard: mgmt.x_ssh_bind_wildcard,
   x_ssh_keys: (mgmt.x_ssh_keys ?? []).map(keyLine),
 });
 
