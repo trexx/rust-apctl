@@ -1321,8 +1321,8 @@ const RF_EVENTS = new Set(["channel_plan", "radio_changed"]);
 
 /**
  * How long after queuing a write the server has committed it: its writer commits a batch once the batch's first write is a second
- * old (store.rs `BATCH`; it waits exactly that long), so a write is in about a second after it was queued, later only behind a
- * commit or maintenance already under way. A stored row (an event, a log line, a dry-run result, an alert, a threat) is announced
+ * old (store.rs `BATCH`), so a write is in within about a second of being queued (sooner when it joins an older batch), later only
+ * behind a commit or maintenance already under way or a backlog of writes. A stored row (an event, a log line, a dry-run result, an alert, a threat) is announced
  * when queued, and a request like marking the alerts read answers then: a refetch sooner can miss the change, and nothing would
  * fetch it again until the next message.
  */
