@@ -1311,32 +1311,58 @@ export interface Watchdog {
 }
 
 /**
+ * What a socket's watchdog makes of a check at `now` (wall-clock ms): the socket was last heard at `heard` and last checked at
+ * `checked`. Silence for longer than two of the server's pings is "dead"; but just after a pause (`woke`: the page shown again or
+ * back online, or a check that comes over 30 s after the one before) it is "wait": the frames queued during it are not heard yet.
+ */
+function verdict(now: number, heard: number, checked: number, woke: boolean): "alive" | "dead" | "wait" {
+  if (now - heard <= 75_000) return "alive";
+  return woke || now - checked > 30_000 ? "wait" : "dead";
+}
+
+/**
  * Watches an open socket of apctl's (the live one, a terminal) that a path which died without closing (a suspended laptop, a
  * NAT that forgot it, a frozen phone tab) leaves open but silent. The server sends `{"type":"ping"}` with each of its pings
  * (every 30 s, api.rs `PING`), so silence for longer than two of them means it is gone: `onDead` is called, once.
  *
  * Silence is measured on the wall clock (time asleep counts, which timers skip), checked every 15 s and as soon as the page
- * is shown again or back online: after a sleep a dead socket is noticed at once.
+ * is shown again or back online. After a pause (a sleep, a frozen tab) it is judged a second later, once the frames that
+ * arrived meanwhile have been let in: a healthy socket has a ping among them, a dead one is noticed then.
  */
 export function watchdog(onDead: () => void): Watchdog {
   let lastHeard = Date.now();
-  const check = () => {
+  let lastCheck = lastHeard;
+  let later: number | undefined;
+  const judge = () => {
+    later = undefined;
     if (Date.now() - lastHeard <= 75_000) return;
     stop();
     onDead();
   };
-  const shown = () => {
-    if (!document.hidden) check();
+  const check = (woke: boolean) => {
+    const now = Date.now();
+    const v = verdict(now, lastHeard, lastCheck, woke);
+    lastCheck = now;
+    // A wait already under way judges for this check too.
+    if (later !== undefined || v === "alive") return;
+    if (v === "dead") judge();
+    else later = window.setTimeout(judge, 1000);
   };
-  const timer = window.setInterval(check, 15_000);
+  const tick = () => check(false);
+  const wake = () => check(true);
+  const shown = () => {
+    if (!document.hidden) wake();
+  };
+  const timer = window.setInterval(tick, 15_000);
   document.addEventListener("visibilitychange", shown);
-  window.addEventListener("pageshow", check);
-  window.addEventListener("online", check);
+  window.addEventListener("pageshow", wake);
+  window.addEventListener("online", wake);
   const stop = () => {
     window.clearInterval(timer);
+    window.clearTimeout(later);
     document.removeEventListener("visibilitychange", shown);
-    window.removeEventListener("pageshow", check);
-    window.removeEventListener("online", check);
+    window.removeEventListener("pageshow", wake);
+    window.removeEventListener("online", wake);
   };
   return {
     heard() {
