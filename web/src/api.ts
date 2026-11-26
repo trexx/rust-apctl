@@ -1288,8 +1288,8 @@ const ADOPTION_EVENTS = new Set(["ap_pending", "ap_adopting", "ap_adopted", "ap_
 /** Event kinds that may change an AP's name, or which APs there are. */
 const NAME_EVENTS = new Set(["ap_seen", "ap_adopted", "ap_forgotten", "config_applied", "settings_changed", "settings_imported"]);
 
-/** Event kinds that change the channel plan and the RF views. */
-const RF_EVENTS = new Set(["ap_scan_done", "channel_plan", "radio_changed"]);
+/** Event kinds that change the channel plan and the RF views (a scan's end is told by `useChannelAi`). */
+const RF_EVENTS = new Set(["channel_plan", "radio_changed"]);
 
 /**
  * How long after queuing a write the server has committed it: its writer commits a batch once the batch's first write is a second
@@ -1492,7 +1492,7 @@ export function useLiveUpdates(): void {
           if (NAME_EVENTS.has(msg.kind)) invalidate(keys.deviceNames(), 5000);
           if (msg.kind.startsWith("ap_upgrade")) invalidate(keys.firmware());
           if (RF_EVENTS.has(msg.kind)) {
-            // A scan, a plan run or a channel change can change the plan, and what the radios hear.
+            // A plan run or a channel change can change the plan, and what the radios hear.
             for (const key of [keys.rfPlan(), keys.rfRadios(), keys.rfNeighbors(), keys.rfLinks()]) invalidate(key, 5000);
           }
           if (msg.kind === "channel_plan") invalidate(keys.channelAi());
@@ -1832,13 +1832,30 @@ export interface ChannelAiStatus {
   allowed: { ng: number[] | null; na: number[] | null };
 }
 
-/** Polls quickly while a run or a scan is under way. */
-export const useChannelAi = () =>
-  useQuery({
+/** The bands `prev` lists scans on and `next` lists none on: the server counts their scans as done. */
+const scansDone = (prev: ChannelAiStatus | undefined, next: ChannelAiStatus): string[] =>
+  [...new Set(prev?.scans.map((s) => s.band))].filter((band) => !next.scans.some((s) => s.band === band));
+
+/**
+ * Polls quickly while a run or a scan is under way. When a band's scans are done, the plan, the neighbours and the links are fetched
+ * again, `STORED` ms on: the scan's results come with each AP's next full inform, whose rows commit up to a second later.
+ */
+export function useChannelAi() {
+  const qc = useQueryClient();
+  return useQuery({
     queryKey: keys.channelAi(),
-    queryFn: getting<ChannelAiStatus>("/api/rf/channel-ai"),
+    queryFn: async ({ signal }) => {
+      const prev = qc.getQueryData<ChannelAiStatus>(keys.channelAi());
+      const next = await get<ChannelAiStatus>("/api/rf/channel-ai", signal);
+      if (scansDone(prev, next).length)
+        window.setTimeout(() => {
+          for (const key of [keys.rfPlan(), keys.rfNeighbors(), keys.rfLinks()]) void qc.invalidateQueries({ queryKey: key });
+        }, STORED);
+      return next;
+    },
     refetchInterval: (q) => (q.state.data?.running || q.state.data?.scans.length ? 5_000 : 60_000),
   });
+}
 export const startScan = (band: string) => send<{ scanning: Mac[] }>("POST", "/api/rf/scan", { band });
 export const runChannelAi = (bands?: string[]) => send<{ started: boolean }>("POST", "/api/rf/channel-ai/run", { bands });
 export const applyChannelPlan = (band: string, changes: { mac: Mac; name: string | null; from: number | null; to: number }[]) =>
