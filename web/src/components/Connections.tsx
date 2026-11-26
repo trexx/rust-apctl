@@ -9,7 +9,7 @@ import type {
   TimeSpan,
   Timings,
 } from "../api";
-import { band, clock, useNow } from "../format";
+import { band, clock, ms, useNow } from "../format";
 import {
   QueryState,
   Segmented,
@@ -28,13 +28,6 @@ const STAGE_NAME = [
   "first traffic",
   "",
 ];
-
-const ms = (v: number) =>
-  v < 1000
-    ? `${Math.round(v)} ms`
-    : v < 60000
-      ? `${(v / 1000).toFixed(1)} s`
-      : `${(v / 60000).toFixed(1)} min`;
 
 /** How long each step of joining took: association, authentication, DHCP, DNS. */
 function TimingBar({ t }: { t: Timings }) {

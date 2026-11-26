@@ -1,6 +1,7 @@
 import { Suspense } from "react";
 import { Link, Navigate, useLocation, useParams } from "react-router";
 import {
+  HttpError,
   useCanEdit,
   useClientNames,
   useDevice,
@@ -36,6 +37,7 @@ import {
   rates,
   uplinkText,
   useNow,
+  whole,
 } from "../format";
 import { MulticastPanel } from "../components/insights/Multicast";
 import {
@@ -75,6 +77,20 @@ function DevicePage({ mac }: { mac: string }) {
   // Read-only users get neither the editor's code nor the AP's settings.
   const canEdit = useCanEdit();
 
+  // A 404 is definite (forgotten, or never managed): the page it had shown
+  // is no longer the AP's, whatever was fetched before.
+  if (detail.error instanceof HttpError && detail.error.status === 404)
+    return (
+      <div className="page">
+        <div className="page-head">
+          <h1>{mac}</h1>
+        </div>
+        <div className="banner">
+          apctl doesn't manage this AP: it was forgotten, or never adopted.{" "}
+          <Link to="/">Back to the overview</Link>
+        </div>
+      </div>
+    );
   if (!detail.data) return <QueryNote q={detail} />;
   const { device: d, clients } = detail.data;
   const ap = d.snapshot.ap;
@@ -296,7 +312,7 @@ function ApCharts({ mac, range }: { mac: string; range: TimeSpan }) {
             title="CPU and memory"
             ts={ts}
             maxGap={SERIES_GAP}
-            format={(v) => `${Math.round(v)}%`}
+            format={pct}
             min={0}
             max={100}
             series={[
@@ -309,7 +325,7 @@ function ApCharts({ mac, range }: { mac: string; range: TimeSpan }) {
             ts={ts}
             maxGap={SERIES_GAP}
             height={120}
-            format={(v) => `${Math.round(v)}`}
+            format={whole}
             series={[
               {
                 label: "Clients",

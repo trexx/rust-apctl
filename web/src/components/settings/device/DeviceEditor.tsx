@@ -25,7 +25,8 @@ type DeviceForm = {
   led_override_color_brightness: number;
   outdoor_mode_override: NonNull<DeviceSettings, "outdoor_mode_override">;
   bandsteering_mode: NonNull<DeviceSettings, "bandsteering_mode">;
-  atf_enabled: boolean;
+  /** As the server sends it, which is what the render reads. */
+  atf_enabled: DeviceSettings["atf_enabled"];
   green_ap_enabled: boolean;
   resetbtn_enabled: NonNull<DeviceSettings, "resetbtn_enabled">;
   jumboframe_enabled: boolean;
@@ -43,7 +44,7 @@ function deviceForm(d: DeviceSettings): DeviceForm {
     led_override_color_brightness: d.led_override_color_brightness ?? 100,
     outdoor_mode_override: d.outdoor_mode_override ?? "default",
     bandsteering_mode: d.bandsteering_mode ?? "off",
-    atf_enabled: d.atf_enabled ?? false,
+    atf_enabled: d.atf_enabled,
     green_ap_enabled: d.green_ap_enabled ?? false,
     resetbtn_enabled: d.resetbtn_enabled ?? "on",
     jumboframe_enabled: d.jumboframe_enabled ?? false,
@@ -98,11 +99,14 @@ export function DeviceEditor({
       const before = radios0[i];
       const after = radios[i];
       const c = before && after ? changed(before, after) : {};
-      // As in the official UI, the power goes only with custom power: the AP
-      // reads it in any mode.
+      // A value goes only while its control shows. As in the official UI,
+      // the power only with custom power: the AP reads it in any mode.
       if (after?.tx_power_mode !== "custom") delete c.tx_power;
-      // And the sensitivity level only with it fixed.
+      // The sensitivity level with it fixed, the client limit and the
+      // minimum signal with their switches on.
       if (!after?.sens_level_enabled) delete c.sens_level;
+      if (!after?.loadbalance_enabled) delete c.maxsta;
+      if (!after?.min_rssi_enabled) delete c.min_rssi;
       return Object.keys(c).length ? { radio: x.radio, ...c } : null;
     })
     .filter(Boolean);

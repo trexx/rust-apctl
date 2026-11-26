@@ -12,6 +12,7 @@ import {
   retryTone,
   spanText,
   toneClass,
+  whole,
 } from "../format";
 import { COLORS, Chart, SpanPage, useTimeSpan } from "../components/Chart";
 import { QueryState, Signal } from "../components/common";
@@ -141,7 +142,7 @@ function WlanPanel({ w }: { w: Wlan }) {
           ts={w.series.ts}
           height={120}
           min={0}
-          format={(v) => `${Math.round(v)}`}
+          format={whole}
           series={[
             {
               label: "Clients",

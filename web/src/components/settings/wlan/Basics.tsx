@@ -2,8 +2,8 @@ import { useState } from "react";
 import { wlanPassphrase } from "../../../api";
 import type { WlanSettings } from "../../../api";
 import { errorText } from "../../common";
-import { ApChecklist, Row, Select, TextInput, Toggle, toggled } from "../form";
-import { PROTECTION, nameBytes, takesPassword } from "./form";
+import { ApChecklist, Row, Select, TextInput, Toggle } from "../form";
+import { PROTECTION, nameBytes, takesPassword, withBand } from "./form";
 import type { Protection, WlanSection } from "./form";
 import { SpeedLimitRow } from "./SpeedLimitRow";
 
@@ -44,10 +44,10 @@ export function Basics({
   setPassword: (v: string) => void;
   setProtection: (v: Protection) => void;
 }) {
-  const { form: f, set, bind } = w;
+  const { form: f, set, setForm, bind } = w;
   const bands = f.wlan_bands ?? [];
   const toggleBand = (b: string, on: boolean) =>
-    set("wlan_bands", toggled(bands, b, on));
+    setForm((x) => withBand(x, b, on, w.original));
   const aps = f.aps;
   const iot = f.enhanced_iot === true;
   // The networks the server lets an SSID go on, as the official UI offers
@@ -92,7 +92,7 @@ export function Basics({
         <Row
           label="Password"
           hint={
-            wlan
+            wlan?.has_passphrase
               ? "leave empty to keep it"
               : // WPA3 alone takes longer passwords; WPA2 (also in transition) stops at 63.
                 `8 to ${f.protection === "wpa3" ? 255 : 63} characters`
@@ -100,7 +100,7 @@ export function Basics({
         >
           <TextInput
             autoComplete="off"
-            placeholder={wlan?.has_passphrase ? "unchanged" : ""}
+            placeholder={wlan?.has_passphrase ? "unchanged" : "required"}
             value={password}
             onChange={setPassword}
           />

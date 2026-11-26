@@ -14,6 +14,26 @@ const WEEK_LABEL: Record<(typeof WEEK)[number], string> = {
   sat: "Sa",
 };
 
+/** A period's part within a day of its start: 1 to 1440 minutes, as an end at or before the start runs past midnight. */
+const withinDay = (start: number, end: number) =>
+  (end - start + 1440) % 1440 || 1440;
+
+/** The day of a period's end, counted from its start's day: a period of a day or less that ends at midnight ends the same day. */
+const endDay = (start: number, duration: number) =>
+  Math.floor((start + duration - (duration > 1440 ? 0 : 1)) / 1440);
+
+/** The duration after the end's time of day changes to `t`: a period over a day keeps its end on its day, a shorter one ends within a day of its start. */
+const withEnd = (start: number, duration: number, t: number) =>
+  duration > 1440
+    ? endDay(start, duration) * 1440 + t - start
+    : withinDay(start, t);
+
+/** The duration after the start's time of day changes to `s`: a period over a day keeps its end where it is, a shorter one its end's time of day. */
+const withStart = (start: number, duration: number, s: number) =>
+  duration > 1440
+    ? start + duration - s
+    : withinDay(s, (start + duration) % 1440);
+
 /** Blackout periods: when the SSID is off. An end at or before the start runs past midnight. */
 export function ScheduleEditor({
   value,
@@ -43,7 +63,7 @@ export function ScheduleEditor({
       {list.map((e, i) => {
         const start = e.start_hour * 60 + e.start_minute;
         const end = (start + e.duration_minutes) % 1440;
-        const days = Math.floor((start + e.duration_minutes - 1) / 1440);
+        const days = endDay(start, e.duration_minutes);
         return (
           <div key={i} className="form-row">
             <div className="form-label">
@@ -76,7 +96,7 @@ export function ScheduleEditor({
                     update(i, {
                       start_hour: Math.floor(s / 60),
                       start_minute: s % 60,
-                      duration_minutes: (end - s + 1440) % 1440 || 1440,
+                      duration_minutes: withStart(start, e.duration_minutes, s),
                     });
                   }}
                 />
@@ -87,12 +107,19 @@ export function ScheduleEditor({
                   value={time(end)}
                   onChange={(t) =>
                     update(i, {
-                      duration_minutes:
-                        (minutesOf(t) - start + 1440) % 1440 || 1440,
+                      duration_minutes: withEnd(
+                        start,
+                        e.duration_minutes,
+                        minutesOf(t),
+                      ),
                     })
                   }
                 />
-                {days > 0 && <span className="muted"> next day</span>}
+                {days > 0 && (
+                  <span className="muted">
+                    {days === 1 ? " next day" : ` +${days} days`}
+                  </span>
+                )}
               </label>
               <button
                 className="btn small"

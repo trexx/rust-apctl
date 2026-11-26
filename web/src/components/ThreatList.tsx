@@ -3,7 +3,7 @@ import { Link } from "react-router";
 import { ackThreat, keys, useCanEdit, useThreats } from "../api";
 import type { ThreatFinding } from "../api";
 import { ago, band, dbm, duration, useNow } from "../format";
-import { ErrorNote, QueryNote, Signal, TextField, useRunner } from "./common";
+import { Outcome, QueryNote, Signal, TextField, useRunner } from "./common";
 import { KIND_LABEL } from "./Threats";
 
 const SEVERITY_LABEL = { high: "High", medium: "Medium", low: "Low" };
@@ -11,8 +11,7 @@ const SEVERITY_LABEL = { high: "High", medium: "Medium", low: "Low" };
 function Finding({ f, readOnly }: { f: ThreatFinding; readOnly: boolean }) {
   const [noting, setNoting] = useState(false);
   const [note, setNote] = useState("");
-  // The engine writes asynchronously: refresh once it has.
-  const { busy, msg, run } = useRunner([keys.threats()], 1500);
+  const { busy, msg, run } = useRunner([keys.threats()]);
   const now = useNow();
   const ack = (on: boolean, why?: string) =>
     void run(async () => {
@@ -114,7 +113,7 @@ function Finding({ f, readOnly }: { f: ThreatFinding; readOnly: boolean }) {
           </div>
         ))
       )}
-      {msg && !msg.ok && <ErrorNote error={msg.text} />}
+      <Outcome msg={msg} />
     </div>
   );
 }

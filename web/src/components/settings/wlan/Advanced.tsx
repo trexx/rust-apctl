@@ -134,7 +134,6 @@ export function Advanced({
       <Row label="Minimum data rates">
         <Select
           {...bind("minrate_setting_preference")}
-          fallback="auto"
           options={[
             ["auto", "Automatic"],
             ["manual", "Manual"],
@@ -248,7 +247,6 @@ export function Advanced({
         {f.mac_filter_enabled === true && (
           <Select
             {...bind("mac_filter_policy")}
-            fallback="allow"
             options={[
               ["allow", "Only these may join"],
               ["deny", "These may not join"],

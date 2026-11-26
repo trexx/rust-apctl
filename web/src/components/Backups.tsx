@@ -1,6 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import {
+  HttpError,
   createBackup,
   deleteBackup,
   keys,
@@ -60,6 +62,10 @@ const ON_MONTHDAY = Array.from(
   { length: 28 },
   (_, i) => [i + 1, `on day ${i + 1}`] as const,
 );
+/** The largest upload the server takes (backup.rs `UPLOAD_LIMIT`), and its refusal. */
+const UPLOAD_LIMIT = 2 ** 30;
+const TOO_LARGE = "the backup is too large (1 GiB at most)";
+
 const KIND: Record<BackupMeta["kind"], string> = {
   auto: "Automatic",
   manual: "Manual",
@@ -274,8 +280,8 @@ function ConfirmRestore({
       <div>
         <b>Restore {what}?</b> apctl saves its current state as a backup first,
         then restarts with the restored data; it is back within a minute. A
-        settings-only backup keeps the current statistics and logs. You will
-        need to sign in again.
+        settings-only backup keeps the current statistics, logs, events and
+        client history. You will need to sign in again.
       </div>
       <div className="backup-row">
         <button
@@ -299,7 +305,7 @@ export function BackupSection() {
   const now = useNow();
   const [days, setDays] = useState(0);
   // Only failures are reported; success shows in the list.
-  const { busy, msg, run } = useRunner([keys.backups()], 300);
+  const { busy, msg, run } = useRunner([keys.backups()]);
   const [confirm, setConfirm] = useState<{
     name?: string;
     staged?: string;
@@ -314,6 +320,32 @@ export function BackupSection() {
     before: string | null;
   } | null>(null);
   const gaveUp = useRestartWatch(restarting);
+  // The schedule (checked every minute) changes the list on its own: it is
+  // refetched 90 s after the next run is due, and at most every minute (a
+  // browser clock ahead of apctl's would see that time as past). While no
+  // backup from that run is listed (it may still be running, or the fetch
+  // failed), it is refetched every minute for up to 30 minutes after it was due.
+  const qc = useQueryClient();
+  const due = useRef<number | null>(null);
+  const nextRun = b.data?.next_run ?? null;
+  const newest = b.data?.backups.reduce((m, x) => Math.max(m, x.created), 0);
+  useEffect(() => {
+    const now = Date.now();
+    const waited = due.current;
+    const late = waited !== null && now >= waited * 1000;
+    let wait: number;
+    if (late && now < waited * 1000 + 30 * 60_000 && (newest ?? 0) < waited)
+      wait = 60_000;
+    else if (nextRun !== null && !(late && nextRun <= waited)) {
+      due.current = nextRun;
+      wait = nextRun * 1000 + 90_000 - now;
+    } else return;
+    const t = window.setTimeout(
+      () => void qc.invalidateQueries({ queryKey: keys.backups() }),
+      Math.min(Math.max(wait, 60_000), 2 ** 31 - 1),
+    );
+    return () => window.clearTimeout(t);
+  }, [nextRun, newest, b.dataUpdatedAt, b.errorUpdatedAt, qc]);
 
   // apctl's API is down while it restarts, so these come before the fetch error.
   if (restarting && gaveUp)
@@ -406,9 +438,11 @@ export function BackupSection() {
             accept=".apb"
             disabled={busy}
             onFile={(f) =>
-              void run(async () =>
-                setUploaded({ ...(await uploadBackup(f)), file: f.name }),
-              )
+              void run(async () => {
+                // Refused at once: the server would read it up to the limit first.
+                if (f.size > UPLOAD_LIMIT) throw new Error(TOO_LARGE);
+                setUploaded({ ...(await uploadBackup(f)), file: f.name });
+              })
             }
           >
             Restore from a file…
@@ -450,10 +484,23 @@ export function BackupSection() {
           onConfirm={() =>
             void run(async () => {
               const before = await whoAnswers();
-              await restoreBackup({
-                name: confirm.name,
-                staged: confirm.staged,
-              });
+              try {
+                await restoreBackup({
+                  name: confirm.name,
+                  staged: confirm.staged,
+                });
+              } catch (e) {
+                // The staged upload expired (kept an hour): its banner goes.
+                if (
+                  confirm.staged &&
+                  e instanceof HttpError &&
+                  e.status === 404
+                ) {
+                  setUploaded(null);
+                  setConfirm(null);
+                }
+                throw e;
+              }
               setRestarting({ before });
             })
           }

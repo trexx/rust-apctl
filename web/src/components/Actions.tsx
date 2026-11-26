@@ -1,6 +1,8 @@
 import { Suspense, useState } from "react";
+import { useNavigate } from "react-router";
 import {
   blockClient,
+  clientControlsKey,
   forgetAp,
   keys,
   kickClient,
@@ -53,6 +55,7 @@ export function DeviceActions({
   const { can, why } = useCanAct();
   const { busy, msg, run } = useRunner([keys.device(mac), keys.devices()]);
   const [terminal, setTerminal] = useState(false);
+  const navigate = useNavigate();
   if (!can && !why) return null;
   const off = !can || busy || !online;
   return (
@@ -112,6 +115,8 @@ export function DeviceActions({
             ) &&
             void run(async () => {
               const r = await forgetAp(mac);
+              // Gone at once (it was offline): its page has nothing left to show.
+              if (r.forgotten) void navigate("/");
               return r.forgetting
                 ? "It resets with its next report and is then removed."
                 : "Removed.";
@@ -162,6 +167,7 @@ export function ClientActions({
   // A speed limit also changes who uses each group.
   const { busy, msg, run } = useRunner([
     keys.client(mac),
+    clientControlsKey(mac),
     keys.clients(),
     keys.settings("usergroups"),
   ]);

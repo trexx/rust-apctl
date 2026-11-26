@@ -12,6 +12,7 @@ import {
   SERIES_GAP,
   SIGNAL,
   band,
+  bandChannel,
   bytes,
   compact,
   dbm,
@@ -19,9 +20,12 @@ import {
   multicastTone,
   pct,
   pct1,
+  perSecond,
   rate,
+  tenths,
   toneClass,
   unit,
+  whole,
 } from "../format";
 import type { Tone } from "../format";
 
@@ -244,7 +248,7 @@ export function RadioActivity({
             title="Client activity"
             ts={x.ts}
             format={rate}
-            formatRight={(v) => `${Math.round(v)}`}
+            formatRight={whole}
             series={[
               {
                 label: "To clients",
@@ -273,7 +277,7 @@ export function RadioActivity({
             ts={x.ts}
             height={130}
             min={0}
-            format={(v) => `${v.toFixed(v < 10 ? 1 : 0)}%`}
+            format={(v) => `${tenths(v)}%`}
             series={[
               {
                 label: "TX retries",
@@ -291,7 +295,7 @@ export function RadioActivity({
             title="Packets and multicast"
             ts={x.ts}
             height={130}
-            format={(v) => `${v.toFixed(v < 10 ? 1 : 0)}/s`}
+            format={perSecond}
             formatRight={pct}
             rightMax={100}
             series={[
@@ -370,9 +374,7 @@ function VapRow({
             {open ? "▾" : "▸"} {vap.essid}
           </button>
         </td>
-        <td>
-          {band(vap.radio)} ch {vap.channel}
-        </td>
+        <td>{bandChannel(vap.radio, vap.channel)}</td>
         <td>{vap.num_sta}</td>
         <td>
           <Signal dbm={vap.avg_client_signal} />

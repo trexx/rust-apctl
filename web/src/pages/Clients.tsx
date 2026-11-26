@@ -160,8 +160,6 @@ function ClientList({ tabs }: { tabs: ReactNode }) {
     [clients.data, showGone, f, sort],
   );
 
-  if (!clients.data) return <QueryNote q={clients} />;
-
   const th = (key: SortKey, label: string) => (
     <SortHeader
       k={key}
@@ -181,7 +179,7 @@ function ClientList({ tabs }: { tabs: ReactNode }) {
       <div className="page-head">
         <h1>Clients</h1>
         {tabs}
-        <span className="muted">{rows.length} shown</span>
+        {clients.data && <span className="muted">{rows.length} shown</span>}
         <span className="spacer" />
         <Toggle
           value={showGone}
@@ -195,31 +193,40 @@ function ClientList({ tabs }: { tabs: ReactNode }) {
           onChange={setFilter}
         />
       </div>
-      <div className="panel">
-        <table className="table">
-          <thead>
-            <tr>
-              {th("name", "Client")}
-              <th>IP</th>
-              {th("ap", "AP")}
-              {th("essid", "SSID")}
-              <th>Band</th>
-              {th("signal", "Signal")}
-              {th("rate", "Rate (down/up)")}
-              <th>Wi-Fi</th>
-              {th("uptime", "Connected")}
-              {th("last_seen", "Last seen")}
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map((c) => (
-              // Only a disconnected row shows how long ago it was seen, so a
-              // connected one needn't re-render as time passes.
-              <ClientRow key={c.sample.mac} c={c} now={c.connected ? 0 : now} />
-            ))}
-          </tbody>
-        </table>
-      </div>
+      {/* The head and its tabs stay while the list loads or has failed. */}
+      {!clients.data ? (
+        <QueryNote q={clients} panel />
+      ) : (
+        <div className="panel">
+          <table className="table">
+            <thead>
+              <tr>
+                {th("name", "Client")}
+                <th>IP</th>
+                {th("ap", "AP")}
+                {th("essid", "SSID")}
+                <th>Band</th>
+                {th("signal", "Signal")}
+                {th("rate", "Rate (down/up)")}
+                <th>Wi-Fi</th>
+                {th("uptime", "Connected")}
+                {th("last_seen", "Last seen")}
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((c) => (
+                // Only a disconnected row shows how long ago it was seen, so a
+                // connected one needn't re-render as time passes.
+                <ClientRow
+                  key={c.sample.mac}
+                  c={c}
+                  now={c.connected ? 0 : now}
+                />
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
     </div>
   );
 }

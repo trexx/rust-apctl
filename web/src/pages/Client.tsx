@@ -7,6 +7,7 @@ import {
   setAlias,
   useCanEdit,
   useClient,
+  useClientControls,
   useDeviceNamesQuery,
   useEvents,
   useSeries,
@@ -16,6 +17,7 @@ import {
   Dot,
   ErrorNote,
   EventList,
+  Outcome,
   QueryState,
   Signal,
   Stat,
@@ -35,6 +37,7 @@ import {
   moved,
   rate,
   rates,
+  tenths,
   useNow,
   wifiText,
 } from "../format";
@@ -83,6 +86,10 @@ function ClientPage({ mac }: { mac: string }) {
   // What was fetched stays up when a refetch fails.
   const unknown =
     !c && client.error instanceof HttpError && client.error.status === 404;
+  // The settings may still block, lock or limit a client apctl has no record
+  // of (one that only failed to join): its controls come from them.
+  const controls = useClientControls(mac, unknown);
+  const ctl = c ?? controls.data;
 
   return (
     <SpanPage
@@ -101,24 +108,28 @@ function ClientPage({ mac }: { mac: string }) {
         />
       }
     >
-      <ClientActions
-        mac={mac}
-        name={name}
-        connected={c?.connected ?? false}
-        blocked={c?.blocked ?? false}
-        lockedTo={c?.locked_to ?? null}
-        aps={apNames}
-        usergroupId={c?.usergroup_id ?? null}
-      />
-      {c?.blocked && (
+      {/* An unknown client's controls show once they are read. */}
+      {(!unknown || controls.data) && (
+        <ClientActions
+          mac={mac}
+          name={name}
+          connected={c?.connected ?? false}
+          blocked={ctl?.blocked ?? false}
+          lockedTo={ctl?.locked_to ?? null}
+          aps={apNames}
+          usergroupId={ctl?.usergroup_id ?? null}
+        />
+      )}
+      {unknown && controls.error && <ErrorNote error={controls.error} />}
+      {ctl?.blocked && (
         <div className="banner">
           Blocked: no AP lets this device join any SSID.
         </div>
       )}
-      {c?.locked_to && (
+      {ctl?.locked_to && (
         <div className="banner">
-          Locked to {names[c.locked_to] ?? c.locked_to}: the other APs refuse
-          it.
+          Locked to {names[ctl.locked_to] ?? ctl.locked_to}: the other APs
+          refuse it.
         </div>
       )}
       {unknown ? (
@@ -238,7 +249,7 @@ function ClientPage({ mac }: { mac: string }) {
                 title="Retries and latency"
                 ts={ts}
                 maxGap={SERIES_GAP}
-                format={(v) => v.toFixed(v < 10 ? 1 : 0)}
+                format={tenths}
                 series={[
                   {
                     label: "TX retries/s",
@@ -340,7 +351,7 @@ function AliasHeader(p: {
         <button type="button" className="btn" onClick={() => setEditing(false)}>
           Cancel
         </button>
-        {msg && !msg.ok && <span className="error small">{msg.text}</span>}
+        <Outcome msg={msg} inline />
         <span className="muted small">
           Leave both empty to remove the alias.
         </span>

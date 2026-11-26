@@ -1,4 +1,5 @@
 import type { WlanFields, WlanSettings, WlanSettingsList } from "../../../api";
+import { toggled } from "../form";
 import type { Option, SettingsForm } from "../form";
 
 export type Protection = WlanSettings["protection"];
@@ -25,6 +26,10 @@ export function wlanForm(w: WlanSettings | null): WlanForm {
       group_rekey: 0,
       // Unset, client isolation follows Guest; a new SSID has it off.
       l2_isolation: false,
+      // Their controls have no fallback (a stored SSID's view always has
+      // them, as the APs read them): a new SSID is created with these.
+      minrate_setting_preference: "auto",
+      mac_filter_policy: "allow",
     };
   const {
     id: _id,
@@ -62,6 +67,68 @@ export function badRekey({ form, original }: SettingsForm<WlanForm>) {
   return n !== original.group_rekey && n > 0 && n < 60;
 }
 
+/**
+ * The DTIM lock set to `on`: on holds the 2.4 GHz DTIM at 3, off puts back
+ * the one the editor opened with.
+ */
+export const withDtimLock = (
+  x: WlanForm,
+  on: boolean,
+  original: WlanForm,
+): WlanForm => ({
+  ...x,
+  iot_dtim_lock: on,
+  dtim_ng: on ? 3 : original.dtim_ng,
+});
+
+const dualBand = (bands: string[]) =>
+  bands.includes("2g") && bands.includes("5g");
+
+/**
+ * Band `b` added or removed, with what needs the bands going off with them
+ * (the server refuses them otherwise): band steering unless the bands are
+ * 2.4 and 5 GHz, the IoT locks without 2.4 GHz. Only a switch that is on is
+ * turned off, so an unset one stays unset and out of the patch. When the
+ * bands they need come back, the switches the editor opened with on are put
+ * back on, so unticking and re-ticking a band changes nothing.
+ */
+export function withBand(
+  x: WlanForm,
+  b: string,
+  on: boolean,
+  original: WlanForm,
+): WlanForm {
+  const was = x.wlan_bands ?? [];
+  const bands = toggled(was, b, on);
+  let next: WlanForm = { ...x, wlan_bands: bands };
+  if (!dualBand(bands)) {
+    if (x.no2ghz_oui === true) next.no2ghz_oui = false;
+  } else if (!dualBand(was) && original.no2ghz_oui === true)
+    next.no2ghz_oui = true;
+  if (!bands.includes("2g")) {
+    if (x.iot_channel_lock === true) next.iot_channel_lock = false;
+    if (x.iot_dtim_lock === true) next = withDtimLock(next, false, original);
+  } else if (!was.includes("2g")) {
+    if (original.iot_channel_lock === true) next.iot_channel_lock = true;
+    if (original.iot_dtim_lock === true)
+      next = { ...next, iot_dtim_lock: true, dtim_ng: original.dtim_ng };
+  }
+  return next;
+}
+
+/**
+ * The fields the form hides behind a switch or a mode: a value typed and then
+ * hidden is not sent.
+ */
+export function hiddenFields(f: WlanForm): (keyof WlanForm)[] {
+  const out: (keyof WlanForm)[] = [];
+  if (f.dns_assistance_mode !== "manual") out.push("dns_assistance_servers");
+  if (f.mac_filter_enabled !== true)
+    out.push("mac_filter_policy", "mac_filter_list");
+  if (f.mdns_proxy_mode !== "custom") out.push("mdns_proxy_custom");
+  return out;
+}
+
 /** What each section of the SSID editor gets. */
 export interface WlanSection {
   w: SettingsForm<WlanForm>;
@@ -74,6 +141,16 @@ export interface WlanSection {
  */
 export const takesPassword = (p: Protection, wlan: WlanSettings | null) =>
   p === null ? wlan?.psk === true : p !== "open";
+
+/**
+ * A password needed and not typed: the SSID takes one and has none stored
+ * (a new one, or one switched from open), which the server refuses.
+ */
+export const needsPassword = (
+  p: Protection,
+  wlan: WlanSettings | null,
+  password: string,
+) => takesPassword(p, wlan) && !password && !wlan?.has_passphrase;
 
 export const PROTECTION: Option<NonNullable<Protection>>[] = [
   ["wpa2_wpa3", "WPA2/WPA3 Personal"],
