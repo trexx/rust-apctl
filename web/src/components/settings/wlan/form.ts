@@ -81,11 +81,16 @@ export const withDtimLock = (
   dtim_ng: on ? 3 : original.dtim_ng,
 });
 
+const dualBand = (bands: string[]) =>
+  bands.includes("2g") && bands.includes("5g");
+
 /**
  * Band `b` added or removed, with what needs the bands going off with them
  * (the server refuses them otherwise): band steering unless the bands are
  * 2.4 and 5 GHz, the IoT locks without 2.4 GHz. Only a switch that is on is
- * turned off, so an unset one stays unset and out of the patch.
+ * turned off, so an unset one stays unset and out of the patch. When the
+ * bands they need come back, the switches the editor opened with on are put
+ * back on, so unticking and re-ticking a band changes nothing.
  */
 export function withBand(
   x: WlanForm,
@@ -93,14 +98,21 @@ export function withBand(
   on: boolean,
   original: WlanForm,
 ): WlanForm {
-  const bands = toggled(x.wlan_bands ?? [], b, on);
+  const was = x.wlan_bands ?? [];
+  const bands = toggled(was, b, on);
   let next: WlanForm = { ...x, wlan_bands: bands };
-  const has2g = bands.includes("2g");
-  if (x.no2ghz_oui === true && !(has2g && bands.includes("5g")))
-    next.no2ghz_oui = false;
-  if (!has2g && x.iot_channel_lock === true) next.iot_channel_lock = false;
-  if (!has2g && x.iot_dtim_lock === true)
-    next = withDtimLock(next, false, original);
+  if (!dualBand(bands)) {
+    if (x.no2ghz_oui === true) next.no2ghz_oui = false;
+  } else if (!dualBand(was) && original.no2ghz_oui === true)
+    next.no2ghz_oui = true;
+  if (!bands.includes("2g")) {
+    if (x.iot_channel_lock === true) next.iot_channel_lock = false;
+    if (x.iot_dtim_lock === true) next = withDtimLock(next, false, original);
+  } else if (!was.includes("2g")) {
+    if (original.iot_channel_lock === true) next.iot_channel_lock = true;
+    if (original.iot_dtim_lock === true)
+      next = { ...next, iot_dtim_lock: true, dtim_ng: original.dtim_ng };
+  }
   return next;
 }
 
