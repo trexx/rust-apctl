@@ -14,6 +14,10 @@ const WEEK_LABEL: Record<(typeof WEEK)[number], string> = {
   sat: "Sa",
 };
 
+/** A period's part within a day of its start: 1 to 1440 minutes, as an end at or before the start runs past midnight. */
+const withinDay = (start: number, end: number) =>
+  (end - start + 1440) % 1440 || 1440;
+
 /** Blackout periods: when the SSID is off. An end at or before the start runs past midnight. */
 export function ScheduleEditor({
   value,
@@ -44,6 +48,9 @@ export function ScheduleEditor({
         const start = e.start_hour * 60 + e.start_minute;
         const end = (start + e.duration_minutes) % 1440;
         const days = Math.floor((start + e.duration_minutes - 1) / 1440);
+        // A period can last up to a week: its whole days beyond the part
+        // within a day of its start are kept when a time changes.
+        const extra = Math.max(0, e.duration_minutes - withinDay(start, end));
         return (
           <div key={i} className="form-row">
             <div className="form-label">
@@ -76,7 +83,7 @@ export function ScheduleEditor({
                     update(i, {
                       start_hour: Math.floor(s / 60),
                       start_minute: s % 60,
-                      duration_minutes: (end - s + 1440) % 1440 || 1440,
+                      duration_minutes: extra + withinDay(s, end),
                     });
                   }}
                 />
@@ -87,12 +94,15 @@ export function ScheduleEditor({
                   value={time(end)}
                   onChange={(t) =>
                     update(i, {
-                      duration_minutes:
-                        (minutesOf(t) - start + 1440) % 1440 || 1440,
+                      duration_minutes: extra + withinDay(start, minutesOf(t)),
                     })
                   }
                 />
-                {days > 0 && <span className="muted"> next day</span>}
+                {days > 0 && (
+                  <span className="muted">
+                    {days === 1 ? " next day" : ` +${days} days`}
+                  </span>
+                )}
               </label>
               <button
                 className="btn small"
