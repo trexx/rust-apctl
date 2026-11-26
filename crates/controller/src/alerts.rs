@@ -5,7 +5,8 @@
 //! after 4 minutes without contact, at most twice a day per AP (after that,
 //! one "keeps dropping off" alert a day), and its return is reported with how
 //! long it was gone. A drop past that limit that lasts an hour is reported as
-//! offline after all (apctl's own: what the official does then is not known).
+//! offline after all (apctl's own: what the official does then is not known);
+//! a restart during the drop counts the hour from the restart.
 //! Suspicious networks, AP restarts, firmware changes,
 //! radar and applied configs come from events as they happen. Wi-Fi health
 //! thresholds are apctl's own (the official controller has none): sustained
@@ -40,7 +41,8 @@ const OFFLINE_AFTER: Ts = 240;
 /// (its interval is not known yet, so the longest active mode asks for).
 const UNHEARD_AFTER: Ts = crate::active::MAX_INFORM_INTERVAL * crate::engine::OFFLINE_INTERVALS;
 /// A drop not reported as offline (the day's two were used up) is reported once
-/// it has lasted this long.
+/// it has lasted this long, counted from the watcher's start or a jump of the
+/// wall clock if later (as the silence of an AP not heard from since is).
 const LASTING: Ts = 3600;
 /// The AP status is checked this often (seconds).
 const STATUS_EVERY: Ts = 30;
@@ -1250,7 +1252,7 @@ mod tests {
         // The third drop is summarised, as without the restart.
         let mut again = restart(2700).await;
         assert_eq!(again.aps.check(3000, ap, 2700), Some(ApChange::Flapping { times: 3 }));
-        // Had it lasted, it would have been reported an hour on, as without the restart.
+        // Had it lasted, it would have been reported an hour after the restart (here also its last contact).
         let mut lasting = restart(2700).await;
         lasting.aps.check(3000, ap, 2700);
         assert_eq!(lasting.aps.check(2700 + LASTING, ap, 2700), Some(ApChange::Offline { last_seen: 2700 }));
