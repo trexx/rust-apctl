@@ -1430,6 +1430,23 @@ function takeDue(pending: Map<string, Waiting>, last: Map<string, number>, now: 
 }
 
 /**
+ * The tab is hidden: each waiting invalidation's key is marked `stale`, for React Query's refetch on return, and a stored row's
+ * follow-up (`again`) is kept, due at its own time, since that refetch may come before the row is committed.
+ */
+function sleepWaiting(pending: Map<string, Waiting>, stale: (key: QueryKey) => void) {
+  for (const [id, p] of pending) {
+    stale(p.key);
+    if (p.again === undefined) pending.delete(id);
+    else pending.set(id, { key: p.key, gap: p.gap, due: p.again });
+  }
+}
+
+/** The tab is shown again at `now`: the follow-ups due by then are covered by the refetch on return, which their keys are stale for. */
+function wakeWaiting(pending: Map<string, Waiting>, now: number) {
+  for (const [id, p] of pending) if (p.due <= now) pending.delete(id);
+}
+
+/**
  * Keeps queries fresh from the server's WebSocket: device and client changes
  * invalidate the cached lists, new events and logs refetch the lists whose
  * filters they match.
@@ -1437,7 +1454,8 @@ function takeDue(pending: Map<string, Waiting>, last: Map<string, number>, now: 
  * Invalidations are batched (a burst of messages causes one refetch), the busy
  * lists are refreshed at most every few seconds, and nothing is refetched while
  * the tab is hidden: what changed meanwhile is only marked stale, and React
- * Query's own refetch on return catches it up (once). After a reconnect
+ * Query's own refetch on return catches it up (once), followed by one more for a
+ * stored row announced less than `STORED` ms before the return. After a reconnect
  * everything is refetched, since messages sent meanwhile are lost.
  */
 export function useLiveUpdates(): void {
@@ -1456,17 +1474,30 @@ export function useLiveUpdates(): void {
     // which a change of the clock doesn't move.
     const pending = new Map<string, Waiting>();
     const last = new Map<string, number>();
+    // Set from the tab's hiding until it is shown: `pending` then holds only the stored rows' follow-ups (`sleepWaiting`).
+    let asleep = false;
 
     /** Marks `key` stale without refetching: the refetch on the tab's return picks it up. */
     const markStale = (key: QueryKey) => void qc.invalidateQueries({ queryKey: key, refetchType: "none" });
+    const sleep = () => {
+      if (asleep) return;
+      asleep = true;
+      window.clearTimeout(flushTimer);
+      flushTimer = undefined;
+      flushAt = Infinity;
+      sleepWaiting(pending, markStale);
+    };
+    const shown = () => {
+      if (document.hidden) return sleep();
+      if (!asleep) return;
+      asleep = false;
+      wakeWaiting(pending, performance.now());
+      schedule();
+    };
     const flush = () => {
       flushTimer = undefined;
       flushAt = Infinity;
-      if (document.hidden) {
-        for (const p of pending.values()) markStale(p.key);
-        pending.clear();
-        return;
-      }
+      if (document.hidden) return sleep();
       for (const key of takeDue(pending, last, performance.now())) void qc.invalidateQueries({ queryKey: key });
       schedule();
     };
@@ -1482,10 +1513,18 @@ export function useLiveUpdates(): void {
     /**
      * Invalidates `key` in 750 ms, or `STORED` ms for a row the server announces before it commits it (`stored`), as `enqueue`
      * queues it: a burst of messages in that time causes one refetch, and no sooner than `gap` ms after the last. While the tab
-     * is hidden, it is only marked stale.
+     * is hidden, it is only marked stale, and a stored row's message is followed up at its own time once the tab is shown.
      */
     const invalidate = (key: QueryKey, gap = 0, stored = false) => {
-      if (document.hidden) return markStale(key);
+      if (document.hidden) {
+        sleep();
+        markStale(key);
+        if (stored) {
+          const id = JSON.stringify(key);
+          pending.set(id, { key, gap, due: Math.max(pending.get(id)?.due ?? -Infinity, performance.now() + STORED) });
+        }
+        return;
+      }
       enqueue(pending, last, JSON.stringify(key), key, performance.now(), gap, stored);
       schedule();
     };
@@ -1617,6 +1656,7 @@ export function useLiveUpdates(): void {
       };
       socket.onclose = (e) => lost(e.code);
     };
+    document.addEventListener("visibilitychange", shown);
     connect();
     return () => {
       closed = true;
@@ -1624,6 +1664,7 @@ export function useLiveUpdates(): void {
       window.clearTimeout(reconnectTimer);
       dog?.stop();
       window.clearTimeout(flushTimer);
+      document.removeEventListener("visibilitychange", shown);
     };
   }, [qc]);
 }
