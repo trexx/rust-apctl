@@ -62,11 +62,26 @@ pub(crate) fn bounded(from: Option<Ts>, to: Option<Ts>, range: Ts) -> (Ts, Ts, u
     (from, to, store::tier_for(from, to, now))
 }
 
-/// Bucket width for charts: a few hundred points whatever the range.
-pub(crate) fn bucket_for(range: Ts, tier: usize) -> Ts {
-    let min = TIERS[tier].step.max(60);
-    let target = (range / 288).max(min);
-    [60, 300, 900, 1800, 3600, 3 * 3600, 6 * 3600, 86400].into_iter().find(|b| *b >= target).unwrap_or(86400)
+/// Bucket width for charts: a few hundred points whatever the range, and no
+/// bucket narrower than the tier's samples are apart. On the raw tier that is
+/// 60 s while every AP reports at least that often (`interval`: the longest
+/// inform interval in use, see [`longest_interval`]), else 120 s, which covers
+/// the longest there is ([`crate::active::MAX_INFORM_INTERVAL`]): a site-wide
+/// series adds up the SSIDs with a sample in the bucket, so a bucket an AP did
+/// not report in would count that AP's clients and traffic as none. 120 s is
+/// only that floor: a window long enough for wider buckets gets them as usual.
+pub(crate) fn bucket_for(range: Ts, tier: usize, interval: Ts) -> Ts {
+    let step = TIERS[tier].step;
+    let target = (range / 288).max(step);
+    let bucket = [60, 300, 900, 1800, 3600, 3 * 3600, 6 * 3600, 86400].into_iter().find(|b| *b >= target).unwrap_or(86400);
+    if step == 0 && interval > 60 { bucket.max(120) } else { bucket }
+}
+
+/// The longest inform interval among the APs in the live view that are online or
+/// reported at or after `from` (0 without any): the APs whose samples a window
+/// from `from` can hold.
+pub(crate) fn longest_interval(live: &Live, from: Ts) -> Ts {
+    live.devices.values().filter(|d| d.online || d.last_seen >= from).map(|d| d.interval).max().unwrap_or(0)
 }
 
 /// One interval between consecutive samples of a series.
@@ -160,8 +175,6 @@ pub(crate) type Loaded = BTreeMap<String, (Vec<String>, Samples)>;
 /// Which rows of a metrics table to load.
 #[derive(Clone, Copy)]
 pub(crate) enum Only<'a> {
-    /// The rows with this value in this column.
-    Is(&'a str, &'a str),
     /// The rows with one of these values in this column (one AP's SSIDs, by
     /// BSSID: the table's key, so its own index is used).
     In(&'a str, &'a [String]),
@@ -223,6 +236,13 @@ pub(crate) fn client_name(live: &Live, mac: Option<inform::Mac>) -> Option<&str>
     alias.or_else(|| live.clients.get(&mac)?.sample.hostname.as_deref()).filter(|n| !n.is_empty())
 }
 
+/// How long before a window a tier is read from, so that the sample before the
+/// window's first is read too: twice the longest interval between two samples
+/// (a raw sample covers at most the longest inform interval before it).
+pub(crate) fn look_behind(tier: usize) -> Ts {
+    TIERS[tier].step.max(crate::active::MAX_INFORM_INTERVAL) * 2
+}
+
 /// Loads a metrics table's samples in range, grouped by key.
 pub(crate) fn load(c: &Connection, spec: Spec, tier: usize, from: Ts, to: Ts) -> anyhow::Result<Loaded> {
     let (sql, params) = load_query(&spec, tier, from, to)?;
@@ -262,16 +282,9 @@ pub(crate) fn load(c: &Connection, spec: Spec, tier: usize, from: Ts, to: Ts) ->
 fn load_query(spec: &Spec, tier: usize, from: Ts, to: Ts) -> anyhow::Result<(String, Vec<Sql>)> {
     let &Spec { table, key, extra, cols, only } = spec;
     let suffix = TIERS[tier].suffix;
-    // Twice the longest interval between two samples, so the one before the window is read.
-    // A raw sample covers at most the longest inform interval before it.
-    let step = TIERS[tier].step.max(crate::active::MAX_INFORM_INTERVAL) * 2;
-    let mut params = vec![Sql::Integer(from), Sql::Integer(to), Sql::Integer(step)];
+    let mut params = vec![Sql::Integer(from), Sql::Integer(to), Sql::Integer(look_behind(tier))];
     let only = match only {
         None => String::new(),
-        Some(Only::Is(c, v)) => {
-            params.push(Sql::Text(v.into()));
-            format!(" AND {c} = ?4")
-        }
         // The values as one JSON list: one statement whatever their number, where a
         // placeholder each made another statement for every count.
         Some(Only::In(c, vs)) => {
@@ -428,7 +441,41 @@ mod tests {
     }
 
     #[test]
-    fn one_aps_ssids_and_clients_are_read_through_an_index() {
+    fn the_raw_tiers_smallest_bucket_is_as_wide_as_the_longest_inform_interval() {
+        // An hour's chart has a point a minute while every AP reports within a minute, else one every two.
+        assert_eq!([10, 60, 61, 90].map(|interval| bucket_for(3600, 0, interval)), [60, 60, 120, 120]);
+        // Wider windows by their length, whatever the interval: 120 s is only the floor.
+        assert_eq!([10, 90].map(|interval| bucket_for(6 * 3600, 0, interval)), [300, 300]);
+        assert_eq!([10, 90].map(|interval| bucket_for(5 * 3600, 0, interval)), [300, 300]);
+        // The roll-ups by their own step.
+        assert_eq!([10, 90].map(|interval| (bucket_for(86400, 1, interval), bucket_for(7 * 86400, 1, interval), bucket_for(90 * 86400, 2, interval))), [(300, 3600, 86400); 2]);
+        // An hour's window, from `from`.
+        let (mut live, from) = (Live::default(), 1_800_000_000);
+        assert_eq!(longest_interval(&live, from), 0);
+        for (mac, interval) in [("02:00:00:00:00:a1", 10), ("02:00:00:00:00:a2", 90), ("02:00:00:00:00:a3", 35)] {
+            let snapshot = crate::model::parse(0, &serde_json::json!({ "mac": mac })).unwrap();
+            live.devices.insert(mac.parse().unwrap(), crate::engine::DeviceView { snapshot, online: true, last_seen: from + 3600, interval, last_full_inform: 0, last_config_push: None });
+        }
+        assert_eq!(longest_interval(&live, from), 90);
+        // Every AP gone (a switch lost power): the window still holds what they reported in it.
+        let offline = |live: &mut Live, mac: &str, last_seen: Ts| {
+            let d = live.devices.get_mut(&mac.parse().unwrap()).unwrap();
+            (d.online, d.last_seen) = (false, last_seen);
+        };
+        for mac in ["02:00:00:00:00:a1", "02:00:00:00:00:a2", "02:00:00:00:00:a3"] {
+            offline(&mut live, mac, from + 600);
+        }
+        assert_eq!(longest_interval(&live, from), 90);
+        assert_eq!(bucket_for(3600, 0, longest_interval(&live, from)), 120);
+        // One last heard before the window counts for nothing.
+        offline(&mut live, "02:00:00:00:00:a2", from - 1);
+        assert_eq!(longest_interval(&live, from), 35);
+        offline(&mut live, "02:00:00:00:00:a2", from);
+        assert_eq!(longest_interval(&live, from), 90);
+    }
+
+    #[test]
+    fn one_aps_ssids_are_read_through_the_key() {
         let t = TestStore::new("insights-plan");
         let c = t.db(Db::Metrics);
         // How SQLite finds the rows: the first step of its plan.
@@ -440,9 +487,6 @@ mod tests {
         for tier in 0..TIERS.len() {
             let p = plan(Spec { table: "vap_stats", key: "bssid", extra: &["radio"], cols: &["tx_bytes"], only: Some(Only::In("bssid", &bssids)) }, tier);
             assert!(p.contains("USING PRIMARY KEY (bssid=?"), "{p}");
-            // One AP's clients: by AP from the roll-ups (the raw tier has no such index).
-            let p = plan(Spec { table: "client_stats", key: "mac", extra: &[], cols: &["tx_bytes", "rx_bytes"], only: Some(Only::Is("ap_mac", "02:00:00:00:00:a1")) }, tier);
-            assert_eq!(p.contains("(ap_mac=? AND ts>? AND ts<?)"), tier > 0, "{p}");
         }
     }
 
