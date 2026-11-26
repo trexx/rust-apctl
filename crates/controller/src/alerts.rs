@@ -758,15 +758,15 @@ impl Watcher {
         self.aps.prune(now);
         // `forgetting`: APs whose forget waits for their next inform (see `adopt::FORGET_TIMEOUT`),
         // which a silent one is not given: neither offline nor back while it lasts.
-        let (seen, forgetting): (Vec<(Mac, Option<String>, Ts)>, HashSet<Mac>) = {
+        let (seen, forgetting) = {
             let l = self.live.read().unwrap();
-            let mut v: Vec<_> = l.devices.iter().map(|(m, d)| (*m, d.snapshot.ap.hostname.clone(), d.last_seen)).collect();
+            let mut v: Vec<(Mac, Option<String>, Ts)> = l.devices.iter().map(|(m, d)| (*m, d.snapshot.ap.hostname.clone(), d.last_seen)).collect();
             for (m, k) in &l.known_devices {
                 if !l.devices.contains_key(m) {
                     v.push((*m, k.hostname.clone(), k.last_seen));
                 }
             }
-            (v, l.adoption.forgetting.keys().copied().collect())
+            (v, l.adoption.forgetting.keys().copied().collect::<HashSet<Mac>>())
         };
         // APs neither reporting nor remembered (forgotten, replaced): their offline alert closes.
         let known: HashSet<Mac> = seen.iter().map(|(m, _, _)| *m).collect();
