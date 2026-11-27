@@ -267,8 +267,9 @@ struct ApWatch {
     drops: HashMap<Mac, Vec<Ts>>,
     /// APs currently considered offline, with the last contact time.
     down: HashMap<Mac, Ts>,
-    /// Day (in the site's time zone) on which a "keeps dropping off" alert was last sent per AP.
-    flapping_day: HashMap<Mac, Ts>,
+    /// When a "keeps dropping off" alert was last sent per AP: the site's day it falls on
+    /// has had its one.
+    flapping_at: HashMap<Mac, Ts>,
     /// The site's time zone (UTC without one): its days, and the times of day alerts name.
     tz: Option<String>,
     /// When the watcher started, or the wall clock last jumped ahead, moved back with a
@@ -322,8 +323,8 @@ impl ApWatch {
                 if sent.len() < 2 {
                     sent.push(now);
                     Some(ApChange::Offline { last_seen })
-                } else if self.flapping_day.get(&mac) != Some(&today) {
-                    self.flapping_day.insert(mac, today);
+                } else if self.flapping_at.get(&mac).is_none_or(|t| self.day(*t) != today) {
+                    self.flapping_at.insert(mac, now);
                     Some(ApChange::Flapping { times })
                 } else {
                     None
@@ -354,9 +355,10 @@ impl ApWatch {
     /// [`clock::jump`]: the host suspended and resumed, a step of its clock) counts
     /// as a restart: an AP not heard from since is given its time from now, as after
     /// the start. A step back moves the watcher's own times from before it back with
-    /// it (the start, the drops and the alerts sent, the APs' last contact while down,
-    /// the health alerts' cooldowns), as the engine does the APs' last contact, so no
-    /// offline alert, limit or cooldown is put off by it. A late check, or a change of
+    /// it (the start, the drops and the alerts sent, "keeps dropping off" included, so its
+    /// day is the moved time's, the APs' last contact while down, the health alerts'
+    /// cooldowns), as the engine does the APs' last contact, so no offline alert, limit or
+    /// cooldown is put off by it. A late check, or a change of
     /// the engine's time against the wall clock (a capture's lag), is none. The jump,
     /// if there was one.
     ///
@@ -384,7 +386,7 @@ impl ApWatch {
                 };
                 mv(&mut self.started);
                 self.sent.values_mut().chain(self.drops.values_mut()).flatten().for_each(mv);
-                self.down.values_mut().chain(cleared.values_mut()).for_each(mv);
+                self.down.values_mut().chain(self.flapping_at.values_mut()).chain(cleared.values_mut()).for_each(mv);
             }
             None => {}
         }
@@ -421,8 +423,8 @@ impl ApWatch {
             drops.retain(|t| *t > now - 86400);
             !drops.is_empty()
         });
-        let today = self.day(now);
-        self.flapping_day.retain(|_, day| *day == today);
+        let (today, tz) = (self.day(now), self.tz.as_deref());
+        self.flapping_at.retain(|_, t| clock::local(tz, *t).0 == today);
     }
 }
 
@@ -776,7 +778,7 @@ impl Watcher {
                     if flapping {
                         if ts > now - 86400 {
                             w.aps.drops.entry(mac).or_default().push(ts);
-                            w.aps.flapping_day.insert(mac, w.aps.day(ts));
+                            w.aps.flapping_at.insert(mac, ts);
                         }
                         flapping_until.insert(mac, resolved);
                     } else {
@@ -1185,8 +1187,31 @@ mod tests {
         w.check(t + 100, ap, t + 99);
         // An hour on, midnight has passed in Berlin (not in UTC): "keeps dropping off" may be sent again.
         w.prune(t + 3600);
-        assert!(w.flapping_day.is_empty());
+        assert!(w.flapping_at.is_empty());
         assert_eq!(w.check(t + 3600, ap, t + 3300), Some(ApChange::Flapping { times: 4 }), "four drops within the last day");
+    }
+
+    #[test]
+    fn a_step_back_across_midnight_keeps_the_days_keeps_dropping_off() {
+        // Summarised at 00:10, then the clock is set 30 minutes back, to 23:40 the day before: the summary is that day's.
+        let (midnight, ap): (Ts, Mac) = (20 * 86400, "02:00:00:00:00:01".parse().unwrap());
+        let mut w = ApWatch::default();
+        for at in [midnight - 3000, midnight - 2000] {
+            w.check(at, ap, at - 300);
+            w.check(at + 100, ap, at + 99);
+        }
+        assert_eq!(w.check(midnight + 600, ap, midnight + 300), Some(ApChange::Flapping { times: 3 }));
+        w.check(midnight + 700, ap, midnight + 699);
+        let (base, mut cleared) = (std::time::Instant::now(), HashMap::new());
+        w.checked(midnight + 710, clock::Reading::awake(midnight + 710, base), 0, &mut cleared);
+        const BACK: Ts = -1800;
+        let jump = w.checked(midnight + 740 + BACK, clock::Reading::awake(midnight + 740 + BACK, base + Duration::from_secs(30)), 0, &mut cleared);
+        assert_eq!(jump.map(|j| j.by), Some(BACK));
+        assert_eq!(w.flapping_at[&ap], midnight + 600 + BACK);
+        // A fourth drop before midnight: the day has had its "keeps dropping off".
+        let now = midnight - 600;
+        w.prune(now);
+        assert_eq!(w.check(now, ap, now - 300), None);
     }
 
     #[test]
@@ -1204,7 +1229,7 @@ mod tests {
         w.check(4100, a, 4099);
         // A day on, only the AP still offline is remembered: its return is reported as alerted.
         w.prune(5000 + 86400);
-        assert!(w.sent.keys().eq([&b]) && w.flapping_day.is_empty());
+        assert!(w.sent.keys().eq([&b]) && w.flapping_at.is_empty());
         assert_eq!(w.check(5000 + 86400, b, 5000 + 86400), Some(ApChange::Online { down_for: 86400 + 300, alerted: true }));
     }
 
@@ -1423,7 +1448,7 @@ mod tests {
         let again = Watcher::start(w.store.clone(), w.book.writer.clone(), Default::default(), broadcast::channel(4).0, 3000 + 86_400 + 600, &HashMap::new()).await;
         assert_eq!(again.aps.drops.get(&ap), None);
         assert_eq!(again.aps.sent[&ap], [6600]);
-        assert_eq!(again.aps.flapping_day.get(&ap), None);
+        assert_eq!(again.aps.flapping_at.get(&ap), None);
     }
 
     #[tokio::test]
@@ -1550,7 +1575,7 @@ mod tests {
         // Past the day's limit, and "keeps dropping off" already sent today: no alert, but it counts as down.
         let now = 1000 + OFFLINE_AFTER;
         w.aps.sent.insert(ap, vec![now - 600, now - 300]);
-        w.aps.flapping_day.insert(ap, now / 86400);
+        w.aps.flapping_at.insert(ap, now - 200);
         w.status_tick(now);
         assert!(told(&mut rx).is_empty() && w.aps.down.contains_key(&ap));
         // Forgotten: nothing of it is kept, and a day on not even its alerts' times.
@@ -1558,7 +1583,7 @@ mod tests {
         w.status_tick(now + 30);
         assert!(w.aps.down.is_empty());
         w.status_tick(now + 86400);
-        assert!(w.aps.sent.is_empty() && w.aps.flapping_day.is_empty());
+        assert!(w.aps.sent.is_empty() && w.aps.flapping_at.is_empty());
     }
 
     #[tokio::test]
