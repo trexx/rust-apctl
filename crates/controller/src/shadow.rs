@@ -9,8 +9,8 @@ use std::io::Read;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
@@ -44,29 +44,48 @@ const REPLAY_LAG_SECS: i64 = 120;
 /// How often a replay ticks the engine, in capture time.
 const REPLAY_TICK_SECS: i64 = 5;
 
-/// The engine's clock in shadow mode, which follows the capture's: how far the
-/// capture runs behind the wall clock, as of its latest inform.
+/// The engine's clock in shadow mode, which follows the capture's: the capture
+/// time of its latest inform, run on since by the clock that counts a suspend
+/// ([`crate::clock::Boot`]). A step of the host's clock is so the engine's only
+/// once the capture's times show it: from its next inform if it is on the
+/// host's clock, never if it is on another's (`ssh router tcpdump ...`; see
+/// [`crate::clock::Jumps`]).
 ///
-/// A live capture can lag (tcpdump buffering, a slow pipe): the wall-clock
-/// ticks are moved back by the lag, or an AP would look gone between two of
-/// its informs. A capture further behind than `REPLAY_LAG_SECS` is a replay:
-/// it sends the ticks itself, in capture time, and the wall-clock ticks pause
-/// until it ends, or until it has gone `REPLAY_LAG_SECS` without an inform (a
-/// live feed that stalled behind): time then runs on from where the capture
-/// got to, so the APs it no longer shows informing time out.
+/// A live capture can lag (tcpdump buffering, a slow pipe): the ticks are in
+/// its time, or an AP would look gone between two of its informs. A capture
+/// further behind the wall clock than `REPLAY_LAG_SECS` is a replay: it sends
+/// the ticks itself, in capture time, and the clock's ticks pause until it
+/// ends, or until it has gone `REPLAY_LAG_SECS` without an inform (a live feed
+/// that stalled behind): time then runs on from where the capture got to, so
+/// the APs it no longer shows informing time out.
 #[derive(Debug, Default)]
 pub struct Clock {
-    lag: AtomicI64,
-    /// The wall-clock time of the latest inform noted.
-    seen: AtomicI64,
+    /// The latest inform noted; none before the first, and once the capture has ended.
+    seen: Mutex<Option<Seen>>,
+}
+
+/// An inform the clock noted.
+#[derive(Debug, Clone, Copy)]
+struct Seen {
+    /// Its capture time.
+    ts: Ts,
+    /// When it was noted.
+    at: crate::clock::Boot,
+    /// How far it was behind the wall clock then (none if ahead).
+    lag: Ts,
 }
 
 impl Clock {
-    /// The engine's time now, or `None` while a replay ticks in its own time.
+    fn seen(&self) -> std::sync::MutexGuard<'_, Option<Seen>> {
+        self.seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The engine's time now (the wall clock's until a capture is seen), or `None`
+    /// while a replay ticks in its own time.
     pub fn now(&self) -> Option<Ts> {
-        let lag = self.lag.load(Ordering::Acquire);
-        let wall = crate::clock::now_ts();
-        (lag <= REPLAY_LAG_SECS || wall - self.seen.load(Ordering::Relaxed) > REPLAY_LAG_SECS).then_some(wall - lag)
+        let Some(s) = *self.seen() else { return Some(crate::clock::now_ts()) };
+        let since = Ts::try_from(crate::clock::Boot::now().since(s.at).as_secs()).unwrap_or(Ts::MAX);
+        (s.lag <= REPLAY_LAG_SECS || since > REPLAY_LAG_SECS).then_some(s.ts.saturating_add(since))
     }
 
     /// Whether an event made at `ts` is news, not history: no more than
@@ -80,15 +99,13 @@ impl Clock {
 
     /// Notes an inform's capture time; true if the capture is being replayed.
     fn observe(&self, ts: Ts) -> bool {
-        let wall = crate::clock::now_ts();
-        let lag = (wall - ts).max(0);
-        self.seen.store(wall, Ordering::Relaxed);
-        self.lag.store(lag, Ordering::Release);
+        let lag = (crate::clock::now_ts() - ts).max(0);
+        *self.seen() = Some(Seen { ts, at: crate::clock::Boot::now(), lag });
         lag > REPLAY_LAG_SECS
     }
 
     fn reset(&self) {
-        self.lag.store(0, Ordering::Release);
+        *self.seen() = None;
     }
 }
 
@@ -251,11 +268,15 @@ mod tests {
         // A replay sends its own ticks.
         assert!(clock.observe(now - 3600));
         assert_eq!(clock.now(), None);
-        // One that has sent nothing for a while has stalled: its time runs on.
-        clock.seen.store(now - REPLAY_LAG_SECS - 10, Ordering::Relaxed);
-        assert!(clock.now().is_some_and(|t| (now - 3600..now - 3598).contains(&t)));
+        // One that has sent nothing for a while has stalled: its time runs on from where it got to.
+        let stalled = REPLAY_LAG_SECS + 10;
+        clock.seen().as_mut().unwrap().at = crate::clock::Boot::now() - Duration::from_secs(stalled as u64);
+        assert!(clock.now().is_some_and(|t| (now - 3600 + stalled..now - 3598 + stalled).contains(&t)));
+        // A capture ahead of the wall clock (the host's clock set back, not the capture's): its time.
+        assert!(!clock.observe(now + 600));
+        assert!(clock.now().is_some_and(|t| (now + 600..now + 602).contains(&t)));
         clock.reset();
-        assert!(clock.now().is_some());
+        assert!(clock.now().is_some_and(|t| (now..now + 2).contains(&t)), "ended: the wall clock");
     }
 
     #[test]

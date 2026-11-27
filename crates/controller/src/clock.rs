@@ -1,7 +1,8 @@
 //! Local time for schedules set in the site's time zone (e.g. the nightly
 //! channel optimisation at 05:00). The image has no zoneinfo, so the zone's
 //! POSIX rule (`apcfg::tz`, the same table the APs get) is evaluated here.
-//! Also the wall clock, and how a jump of it either way is told ([`jump`]).
+//! Also the wall clock, how a jump of it either way is told ([`jump`]), and when one
+//! counts ([`Jumps`]).
 
 use crate::model::Ts;
 
@@ -129,6 +130,69 @@ pub fn jump(last: Reading, now: Reading) -> Option<Jump> {
     let by = now.wall.saturating_sub(last.wall).saturating_sub(measured);
     let slept = now.boot.since(last.boot).saturating_sub(mono);
     (!(-JUMP_SECS..=JUMP_SECS).contains(&by)).then_some(Jump { by, wall: now.wall, measured, slept })
+}
+
+/// How long a jump of the wall clock waits for the engine's time to make it too (see
+/// [`Jumps::read`]): a capture on the host's clock shows it from its next inform.
+pub const FOLLOW: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// What [`Jumps::read`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Found<T> {
+    /// No jump, or one of the wall clock the engine's time has not made yet (it is waited for).
+    Nothing,
+    /// A jump of the wall clock the engine's time made too, with what was noted with the
+    /// reading before it.
+    Jump(Jump, T),
+    /// A jump of the wall clock the engine's time did not make within [`FOLLOW`]: the host's
+    /// clock stepped and a capture's did not.
+    Alone(Jump),
+}
+
+/// The clocks as a reader last read them, to tell a jump of the wall clock the engine's time
+/// made too (see [`Jumps::read`]), each reading with what the reader noted with it (`T`).
+#[derive(Debug, Clone, Copy)]
+pub struct Jumps<T> {
+    /// The last reading, with the engine's time then; none while a capture was replayed.
+    last: Option<(Reading, Ts, T)>,
+    /// The reading before a jump of the wall clock the engine's time has not made yet.
+    held: Option<(Reading, Ts, T)>,
+}
+
+impl<T> Default for Jumps<T> {
+    fn default() -> Self {
+        Jumps { last: None, held: None }
+    }
+}
+
+impl<T: Copy> Jumps<T> {
+    /// Notes the clocks read at `read`, the engine's time then being `now` (none while a
+    /// capture is replayed: nothing is found across it), and `note` with them. A jump of the
+    /// wall clock since the last reading ([`jump`]) counts when the engine's time made it too:
+    /// it moved by more than [`JUMP_SECS`] beyond the monotonic clock, the same way, over the
+    /// same readings. Outside shadow mode the engine's time is the wall clock's, so every jump
+    /// counts as it is found. In shadow mode it is the capture's, which shows a step of the
+    /// host's clock only from the capture's next inform, and only if the capture is on that
+    /// clock (a capture taken on another host, with its own clock, does not): until then, for
+    /// up to [`FOLLOW`], the jump is measured from the reading before it, then given up. The
+    /// amount is the wall clock's either way.
+    pub fn read(&mut self, read: Reading, now: Option<Ts>, note: T) -> Found<T> {
+        let last = std::mem::replace(&mut self.last, now.map(|now| (read, now, note)));
+        let Some(now) = now else {
+            self.held = None;
+            return Found::Nothing;
+        };
+        let Some((from, then, noted)) = self.held.take().or(last) else { return Found::Nothing };
+        let Some(j) = jump(from, read) else { return Found::Nothing };
+        if jump(Reading { wall: then, ..from }, Reading { wall: now, ..read }).is_some_and(|m| m.by.signum() == j.by.signum()) {
+            Found::Jump(j, noted)
+        } else if read.at.saturating_duration_since(from.at) > FOLLOW {
+            Found::Alone(j)
+        } else {
+            self.held = Some((from, then, noted));
+            Found::Nothing
+        }
+    }
 }
 
 /// Civil date (year, month, day) of a day number.
@@ -269,6 +333,49 @@ mod tests {
         assert_eq!((ahead.slept, back.slept), (std::time::Duration::ZERO, std::time::Duration::ZERO), "steps of the wall clock");
         let woke = Reading { boot: at(0, 10).boot + std::time::Duration::from_secs(3600), ..at(4610, 10) };
         assert_eq!(jump(at(1000, 0), woke).map(|j| (j.by, j.slept)), Some((3600, std::time::Duration::from_secs(3600))));
+    }
+
+    #[test]
+    fn a_jump_counts_when_the_engines_time_made_it_too() {
+        let base = std::time::Instant::now();
+        let at = |wall, mono| Reading::awake(wall, base + std::time::Duration::from_secs(mono));
+        let found = |f: Found<u8>| match f {
+            Found::Nothing => None,
+            Found::Jump(j, n) => Some((j.by, Some(n))),
+            Found::Alone(j) => Some((j.by, None)),
+        };
+        // The engine's time is the wall clock's: a step back counts as it is found.
+        let mut j = Jumps::default();
+        assert_eq!(found(j.read(at(1000, 0), Some(1000), 1)), None);
+        assert_eq!(found(j.read(at(405, 5), Some(405), 2)), Some((-600, Some(1))), "with what was noted before it");
+        assert_eq!(found(j.read(at(410, 10), Some(410), 3)), None);
+        // A capture 10 s behind on the host's clock: it shows the step from its next inform, 20 s on.
+        let mut j = Jumps::default();
+        j.read(at(1000, 0), Some(990), 1);
+        assert_eq!(found(j.read(at(405, 5), Some(995), 2)), None, "not yet");
+        assert_eq!(found(j.read(at(415, 15), Some(1005), 3)), None);
+        assert_eq!(found(j.read(at(425, 25), Some(405), 4)), Some((-600, Some(1))), "measured from before it");
+        assert_eq!(found(j.read(at(430, 30), Some(410), 5)), None);
+        // A capture on another clock never does: given up after FOLLOW, once.
+        let mut j = Jumps::default();
+        j.read(at(1000, 0), Some(999), 1);
+        for mono in (5..=120).step_by(5) {
+            assert_eq!(found(j.read(at(400 + mono as Ts, mono), Some(999 + mono as Ts), 2)), None, "at {mono}");
+        }
+        assert_eq!(found(j.read(at(525, 125), Some(1124), 3)), Some((-600, None)));
+        assert_eq!(found(j.read(at(530, 130), Some(1129), 4)), None);
+        // Nor does one the engine's time made the other way, or a change of the capture's lag alone.
+        let mut j = Jumps::default();
+        j.read(at(1000, 0), Some(1000), 1);
+        assert_eq!(found(j.read(at(405, 5), Some(1100), 2)), None);
+        let mut j = Jumps::default();
+        j.read(at(1000, 0), Some(900), 1);
+        assert_eq!(found(j.read(at(1005, 5), Some(1005), 2)), None);
+        // Nothing across a replay (no engine time).
+        let mut j = Jumps::default();
+        j.read(at(1000, 0), Some(1000), 1);
+        assert_eq!(found(j.read(at(405, 5), None, 2)), None);
+        assert_eq!(found(j.read(at(410, 10), Some(410), 3)), None);
     }
 
     #[test]

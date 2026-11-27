@@ -781,9 +781,9 @@ fn valid_id(id: &str) -> bool {
 /// files in. A settings-only backup leaves the current statistics and logs
 /// in place (and out of the pre-restore backup), and what the config.db it
 /// replaces holds besides the settings is kept too: its history (events,
-/// connections, neighbours, scans, dry runs), its clients as last seen and its
-/// alerts (those resolved since the backup and those raised since) are copied
-/// into the staged file first (see [`keep_history`]).
+/// connections, neighbours, scans, dry runs), the network threats it reported, its
+/// clients and APs as last seen and its alerts (those resolved since the backup and
+/// those raised since) are copied into the staged file first (see [`keep_history`]).
 ///
 /// A restore that fails before any file has left staging is logged and set
 /// aside (`pending.failed`, shown on the backups page) and apctl starts with
@@ -937,30 +937,41 @@ fn settings_only(m: &Manifest) -> bool {
 }
 
 /// config.db's tables that a settings-only restore fills from the database it
-/// replaces: its history, and the two that a backup without history holds only in
-/// part (the clients with a name, the alerts still open).
-fn kept_tables() -> impl Iterator<Item = &'static str> {
-    store::CONFIG_HISTORY.iter().map(|h| h.table).chain(["clients", "alerts"])
+/// replaces, each with whether it is taken whole (the backup's rows emptied first):
+/// its history and the network threats reported, taken whole; the two that a backup
+/// without history holds only in part (the clients with a name, the alerts still
+/// open), and the APs seen, where the replaced database's rows win.
+fn kept_tables() -> impl Iterator<Item = (&'static str, bool)> {
+    store::CONFIG_HISTORY.iter().map(|h| (h.table, true)).chain([("network_threats", true), ("clients", false), ("alerts", false), ("devices", false)])
 }
 
 /// Copies into a settings-only backup's staged config.db what the config.db it
 /// replaces (`live`) holds besides the settings: the history tables' rows, the
-/// clients and the alerts. The restore then puts the settings back (a client's
-/// name among them, in `client_aliases`) and keeps the event log, the connection
-/// history, the neighbours, the clients and the alerts as they are. A client or an
-/// alert the backup holds too is taken as `live` has it, since both record what
-/// was seen, not what was set: a named client as last seen, an alert open when the
-/// backup was made as it ended. An alert open in the backup alone is dropped: `live`
+/// network threats reported, the clients, the alerts and the APs seen. The restore
+/// then puts the settings back (a client's name among them, in `client_aliases`, and
+/// the acknowledged networks, in `network_acks`) and keeps the event log, the
+/// connection history, the neighbours, the threats, the clients, the APs and the
+/// alerts as they are. A client, an AP or an alert the backup holds too is taken as
+/// `live` has it, since all three record what was seen, not what was set: a named
+/// client as last seen, an AP's version, uptime, last contact and whether it was
+/// reported offline as last seen (so its next inform is no firmware change or restart
+/// against the backup's), an alert open when the backup was made as it ended. An AP
+/// `live` alone has (seen since) stays listed, as one whose record left the settings
+/// another way does, until it is forgotten; one the backup alone has (forgotten since,
+/// its record and key back with the backup's settings) keeps the backup's row, so it
+/// is listed with them. The threats are `live`'s alone, as the neighbours they are of:
+/// one reported since is not announced again, and one `live` has forgotten is, if it is
+/// found again. An alert open in the backup alone is dropped: `live`
 /// has resolved it and forgotten it since (or never had it), so it would come back
 /// open for something long over, or beside one `live` has open for the same thing.
 ///
 /// One transaction on the staged file, synced when it commits; `live` is only
 /// read. The copy can be made again (cut off after its commit, before the restore
 /// is marked as begun, or staged again after it was set aside) and takes `live` as
-/// it is then: the history tables, empty in a backup without history, are emptied
-/// first, and the clients and alerts are told apart by their keys. Only a client or
-/// a resolved alert that `live` has forgotten since the first copy stays, until
-/// retention forgets it again.
+/// it is then: the history tables, empty in a backup without history, and the threats
+/// are emptied first, and the clients, the APs and the alerts are told apart by their
+/// keys. Only a client, an AP or a resolved alert that `live` has forgotten since the
+/// first copy stays, until retention (or a forget) forgets it again.
 fn keep_history(staged: &Path, live: &Path) -> Result<()> {
     let mut c = Connection::open_with_flags(staged, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI)
         .with_context(|| format!("opening {}", staged.display()))?;
@@ -970,8 +981,8 @@ fn keep_history(staged: &Path, live: &Path) -> Result<()> {
     let tx = c.transaction()?;
     // A backup made by an older apctl may lack a table or a column added since.
     store::update_config_schema(&tx)?;
-    for table in kept_tables() {
-        if store::CONFIG_HISTORY.iter().any(|h| h.table == table) {
+    for (table, whole) in kept_tables() {
+        if whole {
             tx.execute(&format!("DELETE FROM main.\"{table}\""), []).with_context(|| format!("emptying {table}"))?;
         }
         // By name: a column added to an older database comes last in it, and the
@@ -1885,11 +1896,13 @@ mod tests {
         assert_eq!(count(&out.join("config.db"), "SELECT COUNT(*) FROM client_aliases"), 0, "as it was before the restore");
     }
 
-    /// A data directory as [`data`] makes it, with settings and a row in every history table;
-    /// a settings-only backup of it; then a day's changes: new settings, more history, the named
-    /// client renamed by its AP and seen again (and its name cleared) and a new one, the open
-    /// alert resolved and then raised again (a new id, the same key and entity), and another
-    /// raised. The backup is staged and marked to be restored.
+    /// A data directory as [`data`] makes it, with settings and a row in every history table,
+    /// an AP, two network threats and an acknowledged network; a settings-only backup of it;
+    /// then a day's changes: new settings, more history, the named client renamed by its AP and
+    /// seen again (and its name cleared) and a new one, the open alert resolved and then raised
+    /// again (a new id, the same key and entity), and another raised, the AP upgraded (and so
+    /// restarted) and another seen, one threat forgotten and another reported, and the
+    /// acknowledgement replaced. The backup is staged and marked to be restored.
     fn settings_only_restore(name: &str) -> (TestDir, Backups, String) {
         let src = data(name);
         let c = Connection::open(src.join("config.db")).unwrap();
@@ -1898,7 +1911,10 @@ mod tests {
              INSERT INTO connections (ts, ap_mac, client_mac, event_type, detail) VALUES (10, 'ap', 'aa:aa:aa:aa:aa:01', 'success', '{\"a\": 1}');
              INSERT INTO neighbors (bssid, ap_mac, first_seen, last_seen) VALUES ('n1', 'ap', 10, 10);
              INSERT INTO spectrum (ap_mac, radio, channel, ts) VALUES ('ap', 'na', 36, 10);
-             INSERT INTO dryrun_results (ts, mac, matches, comparison) VALUES (10, 'ap', 1, '{}');",
+             INSERT INTO dryrun_results (ts, mac, matches, comparison) VALUES (10, 'ap', 1, '{}');
+             INSERT INTO devices (mac, hostname, version, first_seen, last_seen, uptime) VALUES ('02:00:00:00:00:01', 'Hall', '6.6.55', 5, 10, 1000);
+             INSERT INTO network_threats (kind, bssid, first_reported) VALUES ('evil_twin', 'n1', 5), ('rogue_ap', 'n0', 5);
+             INSERT INTO network_acks (kind, bssid, note, ts) VALUES ('rogue_ap', 'n1', 'ours', 5);",
         )
         .unwrap();
         let b = Backups::new(src.to_path_buf(), None);
@@ -1913,7 +1929,13 @@ mod tests {
              UPDATE clients SET hostname = 'renamed since', last_seen = last_seen + 86400, connected = 1 WHERE mac = 'aa:aa:aa:aa:aa:02';
              UPDATE alerts SET resolved_ts = 20 WHERE id = 'open';
              INSERT INTO alerts (id, ts, key, category, severity, entity, title, message, tag) VALUES ('later', 20, 'k4', 'c', 'warning', 'e', 't', 'm', 'g'),
-                 ('again', 30, 'k1', 'c', 'warning', 'e', 't', 'm', 'g');",
+                 ('again', 30, 'k1', 'c', 'warning', 'e', 't', 'm', 'g');
+             UPDATE devices SET version = '6.7.10', uptime = 300, last_seen = 20 WHERE mac = '02:00:00:00:00:01';
+             INSERT INTO devices (mac, hostname, version, first_seen, last_seen, uptime) VALUES ('02:00:00:00:00:02', 'Attic', '6.7.10', 20, 20, 100);
+             DELETE FROM network_threats WHERE bssid = 'n0';
+             INSERT INTO network_threats (kind, bssid, first_reported) VALUES ('rogue_ap', 'n2', 20);
+             DELETE FROM network_acks;
+             INSERT INTO network_acks (kind, bssid, note, ts) VALUES ('rogue_ap', 'n2', 'since', 20);",
         )
         .unwrap();
         drop(c);
@@ -1932,7 +1954,7 @@ mod tests {
             let sql = format!("WITH t({named}) AS (SELECT * FROM {table}) SELECT {all} FROM t ORDER BY 1");
             (table, c.prepare(&sql).unwrap().query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<Vec<String>>>().unwrap())
         };
-        kept_tables().map(rows).collect()
+        kept_tables().map(|(table, _)| rows(table)).collect()
     }
 
     #[test]
@@ -1940,9 +1962,12 @@ mod tests {
         let (src, b, id) = settings_only_restore("keep-history");
         let config = src.join("config.db");
         let before = kept(&config);
-        assert_eq!(before.iter().map(|(t, rows)| (*t, rows.len())).collect::<Vec<_>>(), [("events", 3), ("connections", 2), ("neighbors", 2), ("spectrum", 1), ("dryrun_results", 1), ("clients", 4), ("alerts", 5)]);
+        assert_eq!(
+            before.iter().map(|(t, rows)| (*t, rows.len())).collect::<Vec<_>>(),
+            [("events", 3), ("connections", 2), ("neighbors", 2), ("spectrum", 1), ("dryrun_results", 1), ("network_threats", 2), ("clients", 4), ("alerts", 5), ("devices", 2)]
+        );
         let staged = kept(&b.staging().join(&id).join("config.db"));
-        assert_eq!(staged.iter().map(|(_, rows)| rows.len()).collect::<Vec<_>>(), [0, 0, 0, 0, 0, 1, 1], "the backup: no history, the named client and the open alert");
+        assert_eq!(staged.iter().map(|(_, rows)| rows.len()).collect::<Vec<_>>(), [0, 0, 0, 0, 0, 2, 1, 1, 1], "the backup: no history, its threats, the named client, the open alert and its AP");
         apply_pending(&b);
         assert_eq!(marked(&b), (false, false));
         assert!(!b.staging().join(&id).exists(), "the staged files are removed");
@@ -1952,7 +1977,8 @@ mod tests {
         assert_eq!(text("SELECT json FROM controller_state"), "{\"as\": \"backed up\"}");
         assert_eq!(text("SELECT alias FROM client_aliases"), "Printer");
         // The rest is as it was: the event log, the connections (ids and all), the neighbours,
-        // the scans, the dry runs, the clients (the named one as last seen) and the alerts.
+        // the scans, the dry runs, the threats, the clients (the named one as last seen), the
+        // alerts and the APs.
         assert_eq!(kept(&config), before);
         assert_eq!(text("SELECT hostname || ',' || connected FROM clients WHERE mac = 'aa:aa:aa:aa:aa:02'"), "renamed since,1");
         // One alert is open for the thing raised again, and the one the backup held open is as it ended.
@@ -1965,6 +1991,42 @@ mod tests {
         unpack(&b.dir().join(&pre.name), None, &out).unwrap();
         assert_eq!(kept(&out.join("config.db")), before);
         assert_eq!(count(&out.join("config.db"), "SELECT COUNT(*) FROM controller_state WHERE json LIKE '%changed since%'"), 1);
+    }
+
+    #[test]
+    fn a_settings_only_restore_keeps_the_aps_and_the_threats_as_last_seen() {
+        use crate::engine::{Engine, Input, LiveMsg};
+        let (src, b, id) = settings_only_restore("keep-aps");
+        // An AP the replaced database has forgotten since the backup, whose record comes back with the backup's settings.
+        Connection::open(b.staging().join(&id).join("config.db"))
+            .unwrap()
+            .execute_batch("INSERT INTO devices (mac, hostname, version, first_seen, last_seen, uptime) VALUES ('02:00:00:00:00:03', 'Gone', '6.6.55', 5, 10, 500);")
+            .unwrap();
+        apply_pending(&b);
+        assert_eq!(marked(&b), (false, false));
+        let config = src.join("config.db");
+        let text = |sql: &str| Connection::open(&config).unwrap().query_row(sql, [], |r| r.get::<_, String>(0)).unwrap();
+        // The upgraded AP as last seen, the one seen since, and the forgotten one as the backup had it.
+        let aps = "SELECT group_concat(mac || ',' || version || ',' || uptime || ',' || last_seen, ' ') FROM (SELECT * FROM devices ORDER BY mac)";
+        assert_eq!(text(aps), "02:00:00:00:00:01,6.7.10,300,20 02:00:00:00:00:02,6.7.10,100,20 02:00:00:00:00:03,6.6.55,500,10");
+        // The threats reported now, the one reported since among them as first reported; the acknowledgements are the backup's.
+        let threats = "SELECT group_concat(kind || ',' || bssid || ',' || first_reported, ' ') FROM (SELECT * FROM network_threats ORDER BY bssid)";
+        assert_eq!(text(threats), "evil_twin,n1,5 rogue_ap,n2,20");
+        assert_eq!(text("SELECT group_concat(kind || ',' || bssid || ',' || note, ' ') FROM network_acks"), "rogue_ap,n1,ours");
+        // The upgraded AP's next inform is no firmware change and no restart.
+        let (store, writer) = store::Store::open(&src).unwrap();
+        let live: SharedLive = Default::default();
+        let (tx, mut rx) = tokio::sync::broadcast::channel(64);
+        let mut engine = Engine::new(writer, Arc::new(wire::keys::KeyStore::default()), live, tx);
+        engine.restore(&store).unwrap();
+        engine.handle(Input::Inform { ts: 30, payload: json!({ "mac": "02:00:00:00:00:01", "uptime": 310, "version": "6.7.10", "vap_table": [] }) });
+        let mut events = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            if let LiveMsg::Event(e) = m {
+                events.push(e.kind.as_str());
+            }
+        }
+        assert_eq!(events, Vec::<&str>::new());
     }
 
     #[test]

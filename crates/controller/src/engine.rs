@@ -570,9 +570,11 @@ pub struct Engine {
     /// When the wall clock last jumped ahead (see `clock_jumped`), moved back with a step
     /// back; `Ts::MIN` if it never did.
     resumed: Ts,
-    /// How the clocks are read (see `read_clock`), and their last reading.
+    /// How the clocks are read (see `read_clock`), their last reading, and the readings a
+    /// jump is told by.
     clock: ReadClock,
     last_read: Option<crate::clock::Reading>,
+    jumps: crate::clock::Jumps<()>,
     /// The last jump acted on, for `QUEUED_SECS` after it (see `on_clock`).
     jumped: Option<crate::clock::Jump>,
     /// How long the host was suspended since the input being handled was read (it waited in
@@ -609,7 +611,7 @@ impl Engine {
                 let read = crate::clock::Reading::now();
                 (read, Some(read.wall))
             }),
-            last_read: None, jumped: None, slept: std::time::Duration::ZERO, lag: None, stored_config: HashMap::new(),
+            last_read: None, jumps: Default::default(), jumped: None, slept: std::time::Duration::ZERO, lag: None, stored_config: HashMap::new(),
         }
     }
 
@@ -1744,21 +1746,30 @@ impl Engine {
     }
 
     /// Reads the clocks before an input is handled: a jump of the wall clock either way
-    /// since the last input (see [`crate::clock::jump`]) is acted on before any inform is
-    /// measured across it, and kept for `on_clock` to move the times of the inputs queued
-    /// across it. A queue that stalled, or an input handled late, is no jump. While a capture
-    /// is replayed (the engine has no time of its own) one is not acted on.
+    /// since the last input (see [`crate::clock::jump`]) that the engine's time made too
+    /// ([`crate::clock::Jumps::read`]: in shadow mode a capture on the host's clock, at its
+    /// next inform) is acted on before any inform is measured across it, and kept for
+    /// `on_clock` to move the times of the inputs queued across it. A queue that stalled, or
+    /// an input handled late, is no jump, and neither is a step of the host's clock that a
+    /// capture on another's never shows: the engine's times are the capture's, which did not
+    /// step. While a capture is replayed (the engine has no time of its own) none is acted on.
     fn read_clock(&mut self) {
+        use crate::clock::Found;
         let (read, now) = (self.clock)();
-        let found = self.last_read.replace(read).and_then(|last| crate::clock::jump(last, read));
+        self.last_read = Some(read);
         self.lag = now.map(|now| read.wall - now);
-        self.jumped = match (found, now) {
-            (Some(j), Some(now)) => {
+        self.jumped = match (self.jumps.read(read, now, ()), now) {
+            (Found::Jump(j, ()), Some(now)) => {
                 self.clock_jumped(now, j);
                 Some(j)
             }
-            (Some(_), None) => None,
-            (None, _) => self.jumped.filter(|j| read.wall - j.wall <= QUEUED_SECS),
+            (_, None) => None,
+            (found, Some(_)) => {
+                if let Found::Alone(j) = found {
+                    tracing::info!("the host's clock jumped {}s and the capture's did not: the capture's times are kept, nothing is moved", j.by);
+                }
+                self.jumped.filter(|j| read.wall - j.wall <= QUEUED_SECS)
+            }
         };
     }
 
@@ -1782,8 +1793,9 @@ impl Engine {
     /// (`Adopting::started`), and the clients' association starts by the one that counts a
     /// suspend (`ClientView::assoc_start`): nothing to move.
     ///
-    /// Only what was set before the jump is moved. The jump is found at the input after it,
-    /// so a forget pressed, a pending AP's inform, an upgrade command sent or a scan begun in
+    /// Only what was set before the jump is moved. The jump is found at the input after it
+    /// (in shadow mode, at the first after the capture shows it: see `read_clock`), so a forget
+    /// pressed, a pending AP's inform, an upgrade command sent or a scan begun in
     /// between (by the API, the inform handler and Channel AI, on the wall clock) already has
     /// a time after it, which `Jump::before` tells. What the engine sets (the live view's
     /// devices and clients, its own times, the upgrade's deadline but for the one its command
@@ -2464,39 +2476,54 @@ mod tests {
         }
     }
 
-    /// The clocks the engine reads (see `Engine::read_clock`), as the test sets them: the
-    /// wall clock, the monotonic clock's seconds since they were put in, whether a capture
-    /// is replayed (the engine has no time; else the engine's time is the wall clock's), and
-    /// the seconds the host has been suspended since (the clock that counts a suspend is
-    /// that far ahead of the monotonic one).
+    /// The clocks the engine reads (see `Engine::read_clock`), as the test sets them.
     #[derive(Clone)]
-    struct Clocks(Arc<std::sync::Mutex<(Ts, u64, bool, u64)>>);
+    struct Clocks(Arc<std::sync::Mutex<Set>>);
+
+    #[derive(Clone, Copy)]
+    struct Set {
+        wall: Ts,
+        /// The monotonic clock's seconds since the clocks were put in.
+        mono: u64,
+        /// Whether a capture is replayed: the engine has no time. Else the engine's time is
+        /// the capture's, if set, or the wall clock's.
+        replay: bool,
+        /// The seconds the host has been suspended since: the clock that counts a suspend is
+        /// that far ahead of the monotonic one.
+        slept: u64,
+        capture: Option<Ts>,
+    }
 
     impl Clocks {
         /// The engine reads these clocks, the wall clock at `wall`.
         fn on(engine: &mut Engine, wall: Ts) -> Clocks {
-            let clocks = Clocks(Arc::new(std::sync::Mutex::new((wall, 0, false, 0))));
+            let clocks = Clocks(Arc::new(std::sync::Mutex::new(Set { wall, mono: 0, replay: false, slept: 0, capture: None })));
             let (base, read) = (crate::clock::Reading::now(), clocks.0.clone());
             engine.clock = Box::new(move || {
-                let (wall, mono, replay, slept) = *read.lock().unwrap();
+                let Set { wall, mono, replay, slept, capture } = *read.lock().unwrap();
                 let (at, boot) = (base.at + std::time::Duration::from_secs(mono), base.boot + std::time::Duration::from_secs(mono + slept));
-                (crate::clock::Reading { wall, at, boot }, (!replay).then_some(wall))
+                (crate::clock::Reading { wall, at, boot }, (!replay).then_some(capture.unwrap_or(wall)))
             });
             clocks
         }
 
         /// The host has been suspended for `secs` more (set the wall clock with `set`).
         fn sleep(&self, secs: u64) {
-            self.0.lock().unwrap().3 += secs;
+            self.0.lock().unwrap().slept += secs;
         }
 
         fn set(&self, wall: Ts, mono: u64) {
             let c = &mut *self.0.lock().unwrap();
-            (c.0, c.1) = (wall, mono);
+            (c.wall, c.mono) = (wall, mono);
         }
 
         fn replay(&self, on: bool) {
-            self.0.lock().unwrap().2 = on;
+            self.0.lock().unwrap().replay = on;
+        }
+
+        /// In shadow mode, the capture's time as of its latest inform: the engine's.
+        fn capture(&self, ts: Ts) {
+            self.0.lock().unwrap().capture = Some(ts);
         }
     }
 
@@ -3270,6 +3297,63 @@ mod tests {
             assert_eq!(events(&mut h), [], "by {by}: nothing went silent");
             assert_eq!(run(&mut h, 110..=300, by), [], "by {by}: nor later");
             assert_eq!(h.live.read().unwrap().devices[&ap1].last_seen, 10_300 + by);
+        }
+    }
+
+    #[test]
+    fn in_shadow_mode_a_step_of_the_hosts_clock_counts_once_the_capture_shows_it_and_never_if_it_does_not() {
+        const BACK: Ts = -600;
+        let (ap1, ap2, c1) = (AP1.parse::<Mac>().unwrap(), AP2.parse::<Mac>().unwrap(), C1.parse::<Mac>().unwrap());
+        // `same`: the capture is on the host's clock (a sidecar); else on another's (`ssh router tcpdump ...`).
+        for same in [false, true] {
+            let mut h = harness();
+            let clocks = Clocks::on(&mut h.engine, 10_000);
+            // At `mono` seconds into the run the wall clock is `step` off, and the capture 2 s behind, on its own clock.
+            let at = |mono: Ts, step: Ts| {
+                clocks.set(10_000 + mono + step, mono as u64);
+                let ts = 9_998 + mono + if same { step } else { 0 };
+                clocks.capture(ts);
+                ts
+            };
+            // AP1 informs every 10 s with the client, AP2 until `quiet`, ticked every 5 s, all in the capture's time.
+            let run = |h: &mut Harness, monos: std::ops::RangeInclusive<Ts>, step: Ts, quiet: Ts| {
+                let mut seen = Vec::new();
+                for mono in monos.step_by(5) {
+                    let ts = at(mono, step);
+                    if mono % 10 == 0 {
+                        h.engine.handle(Input::Inform { ts, payload: inform(AP1, 1000 + mono, &[(C1, "b1")]) });
+                        if mono < quiet {
+                            h.engine.handle(Input::Inform { ts, payload: inform(AP2, 2000 + mono, &[]) });
+                        }
+                    }
+                    h.engine.handle(Input::Tick(ts));
+                    seen.extend(events(h).into_iter().map(|(kind, _)| (mono, kind)));
+                }
+                seen
+            };
+            run(&mut h, 0..=95, 0, 95);
+            events(&mut h);
+            // AP1's inform read at 100 is still queued when the host's clock is set ten minutes back. The engine's
+            // next input is a tick in the capture's time, which shows nothing yet; then the capture's next inform,
+            // AP1's at 102, shows the step if the capture is on the host's clock.
+            let queued = at(100, 0);
+            clocks.set(10_000 + 101 + BACK, 101);
+            h.engine.handle(Input::Tick(9_998 + 101));
+            let shown = at(102, BACK);
+            h.engine.handle(Input::Inform { ts: queued, payload: inform(AP1, 1100, &[(C1, "b1")]) });
+            let moved = if same { BACK } else { 0 };
+            assert_eq!(h.live.read().unwrap().devices[&ap1].last_seen, queued + moved, "same {same}: the queued inform is on the capture's clock");
+            h.engine.handle(Input::Inform { ts: shown, payload: inform(AP1, 1102, &[(C1, "b1")]) });
+            {
+                let live = h.live.read().unwrap();
+                assert_eq!((live.devices[&ap1].last_seen, live.devices[&ap2].last_seen, live.clients[&c1].last_seen), (shown, 10_088 + moved, shown), "same {same}");
+                assert_eq!(h.engine.first_tick, Some(9_998 + moved), "same {same}");
+            }
+            // AP2, silent since 90, is offline 60 s on by the capture's time, and nothing restarted, well past the
+            // time a jump waits for the capture (FOLLOW) and the inputs queued across one are moved (QUEUED_SECS).
+            assert_eq!(events(&mut h), [], "same {same}");
+            assert_eq!(run(&mut h, 105..=500, BACK, 0), [(155, "ap_offline")], "same {same}");
+            assert_eq!(h.live.read().unwrap().devices[&ap1].last_seen, 9_998 + 500 + moved, "same {same}");
         }
     }
 

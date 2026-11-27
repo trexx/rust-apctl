@@ -276,11 +276,10 @@ struct ApWatch {
     /// step back (see [`ApWatch::checked`]): an AP not heard from since (and not down
     /// already) is given [`UNHEARD_AFTER`] from then.
     started: Ts,
-    /// The clocks as the last status check read them, or `spawn` after the start (none
-    /// while the engine has no time: see [`Watcher::status`]).
-    last_read: Option<clock::Reading>,
-    /// The engine's jump mark (`Adoption::jump_handled`) as read just before `last_read`.
-    mark: Ts,
+    /// The clocks as the status checks read them, or `spawn` after the start (none while the
+    /// engine has no time: see [`Watcher::status`]), each with the engine's time then and its
+    /// jump mark (`Adoption::jump_handled`) as read just before.
+    jumps: clock::Jumps<Ts>,
     /// A jump the engine has not handled yet (see [`ApWatch::checked`]): the mark as read
     /// before the reading that found it, and when it was found.
     waiting: Option<(Ts, std::time::Instant)>,
@@ -352,15 +351,16 @@ impl ApWatch {
 
     /// Notes a status check at `now` (the engine's time), with the clocks read then
     /// (`read`). A jump ahead of the wall clock since the last reading (see
-    /// [`clock::jump`]: the host suspended and resumed, a step of its clock) counts
-    /// as a restart: an AP not heard from since is given its time from now, as after
-    /// the start. A step back moves the watcher's own times from before it back with
+    /// [`clock::jump`]: the host suspended and resumed, a step of its clock) that the
+    /// engine's time made too ([`clock::Jumps::read`]: in shadow mode, a capture on the
+    /// host's clock) counts as a restart: an AP not heard from since is given its time
+    /// from now, as after the start. A step back moves the watcher's own times from before it back with
     /// it (the start, the drops and the alerts sent, "keeps dropping off" included, so its
     /// day is the moved time's, the APs' last contact while down, the health alerts'
     /// cooldowns), as the engine does the APs' last contact, so no offline alert, limit or
-    /// cooldown is put off by it. A late check, or a change of
-    /// the engine's time against the wall clock (a capture's lag), is none. The jump,
-    /// if there was one.
+    /// cooldown is put off by it. A late check, a change of
+    /// the engine's time against the wall clock (a capture's lag), or a step of the host's
+    /// clock that a capture on another's does not show, is none. The jump, if there was one.
     ///
     /// `handled` is the engine's jump mark (`Adoption::jump_handled`), read before `read`.
     /// The engine moves the APs' last contact with a jump at its next input
@@ -368,12 +368,14 @@ impl ApWatch {
     /// is not judged (see [`ApWatch::judges`]): after a step back its last contact would be
     /// ahead of the moved times, and a down AP would look back.
     fn checked(&mut self, now: Ts, read: clock::Reading, handled: Ts, cleared: &mut HashMap<OpenKey, Ts>) -> Option<clock::Jump> {
-        let jump = self.last_read.replace(read).and_then(|last| clock::jump(last, read));
-        let mark = std::mem::replace(&mut self.mark, handled);
-        if jump.is_some() {
-            // A newer jump while one is waited for restarts the wait.
-            self.waiting = Some((mark, read.at));
-        }
+        let jump = match self.jumps.read(read, Some(now), handled) {
+            clock::Found::Jump(j, mark) => {
+                // A newer jump while one is waited for restarts the wait.
+                self.waiting = Some((mark, read.at));
+                Some(j)
+            }
+            _ => None,
+        };
         match jump {
             Some(j) if j.by > 0 => self.started = now,
             Some(j) => {
@@ -839,7 +841,8 @@ impl Watcher {
     /// again once the engine has handled it (see [`ApWatch::judges`]).
     fn status(&mut self, now: Option<Ts>, handled: Ts, read: clock::Reading) {
         let Some(now) = now else {
-            (self.aps.last_read, self.aps.mark, self.aps.waiting) = (None, handled, None);
+            self.aps.jumps.read(read, None, handled);
+            self.aps.waiting = None;
             return;
         };
         match self.aps.checked(now, read, handled, &mut self.cleared).map(|j| j.by) {
@@ -1011,8 +1014,8 @@ pub fn spawn(store: Arc<Store>, writer: Writer, live: SharedLive, tx: broadcast:
     tokio::spawn(async move {
         let mut w = Watcher::start(store, writer, live, tx, engine_clock.now().unwrap_or_else(clock::now_ts), &restored).await;
         // Read after the start's reads, so that a jump before the first check is seen too.
-        w.aps.mark = w.jump_mark();
-        w.aps.last_read = Some(clock::Reading::now());
+        let mark = w.jump_mark();
+        w.aps.jumps.read(clock::Reading::now(), engine_clock.now(), mark);
         let mut status = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(FIRST_CHECK as u64), Duration::from_secs(STATUS_EVERY as u64));
         let mut health = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(120), Duration::from_secs(60));
         loop {
@@ -1687,6 +1690,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn in_shadow_mode_a_step_of_the_hosts_clock_moves_the_watchers_times_only_once_the_capture_shows_it() {
+        const BACK: Ts = -600;
+        // `same`: the capture is on the host's clock (a sidecar); else on another's (`ssh router tcpdump ...`).
+        for same in [false, true] {
+            let (mut w, mut rx, _dir) = watcher();
+            let ap: Mac = "02:00:00:00:00:01".parse().unwrap();
+            let last_seen = |w: &Watcher, t: Ts| w.live.write().unwrap().known_devices.insert(ap, crate::engine::KnownDevice { last_seen: t, ..Default::default() });
+            w.aps.started = 1000;
+            let cooling = (Key::BusyChannel, Entity::Radio(ap, "na".into()));
+            w.cleared.insert(cooling.clone(), 1200);
+            let base = std::time::Instant::now();
+            // The capture 5 s behind the wall clock; the AP heard from until 1300.
+            for now in (1030..=1300).step_by(STATUS_EVERY as usize) {
+                last_seen(&w, now);
+                check_at(&mut w, base, now, now + 5, now - 1030);
+            }
+            // The host's clock is set ten minutes back. At the next check the capture has shown nothing yet; by the one
+            // after, it shows the step if it is on the host's clock, and the engine has moved the AP's last contact.
+            check_at(&mut w, base, 1330, 1335 + BACK, 300);
+            assert_eq!((w.aps.started, w.cleared[&cooling], w.aps.waiting), (1000, 1200, None), "same {same}: nothing moved yet");
+            let moved = if same { BACK } else { 0 };
+            if same {
+                last_seen(&w, 1300 + BACK);
+                w.live.write().unwrap().adoption.jump_handled = 1355 + BACK;
+            }
+            check_at(&mut w, base, 1360 + moved, 1365 + BACK, 330);
+            assert_eq!((w.aps.started, w.cleared[&cooling]), (1000 + moved, 1200 + moved), "same {same}");
+            // The AP stays silent: offline OFFLINE_AFTER after its last contact by the capture's time, never held up.
+            for now in (1390..1300 + OFFLINE_AFTER).step_by(STATUS_EVERY as usize) {
+                check_at(&mut w, base, now + moved, now + 5 + BACK, now - 1030);
+            }
+            assert!(told(&mut rx).is_empty(), "same {same}");
+            check_at(&mut w, base, 1300 + OFFLINE_AFTER + moved, 1305 + OFFLINE_AFTER + BACK, 270 + OFFLINE_AFTER);
+            assert_eq!(told(&mut rx), [("raised", "ap_offline")], "same {same}");
+        }
+    }
+
+    #[tokio::test]
     async fn after_a_step_back_of_the_clock_no_ap_is_judged_until_the_engine_has_moved_its_last_contact() {
         let (mut w, mut rx, _dir) = watcher();
         let ap: Mac = "02:00:00:00:00:01".parse().unwrap();
@@ -1756,7 +1797,7 @@ mod tests {
         // As `spawn` starts it, the clocks read after the start.
         let start = async || {
             let mut w = Watcher::start(w.store.clone(), w.book.writer.clone(), live.clone(), w.book.tx.clone(), 1000, &none).await;
-            w.aps.last_read = Some(clock::Reading::awake(1000, base));
+            w.aps.jumps.read(clock::Reading::awake(1000, base), Some(1000), 0);
             w
         };
         // The first check on time is no jump.
