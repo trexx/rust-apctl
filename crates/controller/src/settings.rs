@@ -18,7 +18,7 @@ use apcfg::{Security, flag, oid};
 
 use crate::api::{ApiError, AppState, Json, MacPath, Path, Query};
 use crate::random_hex;
-use crate::usergroups::ensure_default_usergroup;
+use crate::usergroups::{default_usergroup, ensure_default_usergroup, orphan_usergroup_id};
 
 #[derive(Deserialize, Default)]
 pub struct PreviewQuery {
@@ -1534,10 +1534,11 @@ fn wlan_power_saving(p: &Value, w: &mut Value) -> Result<(), String> {
 fn wlan_links(state: &mut Value, p: &Value, w: &mut Value) -> Result<(), String> {
     // Speed limit: a user group; empty means the default group (no limit).
     if let Some(g) = str_field(p, "usergroup_id")? {
-        // Made whenever a group is named: the speed-limit list shows the default before it
-        // is made, with the id it will keep, which the editor may send for "No limit".
-        let default = ensure_default_usergroup(state);
-        let id = if g.is_empty() { default } else { g.to_string() };
+        // The default group is made when it is chosen: by "", or by the id the speed-limit
+        // list shows it with before it is made (the id it will keep), which the editor may
+        // send for "No limit". Another group named makes nothing.
+        let default = g.is_empty() || (default_usergroup(state).is_none() && orphan_usergroup_id(state) == Some(g));
+        let id = if default { ensure_default_usergroup(state) } else { g.to_string() };
         if doc_by_id(state, "usergroup", &id).is_none() {
             return Err("unknown speed limit".into());
         }
@@ -2829,6 +2830,22 @@ mod tests {
         edit(&mut s, json!({ "usergroup_id": "ug-old" })).unwrap();
         assert_eq!(crate::usergroups::default_usergroup(&s).as_deref(), Some("ug-old"));
         assert_eq!(s["wlanconf"][0]["usergroup_id"], "ug-old");
+    }
+
+    #[test]
+    fn a_named_speed_limit_makes_no_default_group() {
+        // No default group; another SSID points at a missing one.
+        let mut s = state();
+        s["usergroup"] = json!([{ "_id": "ug-slow", "site_id": "s1", "name": "Slow", "qos_rate_max_down": 2000, "qos_rate_max_up": 1000 }]);
+        s["wlanconf"].as_array_mut().unwrap().push(json!({ "_id": "w2", "site_id": "s1", "name": "Guest", "usergroup_id": "ug-old" }));
+        edit(&mut s, json!({ "usergroup_id": "ug-slow" })).unwrap();
+        assert_eq!((s["wlanconf"][0]["usergroup_id"].as_str(), s["usergroup"].as_array().unwrap().len()), (Some("ug-slow"), 1), "nothing made");
+        assert_eq!(s["wlanconf"][1]["usergroup_id"], "ug-old", "the other SSID's id is left dangling, as it was");
+        assert_eq!(edit(&mut s, json!({ "usergroup_id": "ug-none" })).unwrap_err(), "unknown speed limit");
+        assert_eq!(s["usergroup"].as_array().unwrap().len(), 1);
+        // "No limit" makes it, with the id the other SSID points at.
+        edit(&mut s, json!({ "usergroup_id": "" })).unwrap();
+        assert_eq!((crate::usergroups::default_usergroup(&s).as_deref(), s["wlanconf"][0]["usergroup_id"].as_str()), (Some("ug-old"), Some("ug-old")));
     }
 
     #[test]
