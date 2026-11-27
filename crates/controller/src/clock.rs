@@ -49,6 +49,14 @@ impl Jump {
     pub fn before(&self, t: Ts) -> bool {
         t < self.wall - self.measured - 1 || t > self.wall + 1
     }
+
+    /// Whether an input's time `t`, handled at a reading at `wall` with no jump since this one,
+    /// was read before the jump (it waited in a queue across it): below what the clock read
+    /// since a jump ahead, or ahead of the reading after a step back. A time ahead of the
+    /// reading after a jump ahead, or below what the clock read since a step back, is not.
+    pub fn queued_before(&self, t: Ts, wall: Ts) -> bool {
+        if self.by > 0 { t < self.wall - self.measured - 1 } else { t > wall.max(self.wall) + 1 }
+    }
 }
 
 /// How far the wall clock jumped between two readings: the time it moved less the time
@@ -193,6 +201,9 @@ mod tests {
         assert_eq!([995, 1010, 1598, 1599, 1611, 1612].map(|t| ahead.before(t)), [true, true, true, false, false, true]);
         let back = jump(at(1000, 0), at(-6190, 10)).unwrap();
         assert_eq!([1005, 0, -6202, -6201, -6189, -6188].map(|t| back.before(t)), [true, true, true, false, false, true]);
+        // An input's time queued across it, handled at a later reading.
+        assert_eq!([995, 1598, 1599, 1612, 5000].map(|t| ahead.queued_before(t, 1700)), [true, true, false, false, false]);
+        assert_eq!([1005, -6099, -6100, -6202, -9000].map(|t| back.queued_before(t, -6101)), [true, true, false, false, false]);
     }
 
     #[test]

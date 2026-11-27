@@ -277,8 +277,18 @@ impl Table {
     /// be NULL) where the table has one, and no more than two hours before (a step across
     /// more counts nothing: `series::interval`); the keys from `?2`. Its time and counters.
     pub(crate) fn before_sql(&self, table: &str) -> String {
+        self.row_before_sql(table, self.raw_per)
+    }
+
+    /// As [`Table::before_sql`], but the series' last row whatever its `raw_per` (none is
+    /// bound): what a step is taken from past [`totals_since`].
+    pub(crate) fn any_before_sql(&self, table: &str) -> String {
+        self.row_before_sql(table, None)
+    }
+
+    fn row_before_sql(&self, table: &str, per: Option<&str>) -> String {
         let mut terms: Vec<String> = self.keys.iter().enumerate().map(|(i, k)| format!("{k} = ?{}", i + 2)).collect();
-        terms.extend(self.raw_per.map(|p| format!("{p} IS ?{}", self.keys.len() + 2)));
+        terms.extend(per.map(|p| format!("{p} IS ?{}", self.keys.len() + 2)));
         format!("SELECT ts, {} FROM {table} WHERE {} AND ts < ?1 AND ts >= ?1 - 7200 ORDER BY ts DESC LIMIT 1", self.counters.join(", "), terms.join(" AND "))
     }
 }

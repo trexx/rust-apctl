@@ -33,6 +33,42 @@ test("a value hidden by its switch or mode is not sent (11#4)", async ({
   expect(patch).toEqual({ dns_assistance_mode: "off" });
 });
 
+test("a new SSID with its MAC filter off is created with the filter's default policy (11#4)", async ({
+  page,
+}) => {
+  await page.goto("/networks");
+  await page.getByRole("button", { name: "Add SSID" }).click();
+  await page
+    .getByRole("group", { name: "Name (SSID)" })
+    .getByRole("textbox")
+    .fill("E2E filter");
+  await page
+    .getByRole("group", { name: "Password" })
+    .getByRole("textbox")
+    .fill("a long password");
+  await section(page, "Advanced");
+  // An address typed while the filter is on, then the filter off: the list is not sent, the policy is.
+  const filter = page.getByRole("group", { name: "MAC address filter" });
+  await filter.getByRole("checkbox", { name: "Enabled" }).check();
+  await page
+    .getByRole("group", { name: "Filtered addresses" })
+    .getByRole("textbox")
+    .fill("02:00:00:00:e2:03");
+  await filter.getByRole("checkbox", { name: "Enabled" }).uncheck();
+  const patch = await previewPatch(page, () => review(page).click());
+  expect(patch).toMatchObject({
+    name: "E2E filter",
+    mac_filter_policy: "allow",
+  });
+  expect(patch).not.toHaveProperty("mac_filter_list");
+  await page.getByRole("button", { name: "Back" }).click();
+  await filter.getByRole("checkbox", { name: "Enabled" }).check();
+  await expect(filter.getByRole("combobox")).toHaveValue("allow");
+  await expect(
+    filter.getByRole("combobox").locator("option:checked"),
+  ).toHaveText("Only these may join");
+});
+
 test("unticking 5 GHz turns band steering off, and ticking it again changes nothing (11#1)", async ({
   page,
 }) => {
