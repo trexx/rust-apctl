@@ -408,7 +408,7 @@ pub async fn read<T: Send + 'static>(
 
 async fn status(State(s): State<AppState>) -> ApiResult {
     // Counted under the lock, serialised after it (the counters are atomics, read as they are then).
-    let (counters, connected, weak, by_band) = {
+    let (counters, connected, weak, by_band, settings_unreadable) = {
         let live = s.live.read().unwrap();
         // The overview's client counters, so that it needs no client list: the
         // connected clients by radio, and how many of them have a weak signal.
@@ -421,7 +421,8 @@ async fn status(State(s): State<AppState>) -> ApiResult {
             }
         }
         let by_band: std::collections::BTreeMap<String, usize> = by_band.into_iter().map(|(radio, n)| (radio.to_string(), n)).collect();
-        (live.counters.clone(), connected, weak, by_band)
+        // Until a restore or an import brings settings.
+        (live.counters.clone(), connected, weak, by_band, live.settings_unreadable && live.state.is_none())
     };
     Ok(Json(json!({
         "mode": if s.active { "active" } else { "shadow" },
@@ -432,6 +433,7 @@ async fn status(State(s): State<AppState>) -> ApiResult {
         "clients_by_band": by_band,
         "clients_weak": weak,
         "weak_signal_dbm": WEAK_SIGNAL,
+        "settings_unreadable": settings_unreadable,
     })))
 }
 
@@ -1472,7 +1474,29 @@ pub(crate) mod tests {
         let status = get_json(&app, "/api/status").await;
         assert_eq!((&status["clients_connected"], &status["clients_by_band"], &status["clients_weak"]), (&json!(1), &json!({ "na": 1 }), &json!(0)));
         assert_eq!(status["weak_signal_dbm"], -75, "the threshold the count uses, for its label");
-        assert_eq!(keys(&status), "clients_by_band,clients_connected,clients_weak,counters,mode,source,started,weak_signal_dbm", "what the pages read");
+        assert_eq!(keys(&status), "clients_by_band,clients_connected,clients_weak,counters,mode,settings_unreadable,source,started,weak_signal_dbm", "what the pages read");
+        assert_eq!(status["settings_unreadable"], false);
+    }
+
+    #[tokio::test]
+    async fn stored_settings_that_do_not_parse_fail_an_active_start_and_a_shadow_one_says_so() {
+        let (s, _engine, _dir) = state();
+        s.writer.exec(Db::Config, "INSERT INTO devices (mac, hostname, first_seen, last_seen) VALUES ('02:00:00:00:00:02', 'Attic', 10, 20)", vec![]);
+        s.writer.exec(Db::Config, "INSERT INTO controller_state (id, json, imported_at) VALUES (1, '{\"devices\": [', 5)", vec![]);
+        flushed(&s.writer);
+        let engine = || crate::engine::Engine::new(s.writer.clone(), Default::default(), s.live.clone(), broadcast::channel(16).0);
+        let e = crate::restore(&mut engine(), &s.store, true).unwrap_err();
+        assert!(format!("{e:#}").starts_with("active mode does not start without its settings"), "{e:#}");
+        assert!(format!("{e:#}").contains("POST /api/backups/restore") && format!("{e:#}").ends_with("the stored controller settings are unreadable: EOF while parsing a list at line 1 column 13"), "{e:#}");
+        // In shadow mode it runs without them, the APs restored, and the overview hears of it.
+        *s.live.write().unwrap() = Default::default();
+        crate::restore(&mut engine(), &s.store, false).unwrap();
+        let app = router(s.clone());
+        assert_eq!(get_json(&app, "/api/status").await["settings_unreadable"], true);
+        assert_eq!(get_json(&app, "/api/devices").await.as_array().map(Vec::len), Some(1));
+        // Settings imported (or restored): no longer.
+        s.live.write().unwrap().state = Some(Arc::new(json!({})));
+        assert_eq!(get_json(&app, "/api/status").await["settings_unreadable"], false);
     }
 
     #[tokio::test]

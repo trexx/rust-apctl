@@ -257,6 +257,9 @@ pub struct Live {
     /// Imported controller settings (contain secrets: never serialised).
     pub state: Option<Arc<Value>>,
     pub state_imported_at: Option<Ts>,
+    /// The stored settings did not parse at start, and this run (in shadow mode)
+    /// went on without them (see `Engine::restore`).
+    pub settings_unreadable: bool,
     /// Latest full inform per AP (capabilities and radios, for rendering).
     pub raw_informs: HashMap<Mac, Arc<Value>>,
     /// Firmware upgrades queued or in progress (one AP at a time).
@@ -335,8 +338,8 @@ impl Live {
     /// field added to `Live` has to be decided on here.
     fn forget_ap(&mut self, mac: &Mac) {
         let Live {
-            devices, aliases: _, clients: _, connected: _, counters: _, by_hash_id, by_ip, known_devices, state: _, state_imported_at: _, raw_informs, firmware, commands,
-            reprovision, scans, adoption, last_config, stun: _, forget_managed: _,
+            devices, aliases: _, clients: _, connected: _, counters: _, by_hash_id, by_ip, known_devices, state: _, state_imported_at: _, settings_unreadable: _, raw_informs,
+            firmware, commands, reprovision, scans, adoption, last_config, stun: _, forget_managed: _,
         } = self;
         devices.remove(mac);
         // Also what was restored from the database, or it could still be reported offline.
@@ -590,8 +593,11 @@ impl Engine {
 
     /// Loads APs and clients remembered from previous runs, so a restart does
     /// not report every client as newly connected, and each AP's last push, so
-    /// the first one after it says what it changed.
-    pub fn restore(&mut self, store: &store::Store) -> anyhow::Result<()> {
+    /// the first one after it says what it changed, and the settings. Stored
+    /// settings that do not parse are left out (`Live::settings_unreadable`) and
+    /// returned as the error they are, for the caller to decide on; a failed read
+    /// of the database is an error.
+    pub fn restore(&mut self, store: &store::Store) -> anyhow::Result<Option<anyhow::Error>> {
         let (devices, clients, aliases, state, pushes) = store.read(Db::Config, |c| {
             // Oldest first: of two stored with one IP (one gone, its address given to the other), the AP seen there last keeps it.
             let mut stmt = c.prepare("SELECT mac, last_seen, uptime, version, hash_id, ip, hostname, model, model_display, offline FROM devices ORDER BY last_seen")?;
@@ -617,9 +623,8 @@ impl Engine {
                 })?
                 .filter_map(Result::transpose)
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            // No row: nothing imported yet. Any other error, as settings that do not
-            // parse (below), fails the start rather than running as if the settings
-            // were never imported.
+            // No row: nothing imported yet. Any other error fails the start rather than
+            // running as if the settings were never imported.
             let state: Option<(String, i64)> = match c.query_row("SELECT json, imported_at FROM controller_state WHERE id = 1", [], |r| Ok((r.get(0)?, r.get(1)?))) {
                 Err(rusqlite::Error::QueryReturnedNoRows) => None,
                 r => Some(r?),
@@ -631,9 +636,10 @@ impl Engine {
             Ok((devices, clients, aliases, state, store::stored_pushes(c, None)?))
         })?;
         // Parsed before the live view is locked.
-        let state = match state {
-            Some((json, at)) => Some((anyhow::Context::context(serde_json::from_str::<Value>(&json), "the stored controller settings are unreadable")?, at)),
-            None => None,
+        let (state, unreadable) = match state.map(|(json, at)| serde_json::from_str::<Value>(&json).map(|s| (s, at))) {
+            Some(Ok(state)) => (Some(state), None),
+            Some(Err(e)) => (None, Some(anyhow::Error::new(e).context("the stored controller settings are unreadable"))),
+            None => (None, None),
         };
         self.stored_config = pushes;
         let mut live = self.live.write().unwrap();
@@ -655,6 +661,7 @@ impl Engine {
             live.state = Some(Arc::new(state));
             live.state_imported_at = Some(at);
         }
+        live.settings_unreadable = unreadable.is_some();
         for (mac, alias) in aliases {
             if let Ok(mac) = mac.parse::<Mac>() {
                 live.aliases.insert(mac, alias);
@@ -670,7 +677,7 @@ impl Engine {
         let presence = presence(&live);
         drop(live);
         self.set_fixed_ap_available(presence);
-        Ok(())
+        Ok(unreadable)
     }
 
     pub fn handle(&mut self, input: Input) {
@@ -2597,17 +2604,17 @@ mod tests {
     }
 
     #[test]
-    fn stored_settings_that_do_not_parse_fail_the_start() {
+    fn stored_settings_that_do_not_parse_are_left_out_and_said_to_be() {
         let mut h = harness();
         h.engine.handle(Input::Inform { ts: 0, payload: inform(AP1, 1000, &[]) });
         // Cut short, as by a hand edit.
         h.writer.exec(Db::Config, "INSERT INTO controller_state (id, json, imported_at) VALUES (1, '{\"devices\": [', 5)", vec![]);
         flushed(&h.writer);
         let mut again = Harness::open(TestDir::new("engine-unreadable"), KeyStore::default());
-        let e = again.engine.restore(&h.store).unwrap_err();
+        let e = again.engine.restore(&h.store).unwrap().expect("the settings are unreadable");
         assert!(format!("{e:#}").starts_with("the stored controller settings are unreadable: EOF"), "{e:#}");
         let live = again.live.read().unwrap();
-        assert!(live.state.is_none() && live.known_devices.is_empty(), "nothing is restored of it: not a run without settings");
+        assert!(live.state.is_none() && live.settings_unreadable && live.known_devices.contains_key(&AP1.parse().unwrap()), "the rest is restored");
     }
 
     #[test]

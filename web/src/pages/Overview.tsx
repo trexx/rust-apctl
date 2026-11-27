@@ -101,6 +101,13 @@ export function Overview() {
         />
       </div>
 
+      {s?.settings_unreadable && (
+        <div className="banner banner-high">
+          <b>The stored settings are unreadable</b>: apctl runs without them.{" "}
+          <Link to="/settings#backups">Restore a backup</Link> or import the
+          settings again.
+        </div>
+      )}
       <ThreatBanner />
       {canEdit && active && (
         <Suspense fallback={null}>

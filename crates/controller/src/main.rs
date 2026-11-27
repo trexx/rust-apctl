@@ -294,7 +294,7 @@ async fn serve(args: ServeArgs) -> Result<u8> {
 
     // The engine owns all mutable state and processes inputs in order.
     let mut engine = Engine::new(writer.clone(), keys.clone(), live.clone(), live_tx.clone());
-    engine.restore(&store)?;
+    restore(&mut engine, &store, active)?;
     // The APs' last contact as restored, for the alert watcher, before the engine
     // runs: an AP that informs moves out of the known ones.
     let restored_contacts = alerts::last_contacts(&live.read().unwrap());
@@ -409,6 +409,22 @@ async fn serve(args: ServeArgs) -> Result<u8> {
     finish(writer, drain).await;
     served.context("serving the web UI")?;
     Ok(state.exit.status().unwrap_or(0))
+}
+
+/// Restores what the engine remembers (see `Engine::restore`). Stored settings that
+/// do not parse fail an active start: configs rendered from no settings would
+/// reconfigure the APs. A shadow start goes on without them, and says so (on
+/// /api/status too), so that a backup can be restored or the settings imported.
+fn restore(engine: &mut Engine, store: &store::Store, active: bool) -> Result<()> {
+    let Some(e) = engine.restore(store)? else { return Ok(()) };
+    if active {
+        return Err(e.context(
+            "active mode does not start without its settings (it would push configs made from none): start apctl without --active, restore a backup \
+             (Settings > Backups, POST /api/backups/restore) or import the settings again, then start it in active mode",
+        ));
+    }
+    tracing::error!("{e:#}: running without settings until a backup is restored (Settings > Backups, POST /api/backups/restore) or they are imported again");
+    Ok(())
 }
 
 /// The engine thread's loop: `handle` each input in turn, until the queue
