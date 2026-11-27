@@ -2476,21 +2476,31 @@ mod tests {
         }
     }
 
-    /// The clocks the engine reads (see `Engine::read_clock`), as the test sets them: the
-    /// wall clock, the monotonic clock's seconds since they were put in, whether a capture
-    /// is replayed (the engine has no time; else the engine's time is the wall clock's, or
-    /// the capture's when set), the seconds the host has been suspended since (the clock that
-    /// counts a suspend is that far ahead of the monotonic one), and the capture's time.
+    /// The clocks the engine reads (see `Engine::read_clock`), as the test sets them.
     #[derive(Clone)]
-    struct Clocks(Arc<std::sync::Mutex<(Ts, u64, bool, u64, Option<Ts>)>>);
+    struct Clocks(Arc<std::sync::Mutex<Set>>);
+
+    #[derive(Clone, Copy)]
+    struct Set {
+        wall: Ts,
+        /// The monotonic clock's seconds since the clocks were put in.
+        mono: u64,
+        /// Whether a capture is replayed: the engine has no time. Else the engine's time is
+        /// the capture's, if set, or the wall clock's.
+        replay: bool,
+        /// The seconds the host has been suspended since: the clock that counts a suspend is
+        /// that far ahead of the monotonic one.
+        slept: u64,
+        capture: Option<Ts>,
+    }
 
     impl Clocks {
         /// The engine reads these clocks, the wall clock at `wall`.
         fn on(engine: &mut Engine, wall: Ts) -> Clocks {
-            let clocks = Clocks(Arc::new(std::sync::Mutex::new((wall, 0, false, 0, None))));
+            let clocks = Clocks(Arc::new(std::sync::Mutex::new(Set { wall, mono: 0, replay: false, slept: 0, capture: None })));
             let (base, read) = (crate::clock::Reading::now(), clocks.0.clone());
             engine.clock = Box::new(move || {
-                let (wall, mono, replay, slept, capture) = *read.lock().unwrap();
+                let Set { wall, mono, replay, slept, capture } = *read.lock().unwrap();
                 let (at, boot) = (base.at + std::time::Duration::from_secs(mono), base.boot + std::time::Duration::from_secs(mono + slept));
                 (crate::clock::Reading { wall, at, boot }, (!replay).then_some(capture.unwrap_or(wall)))
             });
@@ -2499,21 +2509,21 @@ mod tests {
 
         /// The host has been suspended for `secs` more (set the wall clock with `set`).
         fn sleep(&self, secs: u64) {
-            self.0.lock().unwrap().3 += secs;
+            self.0.lock().unwrap().slept += secs;
         }
 
         fn set(&self, wall: Ts, mono: u64) {
             let c = &mut *self.0.lock().unwrap();
-            (c.0, c.1) = (wall, mono);
+            (c.wall, c.mono) = (wall, mono);
         }
 
         fn replay(&self, on: bool) {
-            self.0.lock().unwrap().2 = on;
+            self.0.lock().unwrap().replay = on;
         }
 
         /// In shadow mode, the capture's time as of its latest inform: the engine's.
         fn capture(&self, ts: Ts) {
-            self.0.lock().unwrap().4 = Some(ts);
+            self.0.lock().unwrap().capture = Some(ts);
         }
     }
 
