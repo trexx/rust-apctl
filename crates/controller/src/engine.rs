@@ -78,6 +78,18 @@ pub enum Input {
     Wake,
 }
 
+impl Input {
+    /// The time it carries, if any: the one `Engine::on_clock` moves across a jump.
+    fn ts_mut(&mut self) -> Option<&mut Ts> {
+        match self {
+            Input::Inform { ts, .. } | Input::SetState { ts, .. } | Input::Replied { ts, .. } | Input::SetAliases { ts, .. } | Input::Datagram { ts, .. }
+            | Input::Reply { ts, .. } | Input::Tick(ts) | Input::ThreatFound { ts, .. } | Input::Forget { ts, .. } | Input::EditState { ts, .. } => Some(ts),
+            Input::Note(e) => Some(&mut e.ts),
+            Input::SetConfigMeta { .. } | Input::DecodeError | Input::Firmware { .. } | Input::Wake => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LogLine {
     pub ts: Ts,
@@ -556,10 +568,14 @@ pub struct Engine {
     /// When the wall clock last jumped ahead (see `clock_jumped`), moved back with a step
     /// back; `Ts::MIN` if it never did.
     resumed: Ts,
-    /// How the clocks are read (see `read_clock`), their last reading, and the jump it found.
+    /// How the clocks are read (see `read_clock`), and their last reading.
     clock: ReadClock,
     last_read: Option<crate::clock::Reading>,
+    /// The last jump acted on, for `QUEUED_SECS` after it (see `on_clock`).
     jumped: Option<crate::clock::Jump>,
+    /// How far the engine's time was behind the wall clock at the last reading (a capture's
+    /// lag); none while a capture is replayed.
+    lag: Option<Ts>,
     /// Each AP's last push as stored before this run (its secrets masked): what
     /// the pushes to it are compared with, each field until a push carries it.
     stored_config: HashMap<Mac, PushedConfig>,
@@ -573,6 +589,9 @@ const SYSLOG_UNKNOWN_MAX: usize = 10_000;
 /// netconsole's and multi-line messages a handful, and anyone on the network can
 /// send one that is all line ends.
 const SYSLOG_LINES_MAX: usize = 64;
+/// An input waits in the engine's queue far less than this: past it after a jump, none read
+/// before the jump is left (see `Engine::on_clock`).
+const QUEUED_SECS: Ts = 300;
 
 impl Engine {
     pub fn new(writer: Writer, keys: Arc<KeyStore>, live: SharedLive, tx: broadcast::Sender<LiveMsg>) -> Self {
@@ -585,7 +604,7 @@ impl Engine {
                 let read = crate::clock::Reading::now();
                 (read, Some(read.wall))
             }),
-            last_read: None, jumped: None, stored_config: HashMap::new(),
+            last_read: None, jumped: None, lag: None, stored_config: HashMap::new(),
         }
     }
 
@@ -694,8 +713,11 @@ impl Engine {
         Ok(unreadable)
     }
 
-    pub fn handle(&mut self, input: Input) {
+    pub fn handle(&mut self, mut input: Input) {
         self.read_clock();
+        if let Some(ts) = input.ts_mut() {
+            *ts = self.on_clock(*ts);
+        }
         match input {
             Input::Inform { ts, payload } => self.inform(ts, payload),
             Input::Reply { ts, mac, payload } => self.reply(ts, mac, payload, true),
@@ -1688,28 +1710,48 @@ impl Engine {
         }
     }
 
-    /// The monotonic instant at which the wall clock read `ts`, an input's time, by this
-    /// input's reading of the two clocks (see `read_clock`): when an inform was received,
-    /// however long it waited. A capture replayed maps onto it the same way, by the wall
-    /// clock now: its times keep their spacing, and its last ones meet the live feed's.
-    /// A time ahead of the reading is taken as now.
+    /// The monotonic instant at which the wall clock read `ts`, an input's time (moved by
+    /// `on_clock` if it was read before a jump), by this input's reading of the two clocks
+    /// (see `read_clock`): when an inform was received, however long it waited. A capture
+    /// replayed maps onto it the same way, by the wall clock now: its times keep their
+    /// spacing, and its last ones meet the live feed's. A time ahead of the reading is taken
+    /// as now.
     fn instant_of(&self, ts: Ts) -> Option<std::time::Instant> {
         let read = self.last_read?;
-        // A time from before a jump this reading found is measured from the clock as it was.
-        let waited = read.wall - ts - self.jumped.filter(|j| j.before(ts)).map_or(0, |j| j.by);
+        let waited = read.wall - ts;
         read.at.checked_sub(std::time::Duration::from_secs(u64::try_from(waited).unwrap_or(0)))
+    }
+
+    /// An input's time on the clock the engine's own times are on: one read before the last
+    /// jump (it waited in the queue across it: a Tick's now, an inform's time, a note's) is
+    /// moved by the jump, as `clock_jumped` moved what was set before it, so it is not judged
+    /// against the moved times by the clock as it was. It is told on the wall clock (the
+    /// capture's lag added, see [`crate::clock::Jump::queued_before`]); while a capture is
+    /// replayed none is moved.
+    fn on_clock(&self, ts: Ts) -> Ts {
+        match (self.jumped, self.lag, self.last_read) {
+            (Some(j), Some(lag), Some(read)) if j.queued_before(ts.saturating_add(lag), read.wall) => ts + j.by,
+            _ => ts,
+        }
     }
 
     /// Reads the clocks before an input is handled: a jump of the wall clock either way
     /// since the last input (see [`crate::clock::jump`]) is acted on before any inform is
-    /// measured across it. A queue that stalled, or an input handled late, is no jump. While
-    /// a capture is replayed (the engine has no time of its own) one is not acted on.
+    /// measured across it, and kept for `on_clock` to move the times of the inputs queued
+    /// across it. A queue that stalled, or an input handled late, is no jump. While a capture
+    /// is replayed (the engine has no time of its own) one is not acted on.
     fn read_clock(&mut self) {
         let (read, now) = (self.clock)();
-        self.jumped = self.last_read.replace(read).and_then(|last| crate::clock::jump(last, read));
-        if let (Some(j), Some(now)) = (self.jumped, now) {
-            self.clock_jumped(now, j);
-        }
+        let found = self.last_read.replace(read).and_then(|last| crate::clock::jump(last, read));
+        self.lag = now.map(|now| read.wall - now);
+        self.jumped = match (found, now) {
+            (Some(j), Some(now)) => {
+                self.clock_jumped(now, j);
+                Some(j)
+            }
+            (Some(_), None) => None,
+            (None, _) => self.jumped.filter(|j| read.wall - j.wall <= QUEUED_SECS),
+        };
     }
 
     /// The wall clock jumped by `j.by` seconds, found at `now` (the engine's time).
@@ -3121,6 +3163,49 @@ mod tests {
             gone.extend(events(&mut h).into_iter().map(|(kind, c)| (mono, kind, c)));
         }
         assert_eq!(gone, [(155, "ap_offline", None), (155, "client_disconnected", Some(C1.into()))]);
+    }
+
+    #[test]
+    fn a_tick_and_an_inform_queued_across_a_jump_either_way_are_handled_on_the_new_clock() {
+        for by in [-7200, 3600] {
+            let mut h = harness();
+            let clocks = Clocks::on(&mut h.engine, 10_000);
+            let (ap1, c1) = (AP1.parse::<Mac>().unwrap(), C1.parse::<Mac>().unwrap());
+            // The wall clock at `mono` seconds into the run, `step` off it, set for the engine to read.
+            let at = |mono: Ts, step: Ts| {
+                clocks.set(10_000 + mono + step, mono as u64);
+                10_000 + mono + step
+            };
+            // AP1 informs every 10 s with the client, ticked every 5 s.
+            let run = |h: &mut Harness, monos: std::ops::RangeInclusive<Ts>, step: Ts| {
+                let mut seen = Vec::new();
+                for mono in monos.step_by(5) {
+                    let ts = at(mono, step);
+                    if mono % 10 == 0 {
+                        h.engine.handle(Input::Inform { ts, payload: inform(AP1, 1000 + mono, &[(C1, "b1")]) });
+                    }
+                    h.engine.handle(Input::Tick(ts));
+                    seen.extend(events(h));
+                }
+                seen
+            };
+            run(&mut h, 0..=95, 0);
+            events(&mut h);
+            // A tick and an inform read at 100, both still queued when the clock jumps; the engine finds it at the tick.
+            let queued = 10_100;
+            at(101, by);
+            h.engine.handle(Input::Tick(queued));
+            at(102, by);
+            h.engine.handle(Input::Inform { ts: queued, payload: inform(AP1, 1100, &[(C1, "b1")]) });
+            {
+                let live = h.live.read().unwrap();
+                let (d, c) = (&live.devices[&ap1], &live.clients[&c1]);
+                assert_eq!((d.online, d.last_seen, c.connected, c.last_seen), (true, queued + by, true, queued + by), "by {by}: on the new clock");
+            }
+            assert_eq!(events(&mut h), [], "by {by}: nothing went silent");
+            assert_eq!(run(&mut h, 110..=300, by), [], "by {by}: nor later");
+            assert_eq!(h.live.read().unwrap().devices[&ap1].last_seen, 10_300 + by);
+        }
     }
 
     #[test]
