@@ -34,19 +34,11 @@ const MIN_OFFLINE_SECS: Ts = 60;
 const DEFAULT_INTERVAL: Ts = 15;
 /// How often the engine is ticked by the wall clock (`Input::Tick`).
 pub const TICK_SECS: Ts = 5;
-/// The wall clock found more than this far past where the period between two of its
-/// readings puts it has jumped ahead (see [`clock_jump`]). Well over what a busy engine
-/// or runtime delays a reading by, under the shortest silence that counts (`MIN_OFFLINE_SECS`).
-const CLOCK_JUMP_SECS: Ts = 30;
+const _: () = assert!(crate::clock::JUMP_SECS < MIN_OFFLINE_SECS, "a jump is told before an AP's silence counts");
 
-/// How far the wall clock jumped ahead between two readings `period` seconds apart (by
-/// a timer), from the times it gave at each: the host or VM was suspended, the process
-/// frozen, or the clock stepped. None while it is within [`CLOCK_JUMP_SECS`] of where
-/// the period puts it.
-pub fn clock_jump(last: Ts, now: Ts, period: Ts) -> Option<Ts> {
-    let by = now.saturating_sub(last).saturating_sub(period);
-    (by > CLOCK_JUMP_SECS).then_some(by)
-}
+/// Reads the clocks before each input (see `Engine::read_clock`): the wall clock with
+/// the monotonic one, and the engine's time (see [`Engine::set_clock`]).
+type ReadClock = Box<dyn Fn() -> (crate::clock::Reading, Option<Ts>) + Send>;
 
 /// A change to the settings, applied by the engine: it edits, then says what
 /// it changed in words (for the event and the config history).
@@ -68,9 +60,6 @@ pub enum Input {
     Datagram { ts: Ts, src_ip: String, payload: Vec<u8> },
     Reply { ts: Ts, mac: Mac, payload: Value },
     Tick(Ts),
-    /// The wall clock jumped ahead `by` seconds (see [`clock_jump`]), as a reading of it
-    /// at `now` found; sent at once, not held for the next tick.
-    ClockJumped { now: Ts, by: Ts },
     DecodeError,
     /// A suspicious network found for the first time: record it, and report it
     /// as an event unless it was already acknowledged.
@@ -551,6 +540,9 @@ pub struct Engine {
     first_tick: Option<Ts>,
     /// When the wall clock last jumped ahead (see `clock_jumped`); `Ts::MIN` if it never did.
     resumed: Ts,
+    /// How the clocks are read (see `read_clock`), and their last reading.
+    clock: ReadClock,
+    last_read: Option<crate::clock::Reading>,
     /// Each AP's last push as stored before this run (its secrets masked): what
     /// the pushes to it are compared with, each field until a push carries it.
     stored_config: HashMap<Mac, PushedConfig>,
@@ -572,8 +564,18 @@ impl Engine {
             writer, keys, renderer: None, live, counters, tx, radios: HashMap::new(), mcast_prev: HashMap::new(), bss_prev: HashMap::new(),
             logevents: Default::default(), isolated: HashMap::new(), last_prune: 0, written: Default::default(), syslog_unknown: HashMap::new(),
             syslog_ciphers: Default::default(), logs_announced: HashMap::new(), lines_dropped: (0, 0), alerts: None, first_tick: None,
-            resumed: Ts::MIN, stored_config: HashMap::new(),
+            resumed: Ts::MIN, clock: Box::new(|| {
+                let read = crate::clock::Reading::now();
+                (read, Some(read.wall))
+            }),
+            last_read: None, stored_config: HashMap::new(),
         }
+    }
+
+    /// Keeps the engine's time by `clock` (see [`crate::shadow::Clock`]), not the wall clock's:
+    /// in shadow mode a lagging capture's, and none while a capture is replayed.
+    pub fn set_clock(&mut self, clock: Arc<crate::shadow::Clock>) {
+        self.clock = Box::new(move || (crate::clock::Reading::now(), clock.now()));
     }
 
     /// Sends alert-worthy events to the alert watcher.
@@ -672,6 +674,7 @@ impl Engine {
     }
 
     pub fn handle(&mut self, input: Input) {
+        self.read_clock();
         match input {
             Input::Inform { ts, payload } => self.inform(ts, payload),
             Input::Reply { ts, mac, payload } => self.reply(ts, mac, payload, true),
@@ -679,7 +682,6 @@ impl Engine {
             Input::SetConfigMeta { mac, meta } => self.set_config_meta(mac, meta),
             Input::Datagram { ts, src_ip, payload } => self.datagram(ts, &src_ip, &payload),
             Input::Tick(now) => self.tick(now),
-            Input::ClockJumped { now, by } => self.clock_jumped(now, by),
             Input::DecodeError => bump(&self.counters.decode_errors),
             Input::SetAliases { ts, entries } => self.set_aliases(ts, entries, false),
             Input::SetState { ts, state } => self.set_state(ts, state),
@@ -1657,10 +1659,22 @@ impl Engine {
         }
     }
 
-    /// The wall clock jumped ahead by `by` seconds, at `now`. While it did nothing was
-    /// heard because nothing was listening (or no time passed at all), so the moment
-    /// counts as a start of the run does: `tick` counts the silence of the APs and the
-    /// clients from it, an AP's uptime is compared over the time since it
+    /// Reads the clocks before an input is handled: a jump of the wall clock since the last
+    /// input (see [`crate::clock::jump`]) is acted on before any inform is measured across
+    /// it. A queue that stalled, or an input handled late, is no jump. While a capture is
+    /// replayed (the engine has no time of its own) one is not acted on.
+    fn read_clock(&mut self) {
+        let (read, now) = (self.clock)();
+        let jumped = self.last_read.replace(read).and_then(|last| crate::clock::jump(last, read));
+        if let (Some(by), Some(now)) = (jumped, now) {
+            self.clock_jumped(now, by);
+        }
+    }
+
+    /// The wall clock jumped ahead by `by` seconds, found at `now` (the engine's time).
+    /// While it did nothing was heard because nothing was listening (or no time passed at
+    /// all), so the moment counts as a start of the run does: `tick` counts the silence of
+    /// the APs and the clients from it, an AP's uptime is compared over the time since it
     /// (`lifecycle_events`), and an upgrade under way gets the time back.
     fn clock_jumped(&mut self, now: Ts, by: Ts) {
         tracing::warn!("the clock jumped {by}s ahead (suspended, or set): the APs' and the clients' silence is counted from now");
@@ -2283,6 +2297,34 @@ mod tests {
         }
     }
 
+    /// The clocks the engine reads (see `Engine::read_clock`), as the test sets them: the
+    /// wall clock, the monotonic clock's seconds since they were put in, and whether a
+    /// capture is replayed (the engine has no time); else the engine's time is the wall clock's.
+    #[derive(Clone)]
+    struct Clocks(Arc<std::sync::Mutex<(Ts, u64, bool)>>);
+
+    impl Clocks {
+        /// The engine reads these clocks, the wall clock at `wall`.
+        fn on(engine: &mut Engine, wall: Ts) -> Clocks {
+            let clocks = Clocks(Arc::new(std::sync::Mutex::new((wall, 0, false))));
+            let (base, read) = (std::time::Instant::now(), clocks.0.clone());
+            engine.clock = Box::new(move || {
+                let (wall, mono, replay) = *read.lock().unwrap();
+                (crate::clock::Reading { wall, at: base + std::time::Duration::from_secs(mono) }, (!replay).then_some(wall))
+            });
+            clocks
+        }
+
+        fn set(&self, wall: Ts, mono: u64) {
+            let c = &mut *self.0.lock().unwrap();
+            (c.0, c.1) = (wall, mono);
+        }
+
+        fn replay(&self, on: bool) {
+            self.0.lock().unwrap().2 = on;
+        }
+    }
+
     /// The data of the stored events of one kind, oldest first (the live
     /// messages only say that an event was stored).
     fn stored(h: &Harness, kind: EventKind) -> Vec<Value> {
@@ -2533,6 +2575,7 @@ mod tests {
     #[test]
     fn a_clock_that_jumped_ahead_counts_as_a_start_not_as_everything_going_silent() {
         let mut h = harness();
+        let clocks = Clocks::on(&mut h.engine, 0);
         let (ap1, ap2): (Mac, Mac) = (AP1.parse().unwrap(), AP2.parse().unwrap());
         h.engine.handle(Input::Inform { ts: 0, payload: inform(AP1, 1000, &[(C1, "b1")]) });
         h.engine.handle(Input::Inform { ts: 2, payload: inform(AP2, 2000, &[]) });
@@ -2543,9 +2586,9 @@ mod tests {
             mac: ap1, name: None, from: None, target: "6.8.2".into(), url: String::new(), md5: None, sha256: None,
             state: crate::firmware::JobState::Sent, sent_at: Some(1), expires: Some(300),
         });
-        // Ten minutes on, found by a reading of the clock, then a tick: the host was suspended, or its clock set.
+        // Ten minutes on in ten seconds, found at the next input (here a tick): the host was suspended, or its clock set.
         let jumped = 10 + 600;
-        h.engine.handle(Input::ClockJumped { now: jumped, by: 600 });
+        clocks.set(jumped, 10);
         h.engine.handle(Input::Tick(jumped));
         assert_eq!(events(&mut h), [], "no AP offline, no client disconnected, no upgrade timed out");
         {
@@ -2571,9 +2614,10 @@ mod tests {
         h.engine.handle(Input::Inform { ts: jumped + 210, payload: inform(AP1, 1210, &[(C1, "b1")]) });
         let mut h = h.restarted();
         let start = jumped + 300;
+        let clocks = Clocks::on(&mut h.engine, start);
         h.engine.handle(Input::Tick(start));
         let jumped = start + 5 + 7200;
-        h.engine.handle(Input::ClockJumped { now: jumped, by: 7200 });
+        clocks.set(jumped, 5);
         let limit = crate::active::MAX_INFORM_INTERVAL * OFFLINE_INTERVALS;
         h.engine.handle(Input::Tick(jumped + limit));
         assert_eq!(events(&mut h), [], "neither the APs known from the database nor their clients");
@@ -2584,8 +2628,9 @@ mod tests {
         h.engine.handle(Input::Inform { ts: 0, payload: inform(AP1, 1000, &[(C1, "b1")]) });
         let mut h = h.restarted();
         h.engine.live.write().unwrap().known_devices.clear();
+        let clocks = Clocks::on(&mut h.engine, 100);
         h.engine.handle(Input::Tick(100));
-        h.engine.handle(Input::ClockJumped { now: 9000, by: 8895 });
+        clocks.set(9000, 5);
         h.engine.handle(Input::Tick(9000 + 3600));
         assert_eq!(events(&mut h), []);
         h.engine.handle(Input::Tick(9000 + 3601));
@@ -2595,13 +2640,14 @@ mod tests {
     #[test]
     fn a_client_its_ap_stopped_listing_before_a_jump_has_the_grace_period_from_it() {
         let mut h = harness();
+        let clocks = Clocks::on(&mut h.engine, 0);
         h.engine.handle(Input::Inform { ts: 0, payload: inform(AP1, 1000, &[(C1, "b1")]) });
         h.engine.handle(Input::Inform { ts: 2, payload: inform(AP2, 2000, &[]) });
         // AP1 no longer lists it (it may be moving to AP2), then the clock jumps.
         h.engine.handle(Input::Inform { ts: 10, payload: inform(AP1, 1010, &[]) });
         h.engine.handle(Input::Tick(12));
         events(&mut h);
-        h.engine.handle(Input::ClockJumped { now: 617, by: 600 });
+        clocks.set(617, 17);
         let at = |h: &mut Harness, ts: Ts| {
             for (ap, uptime) in [(AP1, 1000), (AP2, 2000)] {
                 h.engine.handle(Input::Inform { ts, payload: inform(ap, uptime + ts, &[]) });
@@ -2612,6 +2658,51 @@ mod tests {
         assert_eq!(at(&mut h, 617), [], "not gone on the strength of the time the clock skipped");
         assert_eq!(at(&mut h, 617 + CLIENT_GRACE_SECS), []);
         assert_eq!(at(&mut h, 618 + CLIENT_GRACE_SECS), [("client_disconnected", Some(C1.into()))]);
+    }
+
+    #[test]
+    fn the_engine_tells_a_jump_at_the_input_after_it_and_a_stall_is_none() {
+        let resumed = |h: &Harness| h.engine.resumed;
+        // The wall clock stepped ten minutes in a second: the inform that finds it is not measured across the step.
+        let mut h = harness();
+        let clocks = Clocks::on(&mut h.engine, 0);
+        h.engine.handle(Input::Inform { ts: 0, payload: inform(AP1, 1000, &[]) });
+        events(&mut h);
+        clocks.set(601, 1);
+        h.engine.handle(Input::Inform { ts: 601, payload: inform(AP1, 1001, &[]) });
+        assert_eq!(events(&mut h), [], "no AP restarted");
+        assert_eq!(resumed(&h), 601);
+        // A queue stalled for 45 s, with as much wall time: no jump, and a restart is still found.
+        let mut h = harness();
+        let clocks = Clocks::on(&mut h.engine, 1000);
+        h.engine.handle(Input::Inform { ts: 0, payload: inform(AP1, 1000, &[]) });
+        events(&mut h);
+        clocks.set(1045, 45);
+        h.engine.handle(Input::Inform { ts: 45, payload: inform(AP1, 1045, &[]) });
+        assert_eq!(resumed(&h), Ts::MIN);
+        h.engine.handle(Input::Inform { ts: 50, payload: inform(AP1, 5, &[]) });
+        assert_eq!(events(&mut h), [("ap_restarted", None)]);
+        // A step back is none, nor is the time after it.
+        clocks.set(445, 46);
+        h.engine.handle(Input::Tick(55));
+        clocks.set(455, 56);
+        h.engine.handle(Input::Tick(65));
+        assert_eq!(resumed(&h), Ts::MIN);
+        // A capture's time far from the wall clock's, or moving faster (a replay), is none.
+        let mut h = harness();
+        let clocks = Clocks::on(&mut h.engine, 5000);
+        for ts in [1000, 1005, 100_000] {
+            h.engine.handle(Input::Inform { ts, payload: inform(AP1, ts, &[]) });
+            h.engine.handle(Input::Tick(ts));
+        }
+        assert_eq!(resumed(&h), Ts::MIN);
+        // While a replay ticks in its own time, a jump is not acted on, nor later.
+        clocks.replay(true);
+        clocks.set(5600, 1);
+        h.engine.handle(Input::Tick(100_005));
+        clocks.replay(false);
+        h.engine.handle(Input::Tick(5600));
+        assert_eq!(resumed(&h), Ts::MIN);
     }
 
     #[test]
