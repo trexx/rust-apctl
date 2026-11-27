@@ -1694,9 +1694,10 @@ impl Engine {
     /// While it did nothing was heard because nothing was listening (or no time passed at
     /// all), so the moment counts as a start of the run does: `tick` counts the silence of
     /// the APs and the clients from it, an AP's uptime is compared over the time since it
-    /// (`lifecycle_events`), and an upgrade or a forget under way gets the time back (a
-    /// forget is not finished without the reset for the time the clock skipped; an adoption
-    /// goes by the monotonic clock: `Adopting::started`).
+    /// (`lifecycle_events`), an upgrade or a forget under way gets the time back (a forget
+    /// is not finished without the reset for the time the clock skipped; an adoption goes by
+    /// the monotonic clock: `Adopting::started`), and so does a pending AP's silence (it is
+    /// not dropped, and listed as new at its next inform).
     fn clock_jumped(&mut self, now: Ts, by: Ts) {
         tracing::warn!("the clock jumped {by}s ahead (suspended, or set): the APs' and the clients' silence is counted from now");
         self.resumed = now;
@@ -1704,7 +1705,9 @@ impl Engine {
         if let Some(expires) = live.firmware.current.as_mut().and_then(|j| j.expires.as_mut()) {
             *expires += by;
         }
-        live.adoption.forgetting.values_mut().for_each(|t| *t += by);
+        let a = &mut live.adoption;
+        a.forgetting.values_mut().for_each(|t| *t += by);
+        a.pending.values_mut().for_each(|p| p.last_seen += by);
     }
 
     /// Time-based transitions: APs going quiet and clients disappearing.
@@ -2768,6 +2771,29 @@ mod tests {
         assert!(live.adoption.adopting.contains_key(&ap2), "the adoption's is the monotonic clock's");
         overdue(&mut live, at(jumped, ADOPT_TIMEOUT));
         assert!(live.adoption.adopting.is_empty());
+    }
+
+    #[test]
+    fn a_clock_jump_leaves_the_pending_aps_listed() {
+        use crate::adopt::{note_pending, overdue};
+        let mut h = harness();
+        let clocks = Clocks::on(&mut h.engine, 0);
+        h.engine.handle(Input::Tick(5));
+        let (aps, source) = (["02:00:00:00:00:07", "02:00:00:00:00:08", "02:00:00:00:00:09"], "192.0.2.1".parse().unwrap());
+        for ap in aps {
+            assert!(note_pending(&mut h.live.write().unwrap(), json!({ "mac": ap, "model": "U6M" }), false, 5, source));
+        }
+        // Fifteen minutes on in five seconds, found at the next tick.
+        let jumped = 10 + 900;
+        clocks.set(jumped, 10);
+        h.engine.handle(Input::Tick(jumped));
+        let mut live = h.live.write().unwrap();
+        // The forget loop's next round drops none of them, and their next informs are no new ones (no ap_pending).
+        assert!(overdue(&mut live, crate::clock::Reading { wall: jumped + 10, at: std::time::Instant::now() }).is_empty());
+        assert_eq!(live.adoption.pending.len(), 3);
+        for ap in aps {
+            assert!(!note_pending(&mut live, json!({ "mac": ap, "model": "U6M" }), false, jumped + 20, source), "{ap}");
+        }
     }
 
     #[test]

@@ -436,8 +436,8 @@ pub fn spawn(s: AppState) {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(10)).await;
             let read = clock::Reading::now();
-            // The wall clock jumped ahead: the engine gives the forgets the time back at
-            // its next input (see `Engine::clock_jumped`), within a tick.
+            // The wall clock jumped ahead: the engine gives the forgets and the pending APs
+            // the time back at its next input (see `Engine::clock_jumped`), within a tick.
             if clock::jump(std::mem::replace(&mut last, read), read).is_some() {
                 continue;
             }
