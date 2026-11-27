@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -660,38 +660,51 @@ struct Health {
     /// Write batches lost in a row (their transaction rolled back: disk full, an I/O
     /// error, a read-only file system); back to 0 once one commits.
     lost_batches: AtomicU32,
-    /// The writes queued and not yet taken by the writer thread.
-    backlog: AtomicUsize,
-    /// Since when ([`mono_ms`]) the backlog has been over [`BACKLOG_LIMIT`] without a
-    /// break; 0 while it is not.
-    over_since: AtomicU64,
+    /// The writes queued and not yet taken by the writer thread, and since when the count
+    /// has been over the limit: changed together, so the time is there exactly while the
+    /// count is over it. The lock is held for a few instructions (and a clock read).
+    backlog: Mutex<Backlog>,
+}
+
+#[derive(Default)]
+struct Backlog {
+    queued: usize,
+    /// Since when ([`mono_ms`]) `queued` has been over [`BACKLOG_LIMIT`] without a break.
+    over_since: Option<u64>,
 }
 
 impl Health {
+    fn backlog(&self) -> std::sync::MutexGuard<'_, Backlog> {
+        self.backlog.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// A write is about to be queued; `now` gives the time ([`mono_ms`]), asked only over the limit.
     fn queued(&self, now: impl FnOnce() -> u64) {
-        if self.backlog.fetch_add(1, Ordering::Relaxed) >= BACKLOG_LIMIT {
-            // Kept from the write that took the backlog over the limit.
-            let _ = self.over_since.compare_exchange(0, now(), Ordering::Relaxed, Ordering::Relaxed);
+        let mut b = self.backlog();
+        b.queued += 1;
+        if b.queued > BACKLOG_LIMIT && b.over_since.is_none() {
+            // From the write that took the backlog over the limit.
+            b.over_since = Some(now());
         }
     }
 
     /// The writer thread took a write off its queue.
     fn taken(&self) {
-        if self.backlog.fetch_sub(1, Ordering::Relaxed) <= BACKLOG_LIMIT + 1 && self.over_since.load(Ordering::Relaxed) != 0 {
-            self.over_since.store(0, Ordering::Relaxed);
+        let mut b = self.backlog();
+        b.queued = b.queued.saturating_sub(1);
+        if b.queued <= BACKLOG_LIMIT {
+            b.over_since = None;
         }
     }
 
     /// See [`Writer::behind`]; `now` as [`mono_ms`] gives it.
     fn behind(&self, now: u64) -> bool {
-        let since = self.over_since.load(Ordering::Relaxed);
-        since != 0 && self.backlog.load(Ordering::Relaxed) > BACKLOG_LIMIT && now.saturating_sub(since) >= BEHIND_AFTER.as_millis() as u64
+        self.backlog().over_since.is_some_and(|since| now.saturating_sub(since) >= BEHIND_AFTER.as_millis() as u64)
     }
 }
 
-/// Milliseconds on the monotonic clock, counted from an hour before its first use:
-/// 0 is never a time (and a test can name one before the first).
+/// Milliseconds on the monotonic clock, counted from an hour before its first use, so
+/// a test can name a time before the first.
 fn mono_ms() -> u64 {
     static BASE: LazyLock<Instant> = LazyLock::new(Instant::now);
     3_600_000 + BASE.elapsed().as_millis() as u64
@@ -754,7 +767,7 @@ impl Writer {
 
     /// The writes queued and not yet taken by the writer thread.
     pub fn backlog(&self) -> usize {
-        self.health.backlog.load(Ordering::Relaxed)
+        self.health.backlog().queued
     }
 
     /// True once the backlog has stayed over [`BACKLOG_LIMIT`] for [`BEHIND_AFTER`]:
@@ -778,9 +791,9 @@ impl Writer {
     /// Makes the backlog look over its limit for `by` longer.
     #[cfg(test)]
     pub(crate) fn age_backlog(&self, by: Duration) {
-        let since = self.health.over_since.load(Ordering::Relaxed);
-        assert!(since != 0, "the backlog is not over its limit");
-        self.health.over_since.store(since - by.as_millis() as u64, Ordering::Relaxed);
+        let mut b = self.health.backlog();
+        let since = b.over_since.as_mut().expect("the backlog is not over its limit");
+        *since -= by.as_millis() as u64;
     }
 }
 
@@ -2436,6 +2449,36 @@ mod tests {
         assert!(!h.behind(1000 + grace) && !h.behind(9000 + grace - 1) && h.behind(9000 + grace));
         h.taken();
         assert!(!h.behind(u64::MAX));
+    }
+
+    #[test]
+    fn a_write_queued_over_the_limit_as_the_writer_takes_one_leaves_no_stale_time() {
+        let grace = BEHIND_AFTER.as_millis() as u64;
+        let state = |h: &Health| {
+            let b = h.backlog();
+            (b.queued, b.over_since)
+        };
+        // At the limit, a sender takes the backlog over it just as the writer takes a write off,
+        // either way round; the count and the time change together, so no time is left at the limit.
+        for sender_first in [true, false] {
+            let h = Health::default();
+            for _ in 0..BACKLOG_LIMIT {
+                h.queued(|| unreachable!());
+            }
+            if sender_first {
+                h.queued(|| 1000);
+                assert_eq!(state(&h), (BACKLOG_LIMIT + 1, Some(1000)));
+                h.taken();
+            } else {
+                h.taken();
+                h.queued(|| unreachable!("back at the limit, not over it"));
+            }
+            assert_eq!(state(&h), (BACKLOG_LIMIT, None), "sender first: {sender_first}");
+            assert!(!h.behind(u64::MAX));
+            // A burst much later is behind only after its own minute.
+            h.queued(|| 900_000);
+            assert!(!h.behind(900_000 + grace - 1) && h.behind(900_000 + grace), "sender first: {sender_first}");
+        }
     }
 
     #[test]
