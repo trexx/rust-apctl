@@ -22,6 +22,13 @@ const withinDay = (start: number, end: number) =>
 const endDay = (start: number, duration: number) =>
   Math.floor((start + duration - (duration > 1440 ? 0 : 1)) / 1440);
 
+/** What the end's time of day is followed by: the end's day when not the start's, and "(24:00)" for midnight ending a period of a day or less (the same day). */
+const endNote = (start: number, duration: number) => {
+  const days = endDay(start, duration);
+  if (days > 0) return days === 1 ? "next day" : `+${days} days`;
+  return (start + duration) % 1440 === 0 ? "(24:00)" : "";
+};
+
 /** The duration after the end's time of day changes to `t`: a period over a day keeps its end on its day, a shorter one ends within a day of its start. */
 const withEnd = (start: number, duration: number, t: number) =>
   duration > 1440
@@ -63,7 +70,7 @@ export function ScheduleEditor({
       {list.map((e, i) => {
         const start = e.start_hour * 60 + e.start_minute;
         const end = (start + e.duration_minutes) % 1440;
-        const days = endDay(start, e.duration_minutes);
+        const note = endNote(start, e.duration_minutes);
         return (
           <div key={i} className="form-row">
             <div className="form-label">
@@ -115,11 +122,7 @@ export function ScheduleEditor({
                     })
                   }
                 />
-                {days > 0 && (
-                  <span className="muted">
-                    {days === 1 ? " next day" : ` +${days} days`}
-                  </span>
-                )}
+                {note && <span className="muted"> {note}</span>}
               </label>
               <button
                 className="btn small"
