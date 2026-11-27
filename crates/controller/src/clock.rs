@@ -11,17 +11,73 @@ pub fn now_ts() -> Ts {
 }
 
 /// The wall clock read with the monotonic clock beside it, to tell a jump of the
-/// one from the time the other measured (see [`jump`]).
+/// one from the time the other measured (see [`jump`]), and with the clock that
+/// counts a suspend ([`Boot`]).
 #[derive(Debug, Clone, Copy)]
 pub struct Reading {
     pub wall: Ts,
     /// Stands still while the host is suspended, and a step of the wall clock leaves it alone.
     pub at: std::time::Instant,
+    pub boot: Boot,
 }
 
 impl Reading {
     pub fn now() -> Self {
-        Reading { wall: now_ts(), at: std::time::Instant::now() }
+        Reading { wall: now_ts(), at: std::time::Instant::now(), boot: Boot::now() }
+    }
+
+    /// A test's reading with the host never suspended: [`Boot`] measures what the monotonic clock does.
+    #[cfg(test)]
+    pub fn awake(wall: Ts, at: std::time::Instant) -> Self {
+        static BASE: std::sync::OnceLock<(std::time::Instant, Boot)> = std::sync::OnceLock::new();
+        let (base, boot) = *BASE.get_or_init(|| (std::time::Instant::now(), Boot::now()));
+        Reading { wall, at, boot: boot + at.saturating_duration_since(base) - base.saturating_duration_since(at) }
+    }
+}
+
+/// A time on the clock that runs on while the host is suspended, as the APs' clocks
+/// (and a client's uptime) do, and that a step of the wall clock leaves alone: on Linux
+/// CLOCK_BOOTTIME, in nanoseconds since the host booted (negative before it). Elsewhere,
+/// or on a kernel without it, the monotonic clock's since the first reading, which
+/// stands still in a suspend as [`Reading::at`] does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Boot(i64);
+
+impl Boot {
+    pub fn now() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            // SAFETY: `t` is a timespec the call only writes.
+            if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut t) } == 0 {
+                return Boot(0) + std::time::Duration::new(t.tv_sec as u64, t.tv_nsec as u32);
+            }
+        }
+        static FIRST: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        Boot(0) + FIRST.get_or_init(std::time::Instant::now).elapsed()
+    }
+
+    /// The time from `earlier` to this one (zero if `earlier` is later).
+    pub fn since(self, earlier: Boot) -> std::time::Duration {
+        std::time::Duration::from_nanos(u64::try_from(self.0.saturating_sub(earlier.0)).unwrap_or(0))
+    }
+}
+
+fn nanos(d: std::time::Duration) -> i64 {
+    i64::try_from(d.as_nanos()).unwrap_or(i64::MAX)
+}
+
+impl std::ops::Add<std::time::Duration> for Boot {
+    type Output = Boot;
+    fn add(self, d: std::time::Duration) -> Boot {
+        Boot(self.0.saturating_add(nanos(d)))
+    }
+}
+
+impl std::ops::Sub<std::time::Duration> for Boot {
+    type Output = Boot;
+    fn sub(self, d: std::time::Duration) -> Boot {
+        Boot(self.0.saturating_sub(nanos(d)))
     }
 }
 
@@ -38,6 +94,9 @@ pub struct Jump {
     pub wall: Ts,
     /// The seconds the monotonic clock measured since the reading before.
     measured: Ts,
+    /// How long the host was suspended between the two readings ([`Boot`] measured more
+    /// than the monotonic clock): the part of a jump ahead that is no step of the wall clock.
+    pub slept: std::time::Duration,
 }
 
 impl Jump {
@@ -65,9 +124,11 @@ impl Jump {
 /// a stalled task or queue, or a change in what a reader keeps beside the wall clock (a
 /// capture's lag) is never one.
 pub fn jump(last: Reading, now: Reading) -> Option<Jump> {
-    let measured = Ts::try_from(now.at.saturating_duration_since(last.at).as_secs()).unwrap_or(Ts::MAX);
+    let mono = now.at.saturating_duration_since(last.at);
+    let measured = Ts::try_from(mono.as_secs()).unwrap_or(Ts::MAX);
     let by = now.wall.saturating_sub(last.wall).saturating_sub(measured);
-    (!(-JUMP_SECS..=JUMP_SECS).contains(&by)).then_some(Jump { by, wall: now.wall, measured })
+    let slept = now.boot.since(last.boot).saturating_sub(mono);
+    (!(-JUMP_SECS..=JUMP_SECS).contains(&by)).then_some(Jump { by, wall: now.wall, measured, slept })
 }
 
 /// Civil date (year, month, day) of a day number.
@@ -187,7 +248,7 @@ mod tests {
     #[test]
     fn a_jump_is_the_wall_clock_moving_further_than_the_monotonic_clock_measured() {
         let base = std::time::Instant::now();
-        let at = |wall, mono| Reading { wall, at: base + std::time::Duration::from_secs(mono) };
+        let at = |wall, mono| Reading::awake(wall, base + std::time::Duration::from_secs(mono));
         let by = |last, now| jump(last, now).map(|j| j.by);
         assert_eq!(by(at(1000, 0), at(1601, 1)), Some(600), "stepped ten minutes in a second");
         assert_eq!(by(at(1000, 0), at(1065, 65)), None, "a reading 65 s late");
@@ -204,6 +265,10 @@ mod tests {
         // An input's time queued across it, handled at a later reading.
         assert_eq!([995, 1598, 1599, 1612, 5000].map(|t| ahead.queued_before(t, 1700)), [true, true, false, false, false]);
         assert_eq!([1005, -6099, -6100, -6202, -9000].map(|t| back.queued_before(t, -6101)), [true, true, false, false, false]);
+        // How long the host slept: what the clock that counts a suspend measured past the monotonic clock.
+        assert_eq!((ahead.slept, back.slept), (std::time::Duration::ZERO, std::time::Duration::ZERO), "steps of the wall clock");
+        let woke = Reading { boot: at(0, 10).boot + std::time::Duration::from_secs(3600), ..at(4610, 10) };
+        assert_eq!(jump(at(1000, 0), woke).map(|j| (j.by, j.slept)), Some((3600, std::time::Duration::from_secs(3600))));
     }
 
     #[test]

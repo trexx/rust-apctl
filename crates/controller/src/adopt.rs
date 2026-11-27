@@ -981,7 +981,7 @@ mod tests {
             }
         }
         assert_eq!(a, b);
-        expire(&mut live, clock::Reading { wall: 110 + 600, at: std::time::Instant::now() });
+        expire(&mut live, clock::Reading::awake(110 + 600, std::time::Instant::now()));
         assert!(live.adoption.pending.is_empty());
     }
 
@@ -1079,7 +1079,7 @@ mod tests {
     #[test]
     fn the_forget_loop_waits_for_the_engine_after_a_jump_at_most_two_minutes() {
         let base = std::time::Instant::now();
-        let at = |wall: Ts, mono: u64| clock::Reading { wall, at: base + std::time::Duration::from_secs(mono) };
+        let at = |wall: Ts, mono: u64| clock::Reading::awake(wall, base + std::time::Duration::from_secs(mono));
         let mut rounds = Rounds::new(at(0, 0));
         assert!(rounds.judge(at(10, 10), 0));
         // Fifteen minutes skipped; the engine never handles it (or handled only an earlier one).

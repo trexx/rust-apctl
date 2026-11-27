@@ -950,16 +950,17 @@ fn kept_tables() -> impl Iterator<Item = &'static str> {
 /// history, the neighbours, the clients and the alerts as they are. A client or an
 /// alert the backup holds too is taken as `live` has it, since both record what
 /// was seen, not what was set: a named client as last seen, an alert open when the
-/// backup was made as it ended. An alert open in the backup alone gives way to an
-/// open one of `live` for the same thing, so no two are open for one.
+/// backup was made as it ended. An alert open in the backup alone is dropped: `live`
+/// has resolved it and forgotten it since (or never had it), so it would come back
+/// open for something long over, or beside one `live` has open for the same thing.
 ///
 /// One transaction on the staged file, synced when it commits; `live` is only
 /// read. The copy can be made again (cut off after its commit, before the restore
 /// is marked as begun, or staged again after it was set aside) and takes `live` as
 /// it is then: the history tables, empty in a backup without history, are emptied
 /// first, and the clients and alerts are told apart by their keys. Only a client or
-/// alert that `live` has forgotten since the first copy stays, until retention
-/// forgets it again.
+/// a resolved alert that `live` has forgotten since the first copy stays, until
+/// retention forgets it again.
 fn keep_history(staged: &Path, live: &Path) -> Result<()> {
     let mut c = Connection::open_with_flags(staged, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI)
         .with_context(|| format!("opening {}", staged.display()))?;
@@ -987,12 +988,7 @@ fn keep_history(staged: &Path, live: &Path) -> Result<()> {
         let columns = shared.join(", ");
         tx.execute(&format!("INSERT OR REPLACE INTO main.\"{table}\" ({columns}) SELECT {columns} FROM live.\"{table}\""), []).with_context(|| format!("copying {table}"))?;
         if table == "alerts" {
-            tx.execute(
-                "DELETE FROM main.alerts WHERE resolved_ts IS NULL AND id NOT IN (SELECT id FROM live.alerts)
-                     AND EXISTS (SELECT 1 FROM live.alerts l WHERE l.resolved_ts IS NULL AND l.key = alerts.key AND l.entity = alerts.entity)",
-                [],
-            )
-            .context("closing alerts open twice")?;
+            tx.execute("DELETE FROM main.alerts WHERE resolved_ts IS NULL AND id NOT IN (SELECT id FROM live.alerts)", []).context("dropping alerts open in the backup alone")?;
         }
     }
     tx.commit()?;
@@ -2015,7 +2011,7 @@ mod tests {
     }
 
     #[test]
-    fn an_alert_open_in_the_backup_alone_gives_way_to_one_open_now_for_the_same_thing() {
+    fn an_alert_open_in_the_backup_alone_is_dropped_with_or_without_one_open_now_for_the_same_thing() {
         let (src, b, id) = settings_only_restore("keep-alerts");
         let (staged, live) = (b.staging().join(&id).join("config.db"), src.join("config.db"));
         // The replaced database no longer has the alert the backup holds open (as after a
@@ -2027,8 +2023,27 @@ mod tests {
             .execute_batch("INSERT INTO alerts (id, ts, key, category, severity, entity, title, message, tag) VALUES ('only', 5, 'k5', 'c', 'warning', 'e', 't', 'm', 'g');")
             .unwrap();
         keep_history(&staged, &live).unwrap();
-        let open: String = Connection::open(&staged).unwrap().query_row("SELECT group_concat(id, ',') FROM (SELECT id FROM alerts WHERE resolved_ts IS NULL ORDER BY id)", [], |r| r.get(0)).unwrap();
-        assert_eq!(open, "again,later,only");
+        let ids: String = Connection::open(&staged).unwrap().query_row("SELECT group_concat(id, ',') FROM (SELECT id FROM alerts ORDER BY id)", [], |r| r.get(0)).unwrap();
+        assert_eq!(ids, "again,closed,later,recent", "the open ones are the replaced database's");
+    }
+
+    #[test]
+    fn an_old_backups_open_alert_that_retention_has_forgotten_is_not_open_after_a_settings_only_restore() {
+        let (src, b, id) = settings_only_restore("keep-forgotten");
+        let (staged, live) = (b.staging().join(&id).join("config.db"), src.join("config.db"));
+        // The backup is four months old and holds 'open' open, and 'both', open in the replaced
+        // database too, where it has since been raised to critical. Retention has forgotten
+        // 'open' long after it resolved, and nothing is open for the same thing now.
+        let old = clock::now_ts() - 120 * 86400;
+        let both = |severity: &str| format!("INSERT INTO alerts (id, ts, key, category, severity, entity, title, message, tag) VALUES ('both', {old}, 'k6', 'c', '{severity}', 'e', 't', 'm', 'g');");
+        Connection::open(&staged).unwrap().execute_batch(&format!("UPDATE alerts SET ts = {old} WHERE id = 'open'; {}", both("warning"))).unwrap();
+        Connection::open(&live).unwrap().execute_batch(&format!("DELETE FROM alerts WHERE key = 'k1'; {}", both("critical"))).unwrap();
+        apply_pending(&b);
+        assert_eq!(marked(&b), (false, false));
+        let config = src.join("config.db");
+        let text = |sql: &str| Connection::open(&config).unwrap().query_row(sql, [], |r| r.get::<_, String>(0)).unwrap();
+        assert_eq!(count(&config, "SELECT COUNT(*) FROM alerts WHERE key = 'k1'"), 0, "not back open after months");
+        assert_eq!(text("SELECT group_concat(id || ':' || severity, ',') FROM (SELECT id, severity FROM alerts WHERE resolved_ts IS NULL ORDER BY id)"), "both:critical,later:warning");
     }
 
     #[test]
