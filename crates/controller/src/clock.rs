@@ -1,12 +1,42 @@
 //! Local time for schedules set in the site's time zone (e.g. the nightly
 //! channel optimisation at 05:00). The image has no zoneinfo, so the zone's
 //! POSIX rule (`apcfg::tz`, the same table the APs get) is evaluated here.
+//! Also the wall clock, and how a jump of it is told ([`jump`]).
 
 use crate::model::Ts;
 
 /// Seconds since the Unix epoch by the wall clock (0 if it is set before 1970).
 pub fn now_ts() -> Ts {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+/// The wall clock read with the monotonic clock beside it, to tell a jump of the
+/// one from the time the other measured (see [`jump`]).
+#[derive(Debug, Clone, Copy)]
+pub struct Reading {
+    pub wall: Ts,
+    /// Stands still while the host is suspended, and a step of the wall clock leaves it alone.
+    pub at: std::time::Instant,
+}
+
+impl Reading {
+    pub fn now() -> Self {
+        Reading { wall: now_ts(), at: std::time::Instant::now() }
+    }
+}
+
+/// A forward jump of the wall clock over this many seconds is one (see [`jump`]): well
+/// over the rounding of two readings to whole seconds, under the shortest silence that counts.
+pub const JUMP_SECS: Ts = 30;
+
+/// How far the wall clock jumped ahead between two readings: the time it moved less the
+/// time the monotonic clock measured (the host was suspended, or the clock stepped). None
+/// within [`JUMP_SECS`], so a late reading, a stalled task or queue, or a change in what a
+/// reader keeps beside the wall clock (a capture's lag) is never one; nor is a step back.
+pub fn jump(last: Reading, now: Reading) -> Option<Ts> {
+    let measured = Ts::try_from(now.at.saturating_duration_since(last.at).as_secs()).unwrap_or(Ts::MAX);
+    let by = now.wall.saturating_sub(last.wall).saturating_sub(measured);
+    (by > JUMP_SECS).then_some(by)
 }
 
 /// Civil date (year, month, day) of a day number.
@@ -121,6 +151,17 @@ mod tests {
 
     fn ts(y: i64, m: i64, d: i64, h: i64, min: i64) -> Ts {
         days_from_civil(y, m, d) * 86400 + h * 3600 + min * 60
+    }
+
+    #[test]
+    fn a_jump_is_the_wall_clock_moving_further_than_the_monotonic_clock_measured() {
+        let base = std::time::Instant::now();
+        let at = |wall, mono| Reading { wall, at: base + std::time::Duration::from_secs(mono) };
+        assert_eq!(jump(at(1000, 0), at(1601, 1)), Some(600), "stepped ten minutes in a second");
+        assert_eq!(jump(at(1000, 0), at(1065, 65)), None, "a reading 65 s late");
+        assert_eq!(jump(at(1000, 0), at(1031, 1)), None, "within JUMP_SECS");
+        assert_eq!(jump(at(1000, 0), at(1032, 1)), Some(31));
+        assert_eq!(jump(at(1000, 5), at(400, 6)), None, "a step back");
     }
 
     #[test]
