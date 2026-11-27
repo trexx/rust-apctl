@@ -276,7 +276,7 @@ impl Table {
     /// last row before `?1`, with the same `raw_per` (`?` after the keys; `IS`, as it may
     /// be NULL) where the table has one, and no more than two hours before (a step across
     /// more counts nothing: `series::interval`); the keys from `?2`. Its time and counters.
-    fn before_sql(&self, table: &str) -> String {
+    pub(crate) fn before_sql(&self, table: &str) -> String {
         let mut terms: Vec<String> = self.keys.iter().enumerate().map(|(i, k)| format!("{k} = ?{}", i + 2)).collect();
         terms.extend(self.raw_per.map(|p| format!("{p} IS ?{}", self.keys.len() + 2)));
         format!("SELECT ts, {} FROM {table} WHERE {} AND ts < ?1 AND ts >= ?1 - 7200 ORDER BY ts DESC LIMIT 1", self.counters.join(", "), terms.join(" AND "))
@@ -1712,6 +1712,29 @@ mod tests {
         let rates = &chart.fields["tx_bytes"];
         assert_eq!((rates[0], rates[2]), (Some(500.0 / 30.0), Some(500.0 / 30.0)));
         assert!([rates[1], rates[3]].iter().all(|r| r.is_some_and(|r| r > 20_000.0 / 30.0 && r < 50_000.0 / 30.0)), "{rates:?}");
+    }
+
+    #[test]
+    fn a_client_back_on_its_ap_in_the_window_counts_its_first_step_as_its_chart_and_the_roll_ups_do() {
+        let (_dir, mut conns) = with_clients("totals-back-in-window");
+        maintain(&mut conns, 300);
+        let m = &conns[Db::Metrics as usize];
+        // `brief` was last heard on `ap1` at 8989, ten minutes before the window; back at 14 419.
+        let (from, to) = (RUN.0 + 9600, RUN.0 + 16_199);
+        let tx = |sql: &str| -> f64 { m.query_row(sql, [from, to], |r| r.get(0)).unwrap() };
+        let risen = tx("SELECT MAX(tx_bytes) - (SELECT tx_bytes FROM client_stats WHERE mac = 'brief' AND ts < ?1 ORDER BY ts DESC LIMIT 1) FROM client_stats WHERE mac = 'brief' AND ts >= ?1 AND ts <= ?2");
+        let first = tx("SELECT MIN(tx_bytes) - (SELECT tx_bytes FROM client_stats WHERE mac = 'brief' AND ts < ?1 ORDER BY ts DESC LIMIT 1) FROM client_stats WHERE mac = 'brief' AND ts >= ?1 AND ts <= ?2");
+        let rises = crate::insights::client_rises(m, 0, from, to).unwrap();
+        assert_eq!(rises["brief"], [("ap1".to_string(), rises["brief"][0].1)]);
+        assert_eq!(rises["brief"][0].1[0], risen, "the step from 8989 is counted ({first})");
+        // The chart's rates over their steps, the first from 8989.
+        let chart = series(m, &CLIENT, &["brief".into()], Some(&CLIENT.numbers_named("tx_bytes").unwrap()), from, to, 0).unwrap();
+        let steps = chart.ts.iter().scan(RUN.0 + 8989, |prev, &t| Some(t - std::mem::replace(prev, t)));
+        let charted: f64 = chart.fields["tx_bytes"].iter().zip(steps).map(|(rate, dt)| rate.unwrap() * dt as f64).sum();
+        assert!((charted - risen).abs() < 1e-6 * risen, "{charted} {risen}");
+        // The five-minute totals rose by as much from the bucket before the window to the window's last.
+        let total = |at: Ts| -> f64 { m.query_row("SELECT tx_bytes FROM client_stats_5m WHERE mac = 'brief' AND ts = ?1", [RUN.0 + at], |r| r.get(0)).unwrap() };
+        assert_eq!(total(15_900) - total(8700), risen);
     }
 
     #[test]
