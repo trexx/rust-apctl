@@ -4,8 +4,8 @@
 //! `{"_type":"cmd","cmd":"rate-update","mac","dl_max","dl_min":64,"ul_max","ul_min":64}`
 //! (kbps, -1 unlimited). It is sent when the client connects, roams to another
 //! AP or associates again (it changed band on the same AP, its uptime went
-//! down while the AP's did not, its association started over [`START_SLACK`]
-//! later than the one last seen, or the AP restarted), and again when its
+//! down, its association started over [`START_SLACK`] later than the one
+//! last seen, or the AP restarted), and again when its
 //! limit or the group changes; when the client's own limit is removed, its
 //! SSID's limit is sent instead. SSID-wide limits are in the config (`apcfg`).
 
@@ -38,29 +38,29 @@ struct Sent {
 /// before the engine or a jump of apctl's clock would move as a new association does.
 #[derive(Debug, Clone, Copy)]
 struct Assoc {
-    /// When it started: the AP's uptime less the client's.
-    start: Ts,
-    ap_uptime: Ts,
+    /// The client's uptime.
+    uptime: Ts,
+    /// The AP's, when the inform gives it (its top-level `uptime`).
+    ap_uptime: Option<Ts>,
 }
 
 impl Assoc {
-    /// None without both uptimes.
+    /// None without the client's uptime.
     fn of(c: &crate::model::ClientSample) -> Option<Assoc> {
-        let ap_uptime = c.ap_uptime?;
-        Some(Assoc { start: ap_uptime - c.uptime?, ap_uptime })
+        Some(Assoc { uptime: c.uptime?, ap_uptime: c.ap_uptime })
     }
 
-    /// The client's uptime when this was seen.
-    fn uptime(self) -> Ts {
-        self.ap_uptime - self.start
-    }
-
-    /// Whether `now` is another association than this one, seen before it: the AP's
-    /// uptime went down (it restarted, and forgot its commands), the client's went
-    /// down while the AP's did not, or it started over [`START_SLACK`] later. An
-    /// earlier start alone is none.
+    /// Whether `now` is another association than this one, seen before it on the same
+    /// AP: the client's uptime went down, or (with the AP's uptime in both) the AP's
+    /// went down (it restarted, and forgot its commands) or the association started
+    /// (the AP's uptime less the client's) over [`START_SLACK`] later. An earlier start
+    /// alone is none.
     fn new_since(self, now: Assoc) -> bool {
-        now.ap_uptime < self.ap_uptime || now.uptime() < self.uptime() || now.start - self.start > START_SLACK
+        let later = match (self.ap_uptime, now.ap_uptime) {
+            (Some(was), Some(ap)) => ap < was || (ap - now.uptime) - (was - self.uptime) > START_SLACK,
+            _ => false,
+        };
+        now.uptime < self.uptime || later
     }
 }
 
@@ -170,7 +170,8 @@ pub(crate) fn due(live: &Live, l: &mut Limits) -> Vec<(Mac, Value)> {
         // handles the inform; apctl takes both from the AP's inform, so an inform
         // handled late is no new association. A change of band is one however soon,
         // and so is an uptime lower than the last look's (on the AP's same clock), and
-        // anything after the AP restarted.
+        // anything after the AP restarted. Without the AP's uptime only the band and the
+        // client's uptime tell it.
         let reassociated = |b: &Sent| {
             matches!((&b.radio, radio), (Some(was), Some(now)) if was != now) || matches!((b.seen, assoc), (Some(was), Some(now)) if was.new_since(now))
         };
@@ -351,6 +352,22 @@ mod tests {
         sample(&mut live, 1023, 12, "na");
         tick(&mut live, &mut sent);
         assert!(sent_to(&mut live, AP1).is_empty(), "the same association");
+    }
+
+    #[test]
+    fn without_the_aps_uptime_a_clients_uptime_going_down_is_a_new_association() {
+        let mut live = live(Some("slow"));
+        let mut sent = Limits::default();
+        let mut sample = |live: &mut Live, uptime: i64| {
+            let s = std::sync::Arc::make_mut(&mut live.clients.get_mut(&C.parse().unwrap()).unwrap().sample);
+            (s.uptime, s.ap_uptime, s.radio) = (Some(uptime), None, Some("na".into()));
+            tick(live, &mut sent);
+            sent_to(live, AP1).len()
+        };
+        assert_eq!(sample(&mut live, 600), 1);
+        assert_eq!(sample(&mut live, 900), 0, "the same association");
+        assert_eq!(sample(&mut live, 5), 1, "a new one on the same band");
+        assert_eq!(sample(&mut live, 300), 0);
     }
 
     #[test]

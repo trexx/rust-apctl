@@ -621,9 +621,9 @@ impl Sanitizer {
 
     /// One part of an address field's value, without the port after it (`:514`, or
     /// `[2001:db8::1]:514`), which is kept. A URL (already done), an address or a
-    /// number, which [`Self::scrub`] rewrites, and a single-label name, which passes
-    /// as in any allow-listed field, are left as they are; a dotted name is a host
-    /// ([`Self::host`]), without its final dot; anything else is replaced whole as text.
+    /// number, which [`Self::scrub`] rewrites, are left as they are; a name, dotted or
+    /// a single label (`nas`), is a host ([`Self::host`]: kept only when it says nothing
+    /// about the network), without its final dot; anything else is replaced whole as text.
     fn address_part(&mut self, at: &str, part: &str) -> String {
         let (host, port) = match part.rsplit_once(':') {
             Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && if h.starts_with('[') { h.ends_with(']') } else { !h.contains(':') } => (h, &part[h.len()..]),
@@ -633,9 +633,9 @@ impl Sanitizer {
         let bare = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
         let address = bare.split('%').next().is_some_and(|a| a.parse::<IpAddr>().is_ok());
         let label = host.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'));
-        if part.is_empty() || part.contains("://") || address || label || self.is_plain(host) {
+        if part.is_empty() || part.contains("://") || address || self.is_plain(host) {
             part.to_string()
-        } else if is_dotted_name(host) {
+        } else if label || is_dotted_name(host) {
             // The name is learned without the root's dot, as it is written elsewhere.
             let name = host.strip_suffix('.').unwrap_or(host);
             format!("{}{}{port}", self.host(name), &host[name.len()..])
@@ -1418,11 +1418,28 @@ mod tests {
         assert_eq!(ips, [&json!("host-1.example.net:514"), &json!("[2001:db8::53]:514"), &json!("[2001:db8::1]:514")]);
         assert_eq!(out["system_cfg"], "syslog.remote.ip=host-1.example.net:514\nsyslog.remote.port=514\n", "in a config too");
         assert_eq!((&out["gateway_ip"], &out["inform_ip"]), (&json!("10.0.0.1:514"), &json!("192.0.2.1:8080")), "the address rule as before");
-        assert_eq!((&out["nameserver"], &out["group_ip"]), (&json!("fe80::db8:2%br0"), &json!("nas:514")), "an address with a zone, as scrub rewrites it; a single label passes");
-        assert_eq!(out["primary_dns_server"], "host-2.example.net.:53,192.0.2.2:53");
-        assert_eq!(out["dns_assistance_servers"], json!(["text-1", "text-2", "ok text-3"]), "nothing an address or a name is text");
+        assert_eq!((&out["nameserver"], &out["group_ip"]), (&json!("fe80::db8:2%br0"), &json!("host-2.example.net:514")), "an address with a zone, as scrub rewrites it; a single label is a host");
+        assert_eq!(out["primary_dns_server"], "host-3.example.net.:53,192.0.2.2:53");
+        assert_eq!(out["dns_assistance_servers"], json!(["text-1", "text-2", "host-4.example.net text-3"]), "nothing an address or a name is text");
         s.check_clean(&out.to_string(), "test").unwrap();
         for leak in ["to logs.smith.lan", "ask dns.smith.lan", "user@ns.smith.lan"] {
+            assert!(s.check_clean(leak, "leak").is_err(), "{leak}");
+        }
+    }
+
+    #[test]
+    fn a_single_label_host_in_an_address_field_is_replaced_unless_harmless() {
+        let mut s = Sanitizer::new(Vec::new(), Vec::new());
+        let v = json!({
+            "setting": [{ "key": "rsyslogd", "ip": "smithnas:514" }, { "key": "other", "ip": "pihole-smith" }, { "key": "third", "ip": "unifi:8080" }],
+            "nameserver": "localhost", "group_ip": "514", "gateway_ip": "true",
+        });
+        let out = s.json(&v);
+        let ips: Vec<&Value> = (0..3).map(|i| &out["setting"][i]["ip"]).collect();
+        assert_eq!(ips, [&json!("host-1.example.net:514"), &json!("host-2.example.net"), &json!("unifi:8080")], "the port kept");
+        assert_eq!((&out["nameserver"], &out["group_ip"], &out["gateway_ip"]), (&json!("localhost"), &json!("514"), &json!("true")), "harmless hosts and plain values stay");
+        s.check_clean(&out.to_string(), "test").unwrap();
+        for leak in ["to smithnas now", "PIHOLE-SMITH"] {
             assert!(s.check_clean(leak, "leak").is_err(), "{leak}");
         }
     }

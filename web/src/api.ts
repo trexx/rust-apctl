@@ -1440,6 +1440,14 @@ function enqueue(pending: Map<string, Waiting>, last: ReadonlyMap<string, number
   else if (stored && at > p.due) p.again = at;
 }
 
+/**
+ * Queues a stored row's follow-up of `key` (`id`) while the tab is hidden (see `sleepWaiting`): `STORED` ms after `now`, but no sooner
+ * than `gap` ms after the key's `last` invalidation, as `enqueue` queues it, nor than one already waiting.
+ */
+function enqueueHidden(pending: Map<string, Waiting>, last: ReadonlyMap<string, number>, id: string, key: QueryKey, now: number, gap: number) {
+  pending.set(id, { key, gap, due: Math.max(pending.get(id)?.due ?? -Infinity, now + STORED, (last.get(id) ?? -Infinity) + gap) });
+}
+
 /** Takes the invalidations due at `now` out of `pending` and returns their keys; one with a follow-up waits again, for it and its gap. */
 function takeDue(pending: Map<string, Waiting>, last: Map<string, number>, now: number): QueryKey[] {
   const due: QueryKey[] = [];
@@ -1537,16 +1545,13 @@ export function useLiveUpdates(): void {
     /**
      * Invalidates `key` in 750 ms, or `STORED` ms for a row the server announces before it commits it (`stored`), as `enqueue`
      * queues it: a burst of messages in that time causes one refetch, and no sooner than `gap` ms after the last. While the tab
-     * is hidden, it is only marked stale, and a stored row's message is followed up at its own time once the tab is shown.
+     * is hidden, it is only marked stale, and a stored row's message is followed up at its own time and gap once the tab is shown.
      */
     const invalidate = (key: QueryKey, gap = 0, stored = false) => {
       if (document.hidden) {
         sleep();
         markStale(key);
-        if (stored) {
-          const id = JSON.stringify(key);
-          pending.set(id, { key, gap, due: Math.max(pending.get(id)?.due ?? -Infinity, performance.now() + STORED) });
-        }
+        if (stored) enqueueHidden(pending, last, JSON.stringify(key), key, performance.now(), gap);
         return;
       }
       enqueue(pending, last, JSON.stringify(key), key, performance.now(), gap, stored);
