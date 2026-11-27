@@ -89,9 +89,9 @@ pub(crate) fn longest_interval(live: &Live, ap: Option<inform::Mac>, from: Ts) -
 /// samples of `ap` (its page, its radios'), or of every AP (see [`bucket_for`]). On
 /// the raw tier, where it matters, the interval is the longest in use now
 /// ([`longest_interval`]) when the window ends no longer ago than that; an older
-/// window goes by its own samples: the longest typical gap between an AP's
-/// consecutive device samples in it (its samples' span over their gaps), at most
-/// [`crate::active::MAX_INFORM_INTERVAL`], or the one in use now without any.
+/// window goes by its own samples ([`gaps_sql`]): the longest gap between an AP's
+/// consecutive device samples in it, at most [`crate::active::MAX_INFORM_INTERVAL`],
+/// or the one in use now without any.
 pub(crate) async fn chart_bucket(s: &AppState, ap: Option<inform::Mac>, from: Ts, to: Ts, tier: usize) -> Result<Ts, ApiError> {
     let at = |interval| bucket_for(to - from, tier, interval);
     if at(0) == at(Ts::MAX) {
@@ -102,15 +102,21 @@ pub(crate) async fn chart_bucket(s: &AppState, ap: Option<inform::Mac>, from: Ts
         return Ok(at(now));
     }
     let gaps = read(&s.store, Db::Metrics, move |c| {
-        let (only, params) = match ap {
-            Some(a) => ("mac = ?3 AND ", vec![Sql::Integer(from), Sql::Integer(to), Sql::Text(a.to_string())]),
-            None => ("", vec![Sql::Integer(from), Sql::Integer(to)]),
-        };
-        let sql = format!("SELECT MAX((hi - lo) / (n - 1)) FROM (SELECT MIN(ts) AS lo, MAX(ts) AS hi, COUNT(*) AS n FROM ap_stats WHERE {only}ts >= ?1 AND ts <= ?2 GROUP BY mac) WHERE n > 1");
-        Ok(c.prepare_cached(&sql)?.query_row(params_from_iter(params), |r| r.get::<_, Option<Ts>>(0))?)
+        let mut params = vec![Sql::Integer(from), Sql::Integer(to)];
+        params.extend(ap.map(|a| Sql::Text(a.to_string())));
+        Ok(c.prepare_cached(&gaps_sql(ap.is_some()))?.query_row(params_from_iter(params), |r| r.get::<_, Option<Ts>>(0))?)
     })
     .await?;
     Ok(at(gaps.map_or(now, |g| g.min(crate::active::MAX_INFORM_INTERVAL))))
+}
+
+/// The longest gap between consecutive device samples of one AP in [?1, ?2], of the AP
+/// ?3 with `by_ap`, else of each; none over two hours (apctl or the AP was down, as
+/// [`interval`] counts no step across one), NULL without two samples. One AP's are
+/// read through the key, every AP's through the time index.
+fn gaps_sql(by_ap: bool) -> String {
+    let only = if by_ap { "mac = ?3 AND " } else { "" };
+    format!("SELECT MAX(gap) FROM (SELECT ts - LAG(ts) OVER (PARTITION BY mac ORDER BY ts) AS gap FROM ap_stats WHERE {only}ts >= ?1 AND ts <= ?2) WHERE gap <= {}", 2 * 3600)
 }
 
 /// One interval between consecutive samples of a series.
@@ -523,23 +529,33 @@ mod tests {
         for ts in (yesterday.0..=yesterday.1).step_by(90).filter(|ts| !(1200..2400).contains(&(ts - yesterday.0))) {
             s.writer.exec(Db::Metrics, "INSERT INTO ap_stats (mac, ts) VALUES (?1, ?2)", vec![Sql::Text(a1.to_string()), Sql::Integer(ts)]);
         }
-        // And a2 every 10 s, a minute's worth.
+        // And a2 every 10 s, a minute's worth; a3 every 90 s for half the hour and every 10 s for the rest (18 s on average).
         for ts in (yesterday.0..yesterday.0 + 60).step_by(10) {
             s.writer.exec(Db::Metrics, "INSERT INTO ap_stats (mac, ts) VALUES (?1, ?2)", vec![Sql::Text(a2.to_string()), Sql::Integer(ts)]);
+        }
+        let a3: inform::Mac = "02:00:00:00:00:a3".parse().unwrap();
+        for ts in (yesterday.0..yesterday.0 + 1800).step_by(90).chain((yesterday.0 + 1800..=yesterday.1).step_by(10)) {
+            s.writer.exec(Db::Metrics, "INSERT INTO ap_stats (mac, ts) VALUES (?1, ?2)", vec![Sql::Text(a3.to_string()), Sql::Integer(ts)]);
         }
         crate::model::tests::flushed(&s.writer);
         assert_eq!(store::tier_for(yesterday.0, yesterday.1, now), 0);
         let past = |ap| chart_bucket(&s, ap, yesterday.0, yesterday.1, 0);
         assert_eq!((past(None).await.ok().unwrap(), past(Some(a1)).await.ok().unwrap(), past(Some(a2)).await.ok().unwrap()), (120, 120, 60));
+        assert_eq!(past(Some(a3)).await.ok().unwrap(), 120, "by its longest gap, not the average");
         assert_eq!(chart_bucket(&s, None, now - 3600, now, 0).await.ok().unwrap(), 60, "now by the intervals in use");
         // Without samples in it, by the interval in use.
         assert_eq!(chart_bucket(&s, None, now - 40 * 3600, now - 39 * 3600, 0).await.ok().unwrap(), 60);
         // Where the interval cannot matter, nothing is read.
         assert_eq!((chart_bucket(&s, None, now - 6 * 3600, now, 0).await.ok().unwrap(), chart_bucket(&s, None, now - 86400, now, 1).await.ok().unwrap()), (300, 300));
         // The samples are read through the key, or the time index.
-        let plan = |sql: &str| -> String { s.store.read(Db::Metrics, |c| Ok(c.query_row(&format!("EXPLAIN QUERY PLAN {sql}"), [], |r| r.get(3))?)).unwrap() };
-        assert!(plan("SELECT MIN(ts) FROM ap_stats WHERE mac = 'x' AND ts >= 1 AND ts <= 2 GROUP BY mac").contains("PRIMARY KEY (mac=? AND ts>? AND ts<?)"));
-        assert!(plan("SELECT MIN(ts) FROM ap_stats WHERE ts >= 1 AND ts <= 2 GROUP BY mac").contains("ap_stats_ts"));
+        let plan = |by_ap: bool| -> String {
+            let params: Vec<Sql> = [Sql::Integer(1), Sql::Integer(2), Sql::Text("x".into())].into_iter().take(2 + usize::from(by_ap)).collect();
+            let sql = format!("EXPLAIN QUERY PLAN {}", gaps_sql(by_ap));
+            s.store.read(Db::Metrics, |c| Ok(c.prepare(&sql)?.query_map(params_from_iter(params), |r| r.get::<_, String>(3))?.collect::<rusqlite::Result<Vec<_>>>()?.join("; "))).unwrap()
+        };
+        let (one, every) = (plan(true), plan(false));
+        assert!(one.contains("PRIMARY KEY (mac=? AND ts>? AND ts<?)") && !one.contains("TEMP B-TREE"), "in order, no sort: {one}");
+        assert!(every.contains("ap_stats_ts"), "{every}");
     }
 
     #[test]
