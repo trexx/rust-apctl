@@ -63,7 +63,8 @@ pub struct Table {
     /// association with one AP, and an AP that still lists a client gone to another
     /// reports its own counts beside the new AP's, so a raw step is taken only from
     /// the series' last row with the same value of it ([`Table::before_sql`]). A
-    /// roll-up's running total is one per series, and stepped through row by row.
+    /// roll-up's running total is one per series, and stepped through row by row
+    /// from where the totals began ([`totals_since`]).
     pub raw_per: Option<&'static str>,
 }
 
@@ -122,17 +123,16 @@ impl Table {
         &INSERTS[self.name]
     }
 
-    /// A series' rows from `tier`, oldest first, each with its `raw_per` on the raw
-    /// tier (else NULL): `?1` and `?2` bound the time, the keys follow from `?3` in key
-    /// order. One row before `?1` comes too, so the first counter rate in range can be
-    /// computed.
+    /// A series' rows from `tier`, oldest first, each with its `raw_per` (or NULL):
+    /// `?1` and `?2` bound the time, the keys follow from `?3` in key order. One row
+    /// before `?1` comes too, so the first counter rate in range can be computed.
     fn series_sql(&self, tier: Tier) -> String {
         let (name, suffix) = (self.name, tier.suffix);
         let where_keys: Vec<String> = self.keys.iter().enumerate().map(|(i, k)| format!("{k} = ?{}", i + 3)).collect();
         let where_keys = where_keys.join(" AND ");
         format!(
             "SELECT ts, {}, {} FROM {name}{suffix} WHERE {where_keys} AND ts >= (SELECT COALESCE(MAX(ts), ?1) FROM {name}{suffix} WHERE {where_keys} AND ts < ?1) AND ts <= ?2 ORDER BY ts",
-            self.raw_per.filter(|_| tier.step == 0).unwrap_or("NULL"),
+            self.raw_per.unwrap_or("NULL"),
             self.numbers().collect::<Vec<_>>().join(", "),
         )
     }
@@ -1153,12 +1153,25 @@ const ROLLUP_GRACE_SECS: Ts = 150;
 /// time keep what was rolled up then, as the source's rows of it mix two times.
 /// A mark one bucket ahead is only a clock set back a little, and is waited for.
 /// True if it went on below such a mark and rolled up a bucket.
+///
+/// For a table with a `raw_per`, a tier's first roll-up under the running-total rule
+/// notes where its totals begin ([`totals_since`]): the 5m tier rolls up again from
+/// the start of the hour it was in, so that the 1h tier, which takes each hour's last
+/// 5m row, begins at the same time and has no hour made of rows of both rules.
 fn rollup(metrics: &mut Connection, t: &Table, src: &Tier, dst: &Tier, now: Ts) -> Result<bool> {
     let (src_table, dst_table, step) = (format!("{}{}", t.name, src.suffix), format!("{}{}", t.name, dst.suffix), dst.step);
     let state_key = format!("rollup:{dst_table}");
     // Not knowing how far it got (a transient error) skips this round: assuming
     // nothing was done would redo the source's whole retention window.
     let done = read_state(metrics, &state_key)?;
+    // Where this tier's totals begin; none is kept for a table without a `raw_per`,
+    // whose readers step through a series the same way under either rule.
+    let since_key = format!("{TOTALS_SINCE}{dst_table}");
+    let since = match t.raw_per {
+        Some(_) => read_mark(metrics, &since_key)?,
+        None => Some(0),
+    };
+    let hour = TIERS[TIERS.len() - 1].step;
     // Only complete buckets, and never further back than the source keeps.
     let upto = ((now - ROLLUP_GRACE_SECS) / step) * step;
     let ahead = done > upto + step;
@@ -1168,14 +1181,25 @@ fn rollup(metrics: &mut Connection, t: &Table, src: &Tier, dst: &Tier, now: Ts) 
     } else {
         done.max((now - src.keep) / step * step)
     };
+    let start = if since.is_none() && src.step == 0 { (start - start.rem_euclid(hour)).max((now - src.keep) / step * step) } else { start };
     if upto <= start {
         return Ok(false);
     }
     let (tx, mut rolled) = (metrics.transaction()?, false);
+    if since.is_none() && src.step != 0 {
+        // This tier's rows are made of the source's totals from the first of its buckets that
+        // begins with them (an hour's start, but where the source kept less of that hour),
+        // and none before this run's first: those were rolled up already.
+        if let Some(src_since) = read_mark(&tx, &format!("{TOTALS_SINCE}{src_table}"))? {
+            write_state(&tx, &since_key, ((src_since + step - 1).div_euclid(step) * step).max(start))?;
+        }
+    }
     {
         // The next bucket with rows: a time when nothing reported is passed in one step.
         let mut next = tx.prepare(&format!("SELECT MIN(ts) FROM {src_table} WHERE ts >= ?1 AND ts < ?2"))?;
         let mut roll = tx.prepare(&t.rollup_sql(&src_table, &dst_table, step))?;
+        // Whether where the totals begin is noted (on the 5m tier, at its first bucket).
+        let mut noted = since.is_some() || src.step != 0;
         let mut from = start;
         while let Some(first) = next.query_row([from, upto], |r| r.get::<_, Option<Ts>>(0))? {
             rolled = true;
@@ -1184,6 +1208,9 @@ fn rollup(metrics: &mut Connection, t: &Table, src: &Tier, dst: &Tier, now: Ts) 
             // Raw counters start again (an AP restarts, a client reconnects); the totals
             // made of them do not, so the tier above takes its bucket's last as it is.
             if src.step == 0 {
+                if !std::mem::replace(&mut noted, true) {
+                    write_state(&tx, &since_key, (bucket - bucket.rem_euclid(hour)).max(start))?;
+                }
                 t.total_counters(&tx, &src_table, &dst_table, bucket, step)?;
             }
             from = bucket + step;
@@ -1197,10 +1224,33 @@ fn rollup(metrics: &mut Connection, t: &Table, src: &Tier, dst: &Tier, now: Ts) 
 /// A mark of the maintenance's: how far a roll-up has got, or when the log
 /// index was last merged; 0 before its first run.
 fn read_state(conn: &Connection, key: &str) -> Result<Ts> {
-    match conn.query_row("SELECT upto FROM rollup_state WHERE name = ?1", [key], |r| r.get(0)) {
-        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(0),
-        r => Ok(r?),
-    }
+    Ok(read_mark(conn, key)?.unwrap_or(0))
+}
+
+/// A mark of the maintenance's, if it was made.
+fn read_mark(conn: &Connection, key: &str) -> Result<Option<Ts>> {
+    use rusqlite::OptionalExtension;
+    Ok(conn.query_row("SELECT upto FROM rollup_state WHERE name = ?1", [key], |r| r.get(0)).optional()?)
+}
+
+/// What the marks of where a roll-up tier's running totals begin are named by, before the tier's table.
+const TOTALS_SINCE: &str = "totals_since:";
+
+/// Up to when a tier's rows of a series step only from its last row with the same
+/// `raw_per`: on the raw tier, always (a raw counter is kept per association); on a
+/// roll-up tier, before its counters were rolled up as running totals (`rollup`), as
+/// such a row holds the bucket's last value of whichever `raw_per` reported last, and
+/// for every row before the tier's first roll-up under that rule. From then on a step
+/// is taken from the series' last row whatever its `raw_per`, the first one from a row
+/// of the old rule included: a total builds on it, so that step is the bucket's own
+/// rise. Never, for a table without a `raw_per`.
+pub(crate) fn totals_since(conn: &Connection, table: &Table, tier: usize) -> Result<Ts> {
+    let tier = TIERS[tier];
+    Ok(match table.raw_per {
+        None => Ts::MIN,
+        Some(_) if tier.step == 0 => Ts::MAX,
+        Some(_) => read_mark(conn, &format!("{TOTALS_SINCE}{}{}", table.name, tier.suffix))?.unwrap_or(Ts::MAX),
+    })
 }
 
 fn write_state(conn: &Connection, key: &str, upto: Ts) -> Result<()> {
@@ -1252,7 +1302,7 @@ pub fn tier_for(from: Ts, to: Ts, now: Ts) -> usize {
 
 /// A series of `table`'s numbers, or of those at the places `only` lists (see
 /// `Table::numbers_named`): its counters as rates, each over a step between rows
-/// as `total_counters` takes them (on the raw tier, of the same `raw_per`).
+/// as `total_counters` takes them (of the same `raw_per` where [`totals_since`] says).
 pub fn series(conn: &Connection, table: &'static Table, keys: &[String], only: Option<&[usize]>, from: Ts, to: Ts, tier: usize) -> Result<Series> {
     use rusqlite::OptionalExtension;
     let name = TIERS[tier].name;
@@ -1271,33 +1321,36 @@ pub fn series(conn: &Connection, table: &'static Table, keys: &[String], only: O
     let mut columns: Vec<Vec<Option<f64>>> = vec![Vec::new(); fields.len()];
     // This row's values, reused for every row.
     let mut vals: Vec<Option<f64>> = vec![None; fields.len()];
-    // The rows the rates step from: per value of the table's `raw_per` on the raw tier
-    // (one entry else), the time and values of its last row.
+    // The rows the rates step from: per value of the table's `raw_per` (one entry
+    // without), the time and values of its last row; and which of them is the latest.
     let mut last: Vec<(Option<String>, Ts, Vec<Option<f64>>)> = Vec::new();
+    let mut latest = None;
     let mut before = None;
+    let per_until = totals_since(conn, table, tier)?;
     while let Some(r) = rows.next()? {
         let (ts, per): (Ts, Option<String>) = (r.get(0)?, r.get(1)?);
         for (v, j) in vals.iter_mut().zip(&places) {
             *v = r.get(j + 2)?;
         }
-        let mut at = last.iter().position(|(p, ..)| *p == per);
+        let mut own = last.iter().position(|(p, ..)| *p == per);
+        let keyed = ts < per_until;
         // A row of a `raw_per` the rows read so far have not had (a client on another AP) steps from the series' last row of it before (`before_sql`).
-        if at.is_none() && ts >= from && table.raw_per.is_some() && TIERS[tier].step == 0 {
+        if own.is_none() && keyed && ts >= from && table.raw_per.is_some() {
             let stmt = match &mut before {
                 Some(stmt) => stmt,
-                None => before.insert(conn.prepare_cached(&table.before_sql(table.name))?),
+                None => before.insert(conn.prepare_cached(&table.before_sql(&format!("{}{}", table.name, TIERS[tier].suffix)))?),
             };
             let params = [Value::Integer(ts)].into_iter().chain(keys.iter().map(|k| Value::Text(k.clone()))).chain([per.clone().map_or(Value::Null, Value::Text)]);
             let counters = |r: &rusqlite::Row| (0..table.counters.len()).map(|i| r.get(1 + i)).collect::<rusqlite::Result<Vec<Option<f64>>>>();
             if let Some((pts, counters)) = stmt.query_row(params_from_iter(params), |r| Ok((r.get::<_, Ts>(0)?, counters(r)?))).optional()? {
                 last.push((per.clone(), pts, places.iter().map(|&p| p.checked_sub(n_gauges).and_then(|c| counters[c])).collect()));
-                at = Some(last.len() - 1);
+                own = Some(last.len() - 1);
             }
         }
         // The look-behind row only feeds the first rate.
         if ts >= from {
             ts_out.push(ts);
-            let prev = at.map(|i| &last[i]);
+            let prev = if keyed { own } else { latest }.map(|i| &last[i]);
             for ((j, column), place) in columns.iter_mut().enumerate().zip(&places) {
                 let v = if *place < n_gauges {
                     vals[j]
@@ -1309,13 +1362,17 @@ pub fn series(conn: &Connection, table: &'static Table, keys: &[String], only: O
                 column.push(v);
             }
         }
-        match at {
+        latest = Some(match own {
             Some(i) => {
                 last[i].1 = ts;
                 last[i].2.clone_from(&vals);
+                i
             }
-            None => last.push((per, ts, vals.clone())),
-        }
+            None => {
+                last.push((per, ts, vals.clone()));
+                last.len() - 1
+            }
+        });
     }
     let fields = fields.into_iter().zip(columns).collect();
     Ok(Series { tier: name, ts: ts_out, fields })
@@ -1658,6 +1715,13 @@ mod tests {
         let (_dir, mut conns) = with_clients("tiers");
         maintain(&mut conns, 300);
         assert_tiers_agree(&conns, 0..8);
+        // The totals begin with the store's first bucket, on both tiers, and only for the table with a `raw_per`.
+        let m = &conns[Db::Metrics as usize];
+        for tier in [1, 2] {
+            assert_eq!(totals_since(m, &CLIENT, tier).unwrap(), RUN.0, "{}", TIERS[tier].name);
+            assert_eq!(totals_since(m, &UPLINK, tier).unwrap(), Ts::MIN);
+        }
+        assert_eq!(read_mark(m, "totals_since:uplink_stats_5m").unwrap(), None);
         // A client back after more than two hours is counted from its second bucket on,
         // whether its counter went on meanwhile or started again; one gone for less is
         // counted across the time it was gone, in the bucket it came back in.
@@ -1770,28 +1834,63 @@ mod tests {
     }
 
     #[test]
-    fn totals_go_on_from_rows_rolled_up_as_last_values_in_the_same_hour() {
-        // An upgrade at 2 h 35: that hour's 1h row is made of 5m rows of both rules.
+    fn an_upgrade_in_the_middle_of_an_hour_rolls_that_hour_up_again_as_totals() {
+        // An upgrade at 2 h 35: the 5m tier rolls up again from 2 h, so that no 1h row is made of 5m rows of both rules.
         let switch = 9300;
         let (_dir, mut conns) = with_clients("totals-mid-hour");
         roll_up_last_values(&conns, switch);
         maintain(&mut conns, switch + 300);
         let (_dir, old) = with_clients("totals-mid-hour-old");
         roll_up_last_values(&old, RUN.1);
-        // No jump: the hours after it count as the raw tier does.
-        assert_tiers_agree(&conns, 3..8);
-        let none = |_: &str, _: Ts| false;
-        let (raw, five, hourly, old_hourly) = (risen(&conns, 0, none), risen(&conns, 1, none), risen(&conns, 2, none), risen(&old, 2, none));
-        // On 5m that hour counts the old rule's steps up to the switch and the raw tier's after it.
-        let (old_part, new_part) = (risen(&old, 1, |_, ts| ts >= RUN.0 + switch), risen(&conns, 0, |_, ts| ts < RUN.0 + switch));
-        for mac in ["steady", "restarts", "roamer"] {
-            let key = (mac.to_string(), 2);
-            assert_eq!(five[&key], [old_part[&key][0] + new_part[&key][0], old_part[&key][1] + new_part[&key][1]], "{mac}");
-            // On 1h it loses what the old rule lost (the roamer's restart before the switch), and no more.
-            assert_eq!(hourly[&key], old_hourly[&key], "{mac}");
+        let m = &conns[Db::Metrics as usize];
+        for tier in [1, 2] {
+            assert_eq!(totals_since(m, &CLIENT, tier).unwrap(), RUN.0 + 7200, "{}", TIERS[tier].name);
         }
+        // The rows before are the old rule's still; from that hour on every tier counts as the raw tier does.
+        let before = |conns: &Conns, table: &str| all_rows(conns, table, "*").into_iter().filter(|r| matches!(r[1], Value::Integer(ts) if ts < RUN.0 + 7200)).collect::<Vec<_>>();
+        for table in ["client_stats_5m", "client_stats_1h"] {
+            assert!(before(&conns, table).len() > 10 && before(&conns, table) == before(&old, table), "{table}");
+        }
+        assert_tiers_agree(&conns, 2..8);
         let at = |sums: &BTreeMap<(String, Ts), [f64; 2]>, mac: &str| sums[&(mac.to_string(), 2)][0];
-        assert!(at(&hourly, "roamer") < at(&raw, "roamer") && at(&hourly, "steady") == at(&raw, "steady"));
+        let (raw, hourly, old_hourly) = (risen(&conns, 0, |_, _| false), risen(&conns, 2, |_, _| false), risen(&old, 2, |_, _| false));
+        assert!(at(&hourly, "roamer") == at(&raw, "roamer") && at(&old_hourly, "roamer") < at(&raw, "roamer"), "the roamer's restart before the switch is counted");
+    }
+
+    #[test]
+    fn rows_rolled_up_before_the_totals_began_step_only_from_the_same_ap() {
+        // `stale` left ap1 for ap2 before the run; ap1 lists it still, with the 5 GB it had, and ap2 with its own count
+        // from 100 MB, each every 30 s. Which AP's listing is a bucket's last alternates, and so does which is an hour's.
+        let mut rows = Vec::new();
+        for t in (0..RUN.1).step_by(30) {
+            let count = 100_000_000.0 + 1000.0 * (t / 30) as f64;
+            let (ap1, ap2) = if (t / 300 + t / 3600) % 2 == 0 { (20, 10) } else { (10, 20) };
+            rows.push(client_row("stale", RUN.0 + t + ap1, "ap1", -80.0, [5_000_000_000.0, 900_000_000.0]));
+            rows.push(client_row("stale", RUN.0 + t + ap2, "ap2", -50.0, [count, count / 2.0]));
+        }
+        // Rolled up as last values up to 4 h 25, then as totals.
+        let switch = 4 * 3600 + 1500;
+        let (_dir, mut conns) = with_rows("totals-stale", rows);
+        roll_up_last_values(&conns, switch);
+        maintain(&mut conns, switch + 300);
+        let m = &conns[Db::Metrics as usize];
+        for tier in [1, 2] {
+            assert_eq!(totals_since(m, &CLIENT, tier).unwrap(), RUN.0 + 4 * 3600, "{}", TIERS[tier].name);
+        }
+        // Stepped through from row to row, the old rows would count about 5 GB at each change of AP.
+        assert!(risen(&conns, 1, |_, ts| ts >= RUN.0 + 4 * 3600).values().any(|sum| sum[0] > 4e9));
+        // As the views read them: what ap2 counted, less the steps of its first and last old rows (5m) or hours (1h).
+        let (from, to) = (RUN.0, RUN.0 + RUN.1);
+        let all = |tier| crate::insights::client_rises(m, tier, from, to).unwrap()["stale"].iter().map(|(_, sums)| sums[0]).sum::<f64>();
+        let raw = all(0);
+        assert_eq!(raw, 1000.0 * (RUN.1 / 30 - 1) as f64);
+        for (tier, lost) in [(1, 29_000.0), (2, 239_000.0)] {
+            assert_eq!(raw - all(tier), lost, "{}", TIERS[tier].name);
+            // And the client's chart: ap2's 33 bytes a second throughout.
+            let chart = series(m, &CLIENT, &["stale".into()], Some(&CLIENT.numbers_named("tx_bytes").unwrap()), from, to, tier).unwrap();
+            let rates: Vec<f64> = chart.fields["tx_bytes"].iter().flatten().copied().collect();
+            assert!(rates.len() > 5 && rates.iter().all(|r| *r < 40.0), "{}: {rates:?}", TIERS[tier].name);
+        }
     }
 
     #[test]

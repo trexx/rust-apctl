@@ -280,7 +280,9 @@ fn client_rises_sql(suffix: &str) -> String {
 /// whichever AP each was on. Raw, a client's counters are per association with one
 /// AP (`store::Table::raw_per`), so a step is taken from its last sample on the same
 /// AP: one that starts again on a move counts nothing, and an AP that still lists a
-/// client gone to another counts only what it saw itself. That last sample is looked
+/// client gone to another counts only what it saw itself. So is a step to a sample
+/// rolled up before the tier's totals began (`store::totals_since`), which holds the
+/// last value of whichever AP listed the client last. That last sample is looked
 /// for among those read (from `look_behind` before the window), and for an AP first
 /// read in the window in the two hours before it (`Table::before_sql`), as the
 /// client's chart takes it (`store::series`).
@@ -293,7 +295,7 @@ pub(crate) fn client_rises(c: &Connection, tier: usize, from: Ts, to: Ts) -> any
         last: Option<Sample>,
         on: Vec<(String, Option<Sample>, [f64; 4])>,
     }
-    let per_ap = TIERS[tier].step == 0;
+    let per_ap_until = store::totals_since(c, &store::CLIENT, tier)?;
     let mut clients: HashMap<String, Client> = HashMap::new();
     let mut stmt = c.prepare_cached(&client_rises_sql(TIERS[tier].suffix))?;
     // The statement for an AP's earlier sample, and where `CLIENT_COLS` are among its counters.
@@ -302,7 +304,8 @@ pub(crate) fn client_rises(c: &Connection, tier: usize, from: Ts, to: Ts) -> any
     // From a sample before the window, so the first step in it is known.
     let mut rows = stmt.query([from - look_behind(tier), to])?;
     while let Some(r) = rows.next()? {
-        let (mac, ts, ap) = (r.get_ref(0)?.as_str()?, r.get::<_, Ts>(1)?, r.get_ref(2)?.as_str_or_null()?.unwrap_or_default());
+        let (mac, ts, ap_mac) = (r.get_ref(0)?.as_str()?, r.get::<_, Ts>(1)?, r.get_ref(2)?.as_str_or_null()?);
+        let ap = ap_mac.unwrap_or_default();
         let mut now = [None; 4];
         for (i, v) in now.iter_mut().enumerate() {
             *v = r.get(3 + i)?;
@@ -317,10 +320,11 @@ pub(crate) fn client_rises(c: &Connection, tier: usize, from: Ts, to: Ts) -> any
             cl.on.len() - 1
         });
         let on = &mut cl.on[i];
+        let per_ap = ts < per_ap_until;
         if per_ap && on.1.is_none() && ts >= from {
             let stmt = match &mut before {
                 Some(stmt) => stmt,
-                None => before.insert(c.prepare_cached(&store::CLIENT.before_sql(store::CLIENT.name))?),
+                None => before.insert(c.prepare_cached(&store::CLIENT.before_sql(&format!("{}{}", store::CLIENT.name, TIERS[tier].suffix)))?),
             };
             let sample = |r: &rusqlite::Row| {
                 let mut then = [None; 4];
@@ -329,7 +333,8 @@ pub(crate) fn client_rises(c: &Connection, tier: usize, from: Ts, to: Ts) -> any
                 }
                 Ok((r.get::<_, Ts>(0)?, then))
             };
-            on.1 = rusqlite::OptionalExtension::optional(stmt.query_row(rusqlite::params![ts, mac, ap], sample))?;
+            // A sample without an AP steps from one without (bound as NULL, which `IS` matches).
+            on.1 = rusqlite::OptionalExtension::optional(stmt.query_row(rusqlite::params![ts, mac, ap_mac], sample))?;
         }
         let before = if per_ap { on.1 } else { cl.last };
         if let Some((_, prev)) = before.filter(|(pt, _)| ts >= from && interval(*pt, ts).is_some()) {
@@ -1333,6 +1338,7 @@ mod tests {
             c.execute(&format!("INSERT INTO {table} (mac, ts, ap_mac, tx_bytes, rx_bytes, mcast_tx_pkts) VALUES (?1, ?2, ?3, ?4, 2 * ?4, ?5)"), rusqlite::params![mac, ts, ap, tx, mcast]).unwrap();
         };
         // Rolled up, a counter is a total that goes on when the client moves to another AP and back.
+        c.execute("INSERT INTO rollup_state (name, upto) VALUES ('totals_since:client_stats_5m', 0)", []).unwrap();
         for (ts, ap, tx) in [(0, "a", 100.0), (300, "a", 150.0), (600, "b", 175.0), (900, "b", 200.0), (1200, "a", 260.0), (1500, "a", 300.0)] {
             row("client_stats_5m", "moves", ts, ap, tx, None);
         }
@@ -1361,6 +1367,12 @@ mod tests {
         }
         let rises = client_rises(&c, 0, 3000, 4000).unwrap();
         assert_eq!((on(&rises, Some("a")), on(&rises, Some("b"))), (vec![("twice".to_string(), [900.0, 1800.0, 900.0])], vec![("twice".to_string(), [60.0, 120.0, 60.0])]));
+        // A sample without an AP steps from the last one without, ten minutes before the window too.
+        for (ts, tx) in [(2400, 100.0), (3010, 150.0), (3020, 175.0)] {
+            c.execute("INSERT INTO client_stats (mac, ts, ap_mac, tx_bytes, rx_bytes) VALUES ('no-ap', ?1, NULL, ?2, 2 * ?2)", rusqlite::params![ts, tx]).unwrap();
+        }
+        let rises = client_rises(&c, 0, 3000, 4000).unwrap();
+        assert_eq!(rises["no-ap"], [(String::new(), [75.0, 150.0, 0.0, 0.0])]);
     }
 
     #[test]
@@ -1584,7 +1596,7 @@ mod tests {
                     let snapshot = crate::model::parse(base, &p).unwrap();
                     let mac: inform::Mac = ap.parse().unwrap();
                     for c in &snapshot.clients {
-                        l.put_client(ClientView { sample: c.clone(), connected: true, first_seen: 0, last_seen: base });
+                        l.put_client(ClientView { sample: c.clone(), connected: true, first_seen: 0, last_seen: base, assoc_start: None });
                     }
                     let d = DeviceView {
                         snapshot, online: true, last_seen: base, interval: 10,

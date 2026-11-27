@@ -421,8 +421,7 @@ async fn status(State(s): State<AppState>) -> ApiResult {
             }
         }
         let by_band: std::collections::BTreeMap<String, usize> = by_band.into_iter().map(|(radio, n)| (radio.to_string(), n)).collect();
-        // Until a restore or an import brings settings.
-        (live.counters.clone(), connected, weak, by_band, live.settings_unreadable && live.state.is_none())
+        (live.counters.clone(), connected, weak, by_band, live.without_settings())
     };
     Ok(Json(json!({
         "mode": if s.active { "active" } else { "shadow" },
@@ -612,7 +611,7 @@ struct ListedView<'a> {
 impl<'a> ListedView<'a> {
     fn new(view: &'a ClientView) -> ListedView<'a> {
         // In full, so that a field added to the view is a compile error here rather than missing from the list.
-        let ClientView { sample, connected, first_seen: _, last_seen } = view;
+        let ClientView { sample, connected, first_seen: _, last_seen, assoc_start: _ } = view;
         ListedView { sample: ListedSample(sample), connected: *connected, last_seen: *last_seen }
     }
 }

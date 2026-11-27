@@ -30,8 +30,8 @@ use crate::engine::{Event, EventKind, Input, Live};
 use crate::model::Ts;
 use crate::settings::doc_mac;
 
-/// How long an AP has to come back with its new key.
-pub const ADOPT_TIMEOUT: Ts = 300;
+/// How long an AP has to come back with its new key, by the monotonic clock (see [`Adopting::current`]).
+pub const ADOPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 /// How long a forgotten AP has to report once more (and reset itself): the longest
 /// inform interval apctl asks for, twice (one inform may be missed), and 30 s for the
 /// spawn loop's tick and a late inform. It stays under the engine's offline limit at
@@ -125,7 +125,7 @@ impl Claim<'_> {
     pub fn take(live: &RwLock<Live>, mac: Mac) -> Result<Claim<'_>, ApiError> {
         let mut l = live.write().unwrap();
         let a = &mut l.adoption;
-        if a.adopting.get(&mac).is_some_and(|x| x.current(clock::now_ts())) || !a.starting.insert(mac) {
+        if a.adopting.get(&mac).is_some_and(|x| x.current(std::time::Instant::now())) || !a.starting.insert(mac) {
             return Err(ApiError::conflict("this AP is being adopted already"));
         }
         Ok(Claim { live, mac, released: false })
@@ -147,10 +147,13 @@ impl Drop for Claim<'_> {
 }
 
 /// An adoption under way.
-#[derive(Clone, Copy, Default, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Adopting {
-    /// When it started.
+    /// When it started, by the wall clock (as listed).
     pub since: Ts,
+    /// When it started, by the monotonic clock, which its time is up by: a jump of the
+    /// wall clock (the host suspended, the clock set) neither ends it nor makes it longer.
+    pub started: std::time::Instant,
     /// Adopted over SSH with the key its record had: the key reaches the AP
     /// over SSH, and is never handed out sealed with the factory key (anyone
     /// could ask for it under the AP's MAC, and read what earlier pushes sent
@@ -159,9 +162,14 @@ pub struct Adopting {
 }
 
 impl Adopting {
-    /// Whether it is still under way at `now`: the AP has [`ADOPT_TIMEOUT`] to come back with its key.
-    pub fn current(&self, now: Ts) -> bool {
-        now - self.since < ADOPT_TIMEOUT
+    /// One starting now.
+    pub fn new(kept_key: bool) -> Self {
+        Adopting { since: clock::now_ts(), started: std::time::Instant::now(), kept_key }
+    }
+
+    /// Whether it is still under way at `at`: the AP has [`ADOPT_TIMEOUT`] to come back with its key.
+    pub fn current(&self, at: std::time::Instant) -> bool {
+        at.saturating_duration_since(self.started) < ADOPT_TIMEOUT
     }
 }
 
@@ -251,9 +259,9 @@ pub fn note_pending(live: &mut Live, payload: Value, known: bool, now: Ts, sourc
 
 /// Forgets pending APs not heard from for a while, and adoptions that timed
 /// out. Forgets that timed out are finished by [`spawn`].
-pub fn expire(live: &mut Live, now: Ts) {
-    live.adoption.pending.retain(|_, p| now - p.last_seen < PENDING_TIMEOUT);
-    live.adoption.adopting.retain(|_, a| a.current(now));
+pub fn expire(live: &mut Live, now: clock::Reading) {
+    live.adoption.pending.retain(|_, p| now.wall - p.last_seen < PENDING_TIMEOUT);
+    live.adoption.adopting.retain(|_, a| a.current(now.at));
 }
 
 /// What `radio_table` reads of each radio in an inform's `radio_table`.
@@ -428,12 +436,12 @@ pub fn spawn(s: AppState) {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(10)).await;
             let read = clock::Reading::now();
-            // The wall clock jumped ahead: the engine gives the forgets and adoptions the
-            // time back at its next input (see `Engine::clock_jumped`), within a tick.
+            // The wall clock jumped ahead: the engine gives the forgets and the pending APs
+            // the time back at its next input (see `Engine::clock_jumped`), within a tick.
             if clock::jump(std::mem::replace(&mut last, read), read).is_some() {
                 continue;
             }
-            let overdue = overdue(&mut s.live.write().unwrap(), read.wall);
+            let overdue = overdue(&mut s.live.write().unwrap(), read);
             for mac in overdue {
                 complete_forget(&s.engine, &s.live, mac, false).await;
             }
@@ -444,9 +452,9 @@ pub fn spawn(s: AppState) {
 /// Drops the adoptions and pending APs timed out at `now` (see [`expire`]), and takes the
 /// forgets overdue out of `forgetting`, so an inform arriving meanwhile doesn't finish the
 /// same forget a second time: each is to be finished without the reset.
-pub(crate) fn overdue(live: &mut Live, now: Ts) -> Vec<Mac> {
+pub(crate) fn overdue(live: &mut Live, now: clock::Reading) -> Vec<Mac> {
     expire(live, now);
-    let overdue: Vec<Mac> = live.adoption.forgetting.iter().filter(|(_, t)| now - **t >= FORGET_TIMEOUT).map(|(m, _)| *m).collect();
+    let overdue: Vec<Mac> = live.adoption.forgetting.iter().filter(|(_, t)| now.wall - **t >= FORGET_TIMEOUT).map(|(m, _)| *m).collect();
     for m in &overdue {
         live.adoption.forgetting.remove(m);
     }
@@ -487,7 +495,8 @@ pub async fn pending(State(s): State<AppState>) -> Json<Value> {
         let live = s.live.read().unwrap();
         let a = &live.adoption;
         let pending: Vec<Pending> = a.pending.values().filter(|p| now - p.last_seen < PENDING_TIMEOUT).cloned().collect();
-        let adopting: Vec<(Mac, Ts)> = a.adopting.iter().filter(|(_, a)| a.current(now)).map(|(m, a)| (*m, a.since)).collect();
+        let at = std::time::Instant::now();
+        let adopting: Vec<(Mac, Ts)> = a.adopting.iter().filter(|(_, a)| a.current(at)).map(|(m, a)| (*m, a.since)).collect();
         (pending, adopting, a.forgetting.len())
     };
     let adopting: Vec<Value> = adopting.into_iter().map(|(m, t)| json!({ "mac": m, "since": t })).collect();
@@ -517,7 +526,7 @@ async fn adopt_pending(s: AppState, mac: Mac) -> Result<Json<Value>, ApiError> {
     {
         let mut live = s.live.write().unwrap();
         if edited.is_ok() {
-            live.adoption.adopting.insert(mac, Adopting { since: clock::now_ts(), kept_key: false });
+            live.adoption.adopting.insert(mac, Adopting::new(false));
             // Listed again by an inform during the edit: it is no longer waiting.
             live.adoption.pending.remove(&mac);
         } else {
@@ -612,11 +621,10 @@ mod tests {
     fn an_ap_being_adopted_cannot_be_claimed_again() {
         let live = RwLock::new(Live::default());
         let mac: Mac = "02:00:00:00:00:01".parse().unwrap();
-        let now = clock::now_ts();
-        live.write().unwrap().adoption.adopting.insert(mac, Adopting { since: now, kept_key: false });
+        live.write().unwrap().adoption.adopting.insert(mac, Adopting::new(false));
         assert!(Claim::take(&live, mac).is_err(), "Adopt pressed: an adoption over SSH is refused too");
         // One that timed out is no adoption under way.
-        live.write().unwrap().adoption.adopting.insert(mac, Adopting { since: now - ADOPT_TIMEOUT, kept_key: false });
+        live.write().unwrap().adoption.adopting.insert(mac, Adopting { started: std::time::Instant::now().checked_sub(ADOPT_TIMEOUT).unwrap(), ..Adopting::new(false) });
         let Ok(claim) = Claim::take(&live, mac) else { panic!("a timed-out adoption holds no claim") };
         assert!(Claim::take(&live, mac).is_err(), "its record edit is under way");
         // Released within the caller's write: no second lock is taken.
@@ -909,7 +917,7 @@ mod tests {
             }
         }
         assert_eq!(a, b);
-        expire(&mut live, 110 + 600);
+        expire(&mut live, clock::Reading { wall: 110 + 600, at: std::time::Instant::now() });
         assert!(live.adoption.pending.is_empty());
     }
 

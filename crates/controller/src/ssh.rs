@@ -475,7 +475,7 @@ async fn adopt_over_ssh(s: AppState, b: AdoptBody) -> Result<Json<Value>, ApiErr
     let key = hex::encode(made_key);
     // Expected from now on: the AP may inform with its key before the command returns.
     let since = clock::now_ts();
-    let adopting = crate::adopt::Adopting { since, kept_key: !created };
+    let adopting = crate::adopt::Adopting { since, started: std::time::Instant::now(), kept_key: !created };
     {
         let mut live = s.live.write().unwrap();
         live.adoption.adopting.insert(mac, adopting);
