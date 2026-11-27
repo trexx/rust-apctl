@@ -589,7 +589,7 @@ async fn start_active(state: Arc<active::Active>, live: &SharedLive, inform_host
     if let Err(e) = stun::serve(stun_listen, advertised, live).await {
         tracing::warn!("STUN not available on {stun_listen}: {e}");
     }
-    let inform_app = inform_router(state, INFORM_TIMEOUT);
+    let inform_app = inform_router(state, INFORM_TIMEOUT, INFORMS_IN_FLIGHT);
     tracing::warn!("ACTIVE MODE: answering AP informs on http://{inform_listen}/inform and pushing config");
     tokio::spawn(async move {
         if let Err(e) = axum::serve(inform_socket.tap_io(keep_alive), inform_app.into_make_service_with_connect_info::<SocketAddr>()).await {
@@ -607,6 +607,41 @@ const INFORM_TIMEOUT: Duration = Duration::from_secs(30);
 /// opens to is limited by the codec, not by this.
 const INFORM_BODY_MAX: usize = 2 << 20;
 
+/// How many informs are handled at once, from when the body is in to the end (see
+/// [`inform_router`]): far more than the APs send together (each is answered well
+/// within a second), so that only an engine that is stuck, with every inform waiting
+/// on its queue, fills it. The next inform is then answered 503, and its AP tries
+/// again at its next interval.
+const INFORMS_IN_FLIGHT: usize = 256;
+
+/// The informs being handled, up to a cap (see [`INFORMS_IN_FLIGHT`]), and how many
+/// were turned away since the last warning (given at most once a minute).
+struct InFlight {
+    permits: Arc<tokio::sync::Semaphore>,
+    cap: usize,
+    refused: std::sync::Mutex<(u64, Option<std::time::Instant>)>,
+}
+
+impl InFlight {
+    fn new(cap: usize) -> InFlight {
+        InFlight { permits: Arc::new(tokio::sync::Semaphore::new(cap)), cap, refused: Default::default() }
+    }
+
+    /// A permit for one more inform; None, counted and warned of, when the cap is reached.
+    fn enter(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let permit = self.permits.clone().try_acquire_owned().ok();
+        if permit.is_none() {
+            let (refused, warned) = &mut *self.refused.lock().unwrap();
+            *refused += 1;
+            if warned.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
+                tracing::warn!("{} informs are being handled already (is the engine stuck?): turned {refused} away", self.cap);
+                (*refused, *warned) = (0, Some(std::time::Instant::now()));
+            }
+        }
+        permit
+    }
+}
+
 /// The APs' side: POST /inform. The port is open to anyone who can reach it, and an
 /// inform is counted against the gates (see `active::Gate`) only once its body is in:
 /// a body is held to [`INFORM_BODY_MAX`], and one not in within `timeout` (a sender
@@ -614,16 +649,28 @@ const INFORM_BODY_MAX: usize = 2 << 20;
 /// inform is handled to its end in a task of its own, however long it waits (on the
 /// engine, say) and whatever becomes of the connection: once it is opened it may
 /// change state (an adoption completed, a forget begun) that the engine has to hear of.
-fn inform_router(state: Arc<active::Active>, timeout: Duration) -> axum::Router {
+/// At most `in_flight` are ([`INFORMS_IN_FLIGHT`]): one past them is answered 503
+/// before it is looked at.
+fn inform_router(state: Arc<active::Active>, timeout: Duration, in_flight: usize) -> axum::Router {
     use axum::extract::{ConnectInfo, FromRequest, Request, State};
     use axum::response::IntoResponse;
-    let handler = move |State(active): State<Arc<active::Active>>, peer: ConnectInfo<SocketAddr>, headers: axum::http::HeaderMap, request: Request| async move {
-        let body = match tokio::time::timeout(timeout, axum::body::Bytes::from_request(request, &())).await {
-            Ok(Ok(body)) => body,
-            Ok(Err(refused)) => return refused.into_response(),
-            Err(_) => return axum::http::StatusCode::REQUEST_TIMEOUT.into_response(),
-        };
-        tokio::spawn(active::inform(State(active), peer, headers, body)).await.unwrap_or_else(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    let in_flight = Arc::new(InFlight::new(in_flight));
+    let handler = move |State(active): State<Arc<active::Active>>, peer: ConnectInfo<SocketAddr>, headers: axum::http::HeaderMap, request: Request| {
+        let in_flight = in_flight.clone();
+        async move {
+            let body = match tokio::time::timeout(timeout, axum::body::Bytes::from_request(request, &())).await {
+                Ok(Ok(body)) => body,
+                Ok(Err(refused)) => return refused.into_response(),
+                Err(_) => return axum::http::StatusCode::REQUEST_TIMEOUT.into_response(),
+            };
+            let Some(permit) = in_flight.enter() else { return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response() };
+            let handled = async move {
+                let response = active::inform(State(active), peer, headers, body).await;
+                drop(permit);
+                response
+            };
+            tokio::spawn(handled).await.unwrap_or_else(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
     };
     axum::Router::new().route("/inform", axum::routing::post(handler)).layer(axum::extract::DefaultBodyLimit::max(INFORM_BODY_MAX)).with_state(state)
 }
@@ -884,7 +931,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         tx.send(Input::Tick(0)).await.unwrap();
         let state = Arc::new(active::Active::new(&store, writer, Default::default(), Arc::new(keys), tx, apcfg::Controller::default(), Default::default()).unwrap());
-        let app = inform_router(state.clone(), INFORM_TIMEOUT);
+        let app = inform_router(state.clone(), INFORM_TIMEOUT, INFORMS_IN_FLIGHT);
         let peer = axum::extract::ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 4711)));
         let post = |body: Body| app.clone().oneshot(Request::post("/inform").extension(peer).body(body).unwrap());
         // In whole and in time, an inform gets the handler's answer (this one is no packet).
@@ -903,6 +950,52 @@ mod tests {
         assert!(matches!(rx.recv().await, Some(Input::Tick(0))));
         assert!(matches!(tokio::time::timeout(Duration::from_secs(5), rx.recv()).await, Ok(Some(Input::Inform { payload, .. })) if payload["uptime"] == 100));
         assert_eq!((INFORM_TIMEOUT, INFORM_BODY_MAX), (Duration::from_secs(30), 2 << 20));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn past_the_cap_an_inform_is_turned_away_before_it_is_looked_at_and_one_taken_runs_to_its_end() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+        const AP: &str = "02:00:00:00:00:01";
+        const GONE: &str = "02:00:00:00:00:02";
+        let dir = model::tests::TestDir::new("inform-cap");
+        let (store, writer) = store::Store::open(&dir).unwrap();
+        let mut keys = KeyStore::default();
+        for ap in [AP, GONE] {
+            keys.insert(ap, &"42".repeat(16)).unwrap();
+        }
+        // The engine's queue is full: an inform taken waits on it.
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.send(Input::Tick(0)).await.unwrap();
+        // GONE is being forgotten: the next inform of it handled finishes that.
+        let live = SharedLive::default();
+        let gone: inform::Mac = GONE.parse().unwrap();
+        live.write().unwrap().adoption.forgetting.insert(gone, 0);
+        let state = Arc::new(active::Active::new(&store, writer, live.clone(), Arc::new(keys), tx, apcfg::Controller::default(), Default::default()).unwrap());
+        let app = inform_router(state, INFORM_TIMEOUT, 1);
+        let peer = axum::extract::ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 4711)));
+        let post = |body: Vec<u8>| app.clone().oneshot(Request::post("/inform").extension(peer).body(Body::from(body)).unwrap());
+        let packet = |ap: &str, uptime: i64| {
+            let payload = serde_json::json!({ "mac": ap, "uptime": uptime });
+            inform::seal(ap.parse().unwrap(), inform::Flags(inform::Flags::ENCRYPTED.0 | inform::Flags::GCM.0), [7; 16], &[0x42; 16], payload.to_string().as_bytes())
+        };
+        // One inform takes the only place, and waits for the engine.
+        let first = tokio::spawn(post(packet(AP, 100)));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!first.is_finished());
+        // The next is turned away at once, before anything changes: the forget is still pending, and the engine is told nothing.
+        assert_eq!(post(packet(GONE, 200)).await.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(live.read().unwrap().adoption.forgetting.contains_key(&gone));
+        // The one taken runs to its end once the engine takes it.
+        assert!(matches!(rx.recv().await, Some(Input::Tick(0))));
+        assert!(matches!(rx.recv().await, Some(Input::Inform { payload, .. }) if payload["uptime"] == 100), "the first inform, not GONE's");
+        let engine = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        assert_eq!(first.await.unwrap().unwrap().status(), StatusCode::OK);
+        // Its place is free again: GONE's next inform is handled, and told to reset.
+        assert_eq!(post(packet(GONE, 230)).await.unwrap().status(), StatusCode::OK);
+        assert!(live.read().unwrap().adoption.forgetting.is_empty());
+        engine.abort();
     }
 
     #[tokio::test]
