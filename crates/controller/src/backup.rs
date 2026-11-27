@@ -34,6 +34,7 @@ use sha2::{Digest, Sha256};
 
 use crate::api::{ApiError, AppState, Json, Path as UrlPath};
 use crate::clock;
+use crate::engine::SharedLive;
 use crate::model::Ts;
 use crate::store::{self, Db};
 
@@ -1203,60 +1204,89 @@ fn prune(b: &Backups, kind: Kind, keep: usize) {
 
 /// Runs automatic backups when due (checked every minute), and clears out
 /// staging left behind.
-pub fn schedule(b: Backups, store: Arc<store::Store>) {
+pub fn schedule(b: Backups, store: Arc<store::Store>, live: SharedLive) {
     tokio::spawn(async move {
         let mut every = tokio::time::interval(Duration::from_secs(60));
         // A long backup is followed by one check, not one per minute it took.
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // After a failed automatic backup, the next try waits an hour.
-        let mut retry_at: Ts = 0;
-        let mut unreadable = false;
+        let mut round = Round::default();
         loop {
             every.tick().await;
-            let (b2, st) = (b.clone(), store.clone());
-            let checked = tokio::task::spawn_blocking(move || {
-                clean_staging(&b2);
-                (b2.settings(&st), b2.last_auto())
-            });
-            let Ok((s, last)) = checked.await else { continue };
-            // The defaults could re-enable a schedule turned off, and prune
-            // backups the stored `keep` keeps: no backup until they are read.
-            let s = match s {
-                Ok(s) => s,
-                Err(e) => {
-                    if !std::mem::replace(&mut unreadable, true) {
-                        tracing::warn!("the backup settings could not be read, no automatic backup is made until they can: {e:#}");
-                    }
-                    continue;
-                }
-            };
-            unreadable = false;
-            if !s.enabled {
-                continue;
-            }
-            let now = clock::now_ts();
-            let due = s.last_due(now);
-            if last >= due || now - due > 6 * 3600 && last > 0 && now - last < 86400 || now < retry_at {
-                continue;
-            }
-            let (b2, dir) = (b.clone(), b.data_dir.clone());
-            let made = tokio::task::spawn_blocking(move || {
-                let m = create(&b2, &dir, Kind::Auto, s.days)?;
-                prune(&b2, Kind::Auto, s.keep);
-                Ok::<_, anyhow::Error>(m)
-            });
-            let failed = match made.await {
-                Ok(Ok(m)) => {
-                    tracing::info!("automatic backup {} ({} bytes)", m.name, m.size);
-                    continue;
-                }
-                Ok(Err(e)) => format!("{e:#}"),
-                Err(e) => e.to_string(),
-            };
-            tracing::error!("automatic backup failed (trying again in an hour): {failed}");
-            retry_at = now + 3600;
+            round.check(&b, &store, &live).await;
         }
     });
+}
+
+/// What the schedule remembers from one check to the next.
+#[derive(Default)]
+struct Round {
+    /// After a failed automatic backup, the next try waits an hour.
+    retry_at: Ts,
+    /// The backup settings could not be read at the last check (warned once).
+    unreadable: bool,
+    /// The day (since 1970-01-01, UTC) a due backup was last skipped for a run without settings (warned once a day).
+    skipped_on: Option<Ts>,
+}
+
+impl Round {
+    /// One check of the schedule: makes the automatic backup if it is due, and
+    /// prunes the old ones after it. A run without settings (see
+    /// `Live::without_settings`) makes and prunes none: each backup would hold
+    /// none, and after `keep` of them the good ones would all be gone. A manual
+    /// backup is still made.
+    async fn check(&mut self, b: &Backups, store: &Arc<store::Store>, live: &SharedLive) -> Option<Meta> {
+        let (b2, st) = (b.clone(), store.clone());
+        let checked = tokio::task::spawn_blocking(move || {
+            clean_staging(&b2);
+            (b2.settings(&st), b2.last_auto())
+        });
+        let (s, last) = checked.await.ok()?;
+        // The defaults could re-enable a schedule turned off, and prune
+        // backups the stored `keep` keeps: no backup until they are read.
+        let s = match s {
+            Ok(s) => s,
+            Err(e) => {
+                if !std::mem::replace(&mut self.unreadable, true) {
+                    tracing::warn!("the backup settings could not be read, no automatic backup is made until they can: {e:#}");
+                }
+                return None;
+            }
+        };
+        self.unreadable = false;
+        if !s.enabled {
+            return None;
+        }
+        let now = clock::now_ts();
+        let due = s.last_due(now);
+        if last >= due || now - due > 6 * 3600 && last > 0 && now - last < 86400 || now < self.retry_at {
+            return None;
+        }
+        if live.read().unwrap().without_settings() {
+            if self.skipped_on.replace(now.div_euclid(86400)) != Some(now.div_euclid(86400)) {
+                tracing::warn!(
+                    "no automatic backup is made, and none pruned, while apctl runs without its settings: restore a backup (Settings > Backups, POST /api/backups/restore) or import the settings again"
+                );
+            }
+            return None;
+        }
+        let (b2, dir) = (b.clone(), b.data_dir.clone());
+        let made = tokio::task::spawn_blocking(move || {
+            let m = create(&b2, &dir, Kind::Auto, s.days)?;
+            prune(&b2, Kind::Auto, s.keep);
+            Ok::<_, anyhow::Error>(m)
+        });
+        let failed = match made.await {
+            Ok(Ok(m)) => {
+                tracing::info!("automatic backup {} ({} bytes)", m.name, m.size);
+                return Some(m);
+            }
+            Ok(Err(e)) => format!("{e:#}"),
+            Err(e) => e.to_string(),
+        };
+        tracing::error!("automatic backup failed (trying again in an hour): {failed}");
+        self.retry_at = now + 3600;
+        None
+    }
 }
 
 // ---------------------------------------------------------------- API
@@ -2085,6 +2115,44 @@ mod tests {
         assert_eq!(names.len(), 2);
         assert!(names.contains(&made.name), "the one just made is kept: {names:?}");
         assert!(ahead.iter().any(|m| names.contains(&m.name)), "{names:?}");
+    }
+
+    #[tokio::test]
+    async fn no_automatic_backup_is_made_or_pruned_while_the_run_has_no_settings() {
+        let src = data("without-settings");
+        let (store, _writer) = store::Store::open(&src).unwrap();
+        let made = Backups::new(src.to_path_buf(), None);
+        // Two good ones, made days ago: the next is due.
+        let now = clock::now_ts();
+        let mut old: Vec<String> = (2..4)
+            .map(|d| {
+                let mut m = create(&made, &src, Kind::Auto, 0).unwrap();
+                m.created = now - d * 86400;
+                fs::write(made.dir().join(format!("{}.json", m.name)), serde_json::to_vec(&m).unwrap()).unwrap();
+                m.name
+            })
+            .collect();
+        old.sort();
+        fs::write(made.dir().join(LAST_AUTO), (now - 2 * 86400).to_string()).unwrap();
+        let b = Backups::new(src.to_path_buf(), None);
+        b.known().settings = Some(Settings { keep: 1, ..Settings::default() });
+        let names = || {
+            let mut n: Vec<String> = list(&b).into_iter().map(|m| m.name).collect();
+            n.sort();
+            n
+        };
+        let live: SharedLive = Default::default();
+        live.write().unwrap().settings_unreadable = true;
+        let mut round = Round::default();
+        for _ in 0..2 {
+            assert!(round.check(&b, &store, &live).await.is_none());
+            assert_eq!(names(), old, "none made, none pruned");
+        }
+        assert!(round.skipped_on.is_some());
+        // An import brings settings (a restore starts apctl again, with them).
+        live.write().unwrap().state = Some(Arc::new(json!({})));
+        let m = round.check(&b, &store, &live).await.expect("the backup due");
+        assert_eq!(names(), [m.name], "made, and the old ones pruned to keep");
     }
 
     #[test]

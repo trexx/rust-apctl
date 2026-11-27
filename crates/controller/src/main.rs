@@ -367,7 +367,7 @@ async fn serve(args: ServeArgs) -> Result<u8> {
     let threat_state: Arc<threats::ThreatState> = Default::default();
     threats::watch(store.clone(), threat_state.clone(), live.clone(), in_tx.clone(), writer.clone());
     alerts::spawn(store.clone(), writer.clone(), live.clone(), live_tx.clone(), alert_events, alert_clock, restored_contacts);
-    backup::schedule(backups.clone(), store.clone());
+    backup::schedule(backups.clone(), store.clone(), live.clone());
     firmware::schedule(writer.clone());
     let state = api::AppState::new(api::AppStateInner {
         backups, active, writer: writer.clone(), store, vendors, renderer, auth, engine: in_tx.clone(), live, tx: api::live_json(&live_tx), started: clock::now_ts(),

@@ -421,8 +421,7 @@ async fn status(State(s): State<AppState>) -> ApiResult {
             }
         }
         let by_band: std::collections::BTreeMap<String, usize> = by_band.into_iter().map(|(radio, n)| (radio.to_string(), n)).collect();
-        // Until a restore or an import brings settings.
-        (live.counters.clone(), connected, weak, by_band, live.settings_unreadable && live.state.is_none())
+        (live.counters.clone(), connected, weak, by_band, live.without_settings())
     };
     Ok(Json(json!({
         "mode": if s.active { "active" } else { "shadow" },

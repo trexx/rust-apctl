@@ -311,6 +311,12 @@ impl Live {
         }
     }
 
+    /// The stored settings did not parse at start and no restore or import has
+    /// brought any since: this run has no settings.
+    pub fn without_settings(&self) -> bool {
+        self.settings_unreadable && self.state.is_none()
+    }
+
     /// The connected clients, by MAC.
     pub fn connected_clients(&self) -> impl Iterator<Item = (&Mac, &ClientView)> {
         self.connected.iter().filter_map(|m| self.clients.get_key_value(m)).filter(|(_, c)| c.connected)
