@@ -1002,23 +1002,42 @@ fn prune(writer: &Writer) {
     writer.exec(Db::Config, "DELETE FROM network_threats WHERE bssid NOT IN (SELECT bssid FROM neighbors)", vec![]);
 }
 
-/// The (kind, BSSID) of the findings reported over [`HEARD_SECS`] ago that
-/// `found` no longer has: forgotten, so each is announced again if it returns
-/// (at most once in that time).
-fn gone(a: &Assessment, found: &[Finding]) -> Vec<(Kind, String)> {
-    let found: HashSet<(Kind, &str)> = found.iter().map(|f| (f.kind, f.bssid.as_str())).collect();
-    let mut gone = Vec::new();
-    for (&k, m) in &a.reported {
-        for (b, &t) in m {
-            if t < a.now - HEARD_SECS && !found.contains(&(k, b.as_str())) {
-                gone.push((k, b.clone()));
+/// How long no assessment may find a reported finding before it is forgotten
+/// (see [`Absent`]): a day, so one that drops out for a while (a scan that
+/// crossed our AP's change of channel, an AP restarting) is not announced again.
+const ABSENT_SECS: Ts = 86400;
+
+/// Since when each reported finding has been missing from the assessments, on
+/// the monotonic clock; in memory alone, so after a start the absence counts
+/// from the start.
+#[derive(Default)]
+struct Absent(HashMap<(Kind, String), Instant>);
+
+impl Absent {
+    /// The (kind, BSSID) of the findings reported over [`HEARD_SECS`] ago that
+    /// no assessment has found for [`ABSENT_SECS`] up to `found` (assessed at
+    /// `at`): forgotten, so each is announced again if it returns (at most once
+    /// in that time). Remembers since when each reported one is missing (one
+    /// found starts again).
+    fn gone(&mut self, a: &Assessment, found: &[Finding], at: Instant) -> Vec<(Kind, String)> {
+        let found: HashSet<(Kind, &str)> = found.iter().map(|f| (f.kind, f.bssid.as_str())).collect();
+        let mut missing = HashMap::new();
+        let mut gone = Vec::new();
+        for (&k, m) in &a.reported {
+            for (b, &t) in m.iter().filter(|(b, _)| !found.contains(&(k, b.as_str()))) {
+                let since = self.0.get(&(k, b.clone())).copied().unwrap_or(at);
+                if t < a.now - HEARD_SECS && at.duration_since(since) >= Duration::from_secs(ABSENT_SECS as u64) {
+                    gone.push((k, b.clone()));
+                }
+                missing.insert((k, b.clone()), since);
             }
         }
+        self.0 = missing;
+        gone
     }
-    gone
 }
 
-/// Deletes what [`gone`] found, still only as reported before `before`.
+/// Deletes what [`Absent::gone`] found, still only as reported before `before`.
 fn forget(writer: &Writer, gone: Vec<(Kind, String)>, before: Ts) {
     for (k, b) in gone {
         let sql = "DELETE FROM network_threats WHERE kind = ?1 AND bssid = ?2 AND first_reported < ?3";
@@ -1057,7 +1076,7 @@ impl Standing {
 
 /// Re-assesses every minute and reports each new finding (its event only when
 /// unacknowledged) once it has stood for longer than an inform can take to come
-/// (see [`Standing`]); forgets the reported ones gone (see [`gone`]).
+/// (see [`Standing`]); forgets the reported ones gone (see [`Absent`]).
 pub fn watch(store: Arc<Store>, state: Arc<ThreatState>, live: SharedLive, engine: tokio::sync::mpsc::Sender<Input>, writer: Writer) {
     tokio::spawn(async move {
         // Give the APs a few informs to report their networks first.
@@ -1065,6 +1084,7 @@ pub fn watch(store: Arc<Store>, state: Arc<ThreatState>, live: SharedLive, engin
         let mut every = tokio::time::interval(Duration::from_secs(60));
         let mut pruned: Ts = 0;
         let mut standing = Standing::default();
+        let mut absent = Absent::default();
         loop {
             every.tick().await;
             if clock::now_ts() - pruned >= 3600 {
@@ -1073,14 +1093,10 @@ pub fn watch(store: Arc<Store>, state: Arc<ThreatState>, live: SharedLive, engin
             }
             let (st, th, lv, now) = (store.clone(), state.clone(), live.clone(), clock::now_ts());
             let found = tokio::task::spawn_blocking(move || {
-                gather(&st, &th, &lv, now).map(|a| {
-                    let list = assess(&a);
-                    let gone = gone(&a, &list);
-                    (list, a.watching_since, gone)
-                })
+                gather(&st, &th, &lv, now).map(|a| (assess(&a), a))
             })
             .await;
-            let (mut list, watching_since, gone) = match found {
+            let (mut list, a) = match found {
                 Ok(Ok(l)) => l,
                 Ok(Err(e)) => {
                     tracing::warn!("network threat check failed: {e:#}");
@@ -1091,9 +1107,12 @@ pub fn watch(store: Arc<Store>, state: Arc<ThreatState>, live: SharedLive, engin
                     continue;
                 }
             };
+            let gone = absent.gone(&a, &list, Instant::now());
             if !gone.is_empty() {
                 forget(&writer, gone, now - HEARD_SECS);
             }
+            let watching_since = a.watching_since;
+            drop(a);
             for i in standing.due(&list, Instant::now()) {
                 let f = &mut list[i];
                 let device = f.heard_by.first().and_then(|h| h.mac.parse().ok());
@@ -1449,7 +1468,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reported_finding_gone_a_week_after_it_was_reported_is_forgotten() {
+    fn a_reported_finding_gone_for_a_day_a_week_after_it_was_reported_is_forgotten() {
         let dir = TestDir::new("threats-gone");
         let (store, writer) = Store::open(&dir).unwrap();
         let mut a = site();
@@ -1465,7 +1484,13 @@ mod tests {
             let sql = "INSERT INTO network_threats (kind, bssid, first_reported) VALUES (?1, ?2, ?3)";
             writer.exec(Db::Config, sql, vec![Sql::Text(k.as_str().into()), Sql::Text(b.into()), Sql::Integer(t)]);
         }
-        let mut g = gone(&a, &assess(&a));
+        // Started now: the absence counts from here, so nothing is forgotten at once, nor a minute before the day is out.
+        let mut absent = Absent::default();
+        let start = Instant::now();
+        let at = |secs: Ts| start + Duration::from_secs(secs as u64);
+        assert!(absent.gone(&a, &assess(&a), at(0)).is_empty(), "not at the start");
+        assert!(absent.gone(&a, &assess(&a), at(ABSENT_SECS - 60)).is_empty());
+        let mut g = absent.gone(&a, &assess(&a), at(ABSENT_SECS));
         g.sort_by_key(|(k, _)| k.as_str());
         // Still found, or reported less than a week ago: kept.
         assert_eq!(g, [(Kind::Impersonation, "02:aa:bb:cc:dd:ee".to_string()), (Kind::SpoofedBssid, "02:00:00:3c:52:be".to_string())]);
@@ -1475,6 +1500,47 @@ mod tests {
             .read(Db::Config, |c| Ok(c.prepare("SELECT kind FROM network_threats ORDER BY kind")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?))
             .unwrap();
         assert_eq!(left, ["bridged", "lookalike"]);
+    }
+
+    #[test]
+    fn a_week_old_finding_missing_for_a_while_is_kept_and_one_missing_for_a_day_is_announced_again_when_it_returns() {
+        let mut a = site();
+        // Our BSSID heard on another channel, reported over a week ago; `without`: heard on its own channel alone.
+        let key = (Kind::SpoofedBssid, "02:00:00:3c:52:be".to_string());
+        a.heard.retain(|h| h.bssid != key.1);
+        a.heard.push(heard(&key.1, UP, "Home", 149, "WPA2-Personal (AES/CCMP)", -60));
+        assert_eq!(kinds(&a), vec![(Kind::SpoofedBssid, Severity::High, key.1.clone())]);
+        a.reported.entry(key.0).or_default().insert(key.1.clone(), a.now - HEARD_SECS - 1);
+        let without = Assessment { reported: a.reported.clone(), ..site() };
+        assert!(kinds(&without).is_empty());
+        let (mut absent, mut standing) = (Absent::default(), Standing::default());
+        let start = Instant::now();
+        let at = |secs: Ts| start + Duration::from_secs(secs as u64);
+        // Found, then missing from one assessment (our AP's change of channel), then found again: kept, and not announced again.
+        for (t, now) in [(0, &a), (60, &without), (120, &a), (180, &a)] {
+            let list = assess(now);
+            assert!(absent.gone(now, &list, at(t)).is_empty(), "at {t} s");
+            assert!(standing.due(&list, at(t)).is_empty(), "at {t} s");
+        }
+        // Missing for an hour, then for a day less a minute: kept; found again, the absence starts over.
+        for t in (240..=240 + 3600).step_by(60) {
+            assert!(absent.gone(&without, &assess(&without), at(t)).is_empty(), "at {t} s");
+        }
+        assert!(absent.gone(&a, &assess(&a), at(4000)).is_empty());
+        assert!(absent.gone(&without, &assess(&without), at(4060)).is_empty());
+        assert!(absent.gone(&without, &assess(&without), at(4060 + ABSENT_SECS - 60)).is_empty());
+        // Missing for a day: forgotten.
+        assert_eq!(absent.gone(&without, &assess(&without), at(4060 + ABSENT_SECS)), [key]);
+        // Its row deleted, it returns: listed at once, announced once it has stood two assessments.
+        a.reported.clear();
+        let back = 4060 + ABSENT_SECS + 60;
+        let list = assess(&a);
+        assert_eq!(list.len(), 1);
+        assert!(list[0].first_reported.is_none());
+        assert!(absent.gone(&a, &list, at(back)).is_empty());
+        assert!(standing.due(&list, at(back)).is_empty());
+        assert!(standing.due(&assess(&a), at(back + 60)).is_empty());
+        assert_eq!(standing.due(&assess(&a), at(back + 120)), [0]);
     }
 
     #[test]
