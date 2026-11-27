@@ -1688,13 +1688,18 @@ impl Engine {
     /// While it did nothing was heard because nothing was listening (or no time passed at
     /// all), so the moment counts as a start of the run does: `tick` counts the silence of
     /// the APs and the clients from it, an AP's uptime is compared over the time since it
-    /// (`lifecycle_events`), and an upgrade under way gets the time back.
+    /// (`lifecycle_events`), and an upgrade, an adoption or a forget under way gets the time
+    /// back (a forget is not finished without the reset for the time the clock skipped).
     fn clock_jumped(&mut self, now: Ts, by: Ts) {
         tracing::warn!("the clock jumped {by}s ahead (suspended, or set): the APs' and the clients' silence is counted from now");
         self.resumed = now;
-        if let Some(expires) = self.live.write().unwrap().firmware.current.as_mut().and_then(|j| j.expires.as_mut()) {
+        let mut live = self.live.write().unwrap();
+        if let Some(expires) = live.firmware.current.as_mut().and_then(|j| j.expires.as_mut()) {
             *expires += by;
         }
+        let a = &mut live.adoption;
+        a.forgetting.values_mut().for_each(|t| *t += by);
+        a.adopting.values_mut().for_each(|x| x.since += by);
     }
 
     /// Time-based transitions: APs going quiet and clients disappearing.
@@ -2727,6 +2732,33 @@ mod tests {
         assert_eq!(events(&mut h), []);
         h.engine.handle(Input::Tick(9000 + 3601));
         assert_eq!(events(&mut h), [("client_disconnected", Some(C1.into()))]);
+    }
+
+    #[test]
+    fn a_clock_jump_during_a_forget_or_an_adoption_gives_it_the_time_back() {
+        use crate::adopt::{ADOPT_TIMEOUT, Adopting, FORGET_TIMEOUT, overdue};
+        let mut h = harness();
+        let clocks = Clocks::on(&mut h.engine, 0);
+        let (ap1, ap2): (Mac, Mac) = (AP1.parse().unwrap(), AP2.parse().unwrap());
+        h.engine.handle(Input::Tick(5));
+        {
+            let mut live = h.live.write().unwrap();
+            live.adoption.forgetting.insert(ap1, 5);
+            live.adoption.adopting.insert(ap2, Adopting { since: 5, kept_key: false });
+        }
+        // Ten minutes on in five seconds, found at the next tick.
+        let jumped = 10 + 600;
+        clocks.set(jumped, 10);
+        h.engine.handle(Input::Tick(jumped));
+        let mut live = h.live.write().unwrap();
+        assert_eq!(live.adoption.forgetting[&ap1], 605);
+        assert_eq!(live.adoption.adopting[&ap2].since, 605);
+        // Not finished without the reset, nor the adoption timed out, for the time the clock skipped.
+        assert!(overdue(&mut live, jumped).is_empty());
+        assert!(live.adoption.adopting[&ap2].current(jumped));
+        assert_eq!(overdue(&mut live, 605 + FORGET_TIMEOUT), [ap1], "once its own time is up");
+        overdue(&mut live, 605 + ADOPT_TIMEOUT);
+        assert!(live.adoption.adopting.is_empty());
     }
 
     #[test]
