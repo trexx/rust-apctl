@@ -1087,7 +1087,8 @@ fn maintenance(conns: &mut Conns, now: Ts, hourly: bool) {
         }
     };
     let [config, metrics, logs] = conns;
-    // The roll-ups found marked as done well past now that went on below the mark (see `rollup`).
+    // The roll-ups found marked as done well past now that went on below the mark, or whose
+    // note of where their totals begin was past now and was made again (see `rollup`).
     let mut ahead = 0;
     for t in TABLES {
         for w in TIERS.windows(2) {
@@ -1099,7 +1100,10 @@ fn maintenance(conns: &mut Conns, now: Ts, hourly: bool) {
         }
     }
     if ahead > 0 {
-        tracing::warn!("{ahead} roll-ups were marked done past the present (the clock was ahead when they ran): they went on from their tier's last row before now (one filled up to now waits for now to reach its mark)");
+        tracing::warn!(
+            "{ahead} roll-ups were marked done, or their totals begun, past the present (the clock was ahead when they ran): \
+             they went on from their tier's last row before now (one filled up to now waits for now to reach its mark)"
+        );
     }
     step("retention of logs", delete_before(logs, "logs", "ts", Rows::Rowid, now - LOG_RETENTION));
     // With nothing due, one probe of the time index each.
@@ -1185,12 +1189,16 @@ const ROLLUP_GRACE_SECS: Ts = 150;
 /// go on with, and waits until the present reaches the mark: its rows of that
 /// time keep what was rolled up then, as the source's rows of it mix two times.
 /// A mark one bucket ahead is only a clock set back a little, and is waited for.
-/// True if it went on below such a mark and rolled up a bucket.
+/// True if it went on below such a mark and rolled up a bucket, or noted again where
+/// the tier's totals begin (below).
 ///
 /// For a table with a `raw_per`, a tier's first roll-up under the running-total rule
 /// notes where its totals begin ([`totals_since`]): the 5m tier rolls up again from
 /// the start of the hour it was in, so that the 1h tier, which takes each hour's last
-/// 5m row, begins at the same time and has no hour made of rows of both rules.
+/// 5m row, begins at the same time and has no hour made of rows of both rules. A note
+/// more than a bucket past what is complete now was made while the clock was ahead:
+/// left, it would have the tier's rows from before it, totals all, read as the old
+/// rule's, so the tier's next roll-up notes it again as its first one does.
 fn rollup(metrics: &mut Connection, t: &Table, src: &Tier, dst: &Tier, now: Ts) -> Result<bool> {
     let (src_table, dst_table, step) = (format!("{}{}", t.name, src.suffix), format!("{}{}", t.name, dst.suffix), dst.step);
     let state_key = format!("rollup:{dst_table}");
@@ -1208,23 +1216,34 @@ fn rollup(metrics: &mut Connection, t: &Table, src: &Tier, dst: &Tier, now: Ts) 
     // Only complete buckets, and never further back than the source keeps.
     let upto = ((now - ROLLUP_GRACE_SECS) / step) * step;
     let ahead = done > upto + step;
-    let start = if ahead {
+    let since_ahead = since.is_some_and(|since| since > upto + step);
+    let since = since.filter(|_| !since_ahead);
+    // Where it goes on from, and the source's first bucket it may roll up.
+    let (start, oldest) = if ahead {
         let last: Option<Ts> = metrics.query_row(&format!("SELECT MAX(ts) FROM {dst_table} WHERE ts < ?1"), [upto], |r| r.get(0))?;
-        last.map_or(0, |ts| ts + step).max((now - src.keep + step - 1) / step * step)
+        let oldest = (now - src.keep + step - 1) / step * step;
+        (last.map_or(0, |ts| ts + step).max(oldest), oldest)
     } else {
-        done.max((now - src.keep) / step * step)
+        let oldest = (now - src.keep) / step * step;
+        (done.max(oldest), oldest)
     };
-    let start = if since.is_none() && src.step == 0 { (start - start.rem_euclid(hour)).max((now - src.keep) / step * step) } else { start };
+    let start = if since.is_none() && src.step == 0 { (start - start.rem_euclid(hour)).max(oldest) } else { start };
     if upto <= start {
         return Ok(false);
     }
-    let (tx, mut rolled) = (metrics.transaction()?, false);
+    // Whether where the totals begin was noted in this run.
+    let (tx, mut rolled, mut begun) = (metrics.transaction()?, false, false);
     if since.is_none() && src.step != 0 {
         // This tier's rows are made of the source's totals from the first of its buckets that
         // begins with them (an hour's start, but where the source kept less of that hour),
-        // and none before this run's first: those were rolled up already.
+        // and none before this run's first: those were rolled up already. A source's note
+        // past the present waits for the source's next roll-up to note it again.
         if let Some(src_since) = read_mark(&tx, &format!("{TOTALS_SINCE}{src_table}"))? {
-            write_state(&tx, &since_key, ((src_since + step - 1).div_euclid(step) * step).max(start))?;
+            let at = ((src_since + step - 1).div_euclid(step) * step).max(start);
+            if at <= upto + step {
+                write_state(&tx, &since_key, at)?;
+                begun = true;
+            }
         }
     }
     {
@@ -1243,6 +1262,7 @@ fn rollup(metrics: &mut Connection, t: &Table, src: &Tier, dst: &Tier, now: Ts) 
             if src.step == 0 {
                 if !std::mem::replace(&mut noted, true) {
                     write_state(&tx, &since_key, (bucket - bucket.rem_euclid(hour)).max(start))?;
+                    begun = true;
                 }
                 t.total_counters(&tx, &src_table, &dst_table, bucket, step)?;
             }
@@ -1251,7 +1271,7 @@ fn rollup(metrics: &mut Connection, t: &Table, src: &Tier, dst: &Tier, now: Ts) 
     }
     write_state(&tx, &state_key, upto)?;
     tx.commit()?;
-    Ok(ahead && rolled)
+    Ok((ahead && rolled) || (since_ahead && begun))
 }
 
 /// A mark of the maintenance's: how far a roll-up has got, or when the log
@@ -1923,6 +1943,38 @@ mod tests {
             let chart = series(m, &CLIENT, &["stale".into()], Some(&CLIENT.numbers_named("tx_bytes").unwrap()), from, to, tier).unwrap();
             let rates: Vec<f64> = chart.fields["tx_bytes"].iter().flatten().copied().collect();
             assert!(rates.len() > 5 && rates.iter().all(|r| *r < 40.0), "{}: {rates:?}", TIERS[tier].name);
+        }
+    }
+
+    #[test]
+    fn where_the_totals_begin_noted_while_the_clock_was_ahead_is_noted_again() {
+        // A new store's first roll-ups ran with the clock a day ahead, on ten minutes of a client's reports.
+        let ahead = RUN.0 + 86400;
+        let rows = (0..20).map(|i| client_row("early", ahead - 600 + 30 * i, "ap1", -50.0, [1000.0 * i as f64, 0.0])).collect();
+        let (_dir, mut conns) = with_rows("totals-ahead", rows);
+        maintenance(&mut conns, ahead + ROLLUP_GRACE_SECS, false);
+        let since = |conns: &Conns| [1, 2].map(|tier| totals_since(&conns[Db::Metrics as usize], &CLIENT, tier).unwrap());
+        assert_eq!(since(&conns), [ahead - 3600; 2]);
+        // Put right, with the clients reporting from the run's start: the next roll-ups note again where the totals begin, and say so.
+        assert_eq!(apply(&mut conns[Db::Metrics as usize], clients()).unwrap(), 0);
+        for w in TIERS.windows(2) {
+            assert!(rollup(&mut conns[Db::Metrics as usize], &CLIENT, &w[0], &w[1], RUN.0 + 450).unwrap(), "{}", w[1].name);
+        }
+        assert_eq!(since(&conns), [RUN.0; 2]);
+        maintain(&mut conns, 600);
+        assert_eq!(since(&conns), [RUN.0; 2]);
+        assert_tiers_agree(&conns, 0..8);
+        // As the views read the tiers: each client's steps from row to row, whatever its AP, so the roamer's rise is counted once.
+        let (from, to) = (RUN.0, RUN.0 + RUN.1);
+        for tier in [1, 2] {
+            let rises = crate::insights::client_rises(&conns[Db::Metrics as usize], tier, from, to).unwrap();
+            let mut expected: BTreeMap<String, f64> = BTreeMap::new();
+            for ((mac, _), sum) in risen(&conns, tier, |_, _| false) {
+                *expected.entry(mac).or_default() += sum[0];
+            }
+            let got: BTreeMap<String, f64> = rises.iter().map(|(mac, on)| (mac.clone(), on.iter().map(|(_, sums)| sums[0]).sum())).collect();
+            assert!(got["roamer"] > 1e7 && rises["roamer"].len() == 2, "{}: {:?}", TIERS[tier].name, rises["roamer"]);
+            assert_eq!(got, expected, "{}", TIERS[tier].name);
         }
     }
 
