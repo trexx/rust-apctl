@@ -64,8 +64,8 @@ pub(crate) fn bounded(from: Option<Ts>, to: Option<Ts>, range: Ts) -> (Ts, Ts, u
 
 /// Bucket width for charts: a few hundred points whatever the range, and no
 /// bucket narrower than the tier's samples are apart. On the raw tier that is
-/// 60 s while every AP reports at least that often (`interval`: the longest
-/// inform interval in use, see [`longest_interval`]), else 120 s, which covers
+/// 60 s while every AP drawn reports at least that often (`interval`: the longest
+/// of their inform intervals, see [`chart_bucket`]), else 120 s, which covers
 /// the longest there is ([`crate::active::MAX_INFORM_INTERVAL`]): a site-wide
 /// series adds up the SSIDs with a sample in the bucket, so a bucket an AP did
 /// not report in would count that AP's clients and traffic as none. 120 s is
@@ -77,11 +77,40 @@ pub(crate) fn bucket_for(range: Ts, tier: usize, interval: Ts) -> Ts {
     if step == 0 && interval > 60 { bucket.max(120) } else { bucket }
 }
 
-/// The longest inform interval among the APs in the live view that are online or
-/// reported at or after `from` (0 without any): the APs whose samples a window
-/// from `from` can hold.
-pub(crate) fn longest_interval(live: &Live, from: Ts) -> Ts {
-    live.devices.values().filter(|d| d.online || d.last_seen >= from).map(|d| d.interval).max().unwrap_or(0)
+/// The longest inform interval among the APs in the live view, `ap` alone or all,
+/// that are online or reported at or after `from` (0 without any): the APs whose
+/// samples a window from `from` can hold.
+pub(crate) fn longest_interval(live: &Live, ap: Option<inform::Mac>, from: Ts) -> Ts {
+    let of = |m: &inform::Mac| ap.is_none_or(|a| a == *m);
+    live.devices.iter().filter(|(m, d)| of(m) && (d.online || d.last_seen >= from)).map(|(_, d)| d.interval).max().unwrap_or(0)
+}
+
+/// The chart bucket of a view of the window [`from`, `to`] in `tier` that draws the
+/// samples of `ap` (its page, its radios'), or of every AP (see [`bucket_for`]). On
+/// the raw tier, where it matters, the interval is the longest in use now
+/// ([`longest_interval`]) when the window ends no longer ago than that; an older
+/// window goes by its own samples: the longest typical gap between an AP's
+/// consecutive device samples in it (its samples' span over their gaps), at most
+/// [`crate::active::MAX_INFORM_INTERVAL`], or the one in use now without any.
+pub(crate) async fn chart_bucket(s: &AppState, ap: Option<inform::Mac>, from: Ts, to: Ts, tier: usize) -> Result<Ts, ApiError> {
+    let at = |interval| bucket_for(to - from, tier, interval);
+    if at(0) == at(Ts::MAX) {
+        return Ok(at(0));
+    }
+    let now = longest_interval(&s.live.read().unwrap(), ap, from);
+    if now > 0 && clock::now_ts() - to <= now {
+        return Ok(at(now));
+    }
+    let gaps = read(&s.store, Db::Metrics, move |c| {
+        let (only, params) = match ap {
+            Some(a) => ("mac = ?3 AND ", vec![Sql::Integer(from), Sql::Integer(to), Sql::Text(a.to_string())]),
+            None => ("", vec![Sql::Integer(from), Sql::Integer(to)]),
+        };
+        let sql = format!("SELECT MAX((hi - lo) / (n - 1)) FROM (SELECT MIN(ts) AS lo, MAX(ts) AS hi, COUNT(*) AS n FROM ap_stats WHERE {only}ts >= ?1 AND ts <= ?2 GROUP BY mac) WHERE n > 1");
+        Ok(c.prepare_cached(&sql)?.query_row(params_from_iter(params), |r| r.get::<_, Option<Ts>>(0))?)
+    })
+    .await?;
+    Ok(at(gaps.map_or(now, |g| g.min(crate::active::MAX_INFORM_INTERVAL))))
 }
 
 /// One interval between consecutive samples of a series.
@@ -451,12 +480,12 @@ mod tests {
         assert_eq!([10, 90].map(|interval| (bucket_for(86400, 1, interval), bucket_for(7 * 86400, 1, interval), bucket_for(90 * 86400, 2, interval))), [(300, 3600, 86400); 2]);
         // An hour's window, from `from`.
         let (mut live, from) = (Live::default(), 1_800_000_000);
-        assert_eq!(longest_interval(&live, from), 0);
+        assert_eq!(longest_interval(&live, None, from), 0);
         for (mac, interval) in [("02:00:00:00:00:a1", 10), ("02:00:00:00:00:a2", 90), ("02:00:00:00:00:a3", 35)] {
             let snapshot = crate::model::parse(0, &serde_json::json!({ "mac": mac })).unwrap();
             live.devices.insert(mac.parse().unwrap(), crate::engine::DeviceView { snapshot, online: true, last_seen: from + 3600, interval, last_full_inform: 0, last_config_push: None });
         }
-        assert_eq!(longest_interval(&live, from), 90);
+        assert_eq!(longest_interval(&live, None, from), 90);
         // Every AP gone (a switch lost power): the window still holds what they reported in it.
         let offline = |live: &mut Live, mac: &str, last_seen: Ts| {
             let d = live.devices.get_mut(&mac.parse().unwrap()).unwrap();
@@ -465,13 +494,52 @@ mod tests {
         for mac in ["02:00:00:00:00:a1", "02:00:00:00:00:a2", "02:00:00:00:00:a3"] {
             offline(&mut live, mac, from + 600);
         }
-        assert_eq!(longest_interval(&live, from), 90);
-        assert_eq!(bucket_for(3600, 0, longest_interval(&live, from)), 120);
+        assert_eq!(longest_interval(&live, None, from), 90);
+        assert_eq!(bucket_for(3600, 0, longest_interval(&live, None, from)), 120);
         // One last heard before the window counts for nothing.
         offline(&mut live, "02:00:00:00:00:a2", from - 1);
-        assert_eq!(longest_interval(&live, from), 35);
+        assert_eq!(longest_interval(&live, None, from), 35);
         offline(&mut live, "02:00:00:00:00:a2", from);
-        assert_eq!(longest_interval(&live, from), 90);
+        assert_eq!(longest_interval(&live, None, from), 90);
+    }
+
+    #[tokio::test]
+    async fn a_raw_charts_bucket_goes_by_the_aps_it_draws_and_a_past_window_by_its_samples() {
+        let (s, _engine, _dir) = crate::api::tests::state();
+        let now = clock::now_ts();
+        let [a1, a2]: [inform::Mac; 2] = ["02:00:00:00:00:a1".parse().unwrap(), "02:00:00:00:00:a2".parse().unwrap()];
+        let ap = |interval: Ts| {
+            let snapshot = crate::model::parse(0, &serde_json::json!({ "mac": "02:00:00:00:00:a1" })).unwrap();
+            crate::engine::DeviceView { snapshot, online: true, last_seen: now, interval, last_full_inform: 0, last_config_push: None }
+        };
+        s.live.write().unwrap().devices.extend([(a1, ap(10)), (a2, ap(90))]);
+        // The last hour: one AP's chart by its own interval, the site's by the longest.
+        let hour = (now - 3600, now);
+        assert_eq!((chart_bucket(&s, Some(a1), hour.0, hour.1, 0).await.ok().unwrap(), chart_bucket(&s, Some(a2), hour.0, hour.1, 0).await.ok().unwrap()), (60, 120));
+        assert_eq!(chart_bucket(&s, None, hour.0, hour.1, 0).await.ok().unwrap(), 120);
+        // An hour yesterday, when a1 reported every 90 s (a gap of 20 minutes too): every AP is at 10 s now.
+        s.live.write().unwrap().devices.insert(a2, ap(10));
+        let yesterday = (now - 86400 - 3600, now - 86400);
+        for ts in (yesterday.0..=yesterday.1).step_by(90).filter(|ts| !(1200..2400).contains(&(ts - yesterday.0))) {
+            s.writer.exec(Db::Metrics, "INSERT INTO ap_stats (mac, ts) VALUES (?1, ?2)", vec![Sql::Text(a1.to_string()), Sql::Integer(ts)]);
+        }
+        // And a2 every 10 s, a minute's worth.
+        for ts in (yesterday.0..yesterday.0 + 60).step_by(10) {
+            s.writer.exec(Db::Metrics, "INSERT INTO ap_stats (mac, ts) VALUES (?1, ?2)", vec![Sql::Text(a2.to_string()), Sql::Integer(ts)]);
+        }
+        crate::model::tests::flushed(&s.writer);
+        assert_eq!(store::tier_for(yesterday.0, yesterday.1, now), 0);
+        let past = |ap| chart_bucket(&s, ap, yesterday.0, yesterday.1, 0);
+        assert_eq!((past(None).await.ok().unwrap(), past(Some(a1)).await.ok().unwrap(), past(Some(a2)).await.ok().unwrap()), (120, 120, 60));
+        assert_eq!(chart_bucket(&s, None, now - 3600, now, 0).await.ok().unwrap(), 60, "now by the intervals in use");
+        // Without samples in it, by the interval in use.
+        assert_eq!(chart_bucket(&s, None, now - 40 * 3600, now - 39 * 3600, 0).await.ok().unwrap(), 60);
+        // Where the interval cannot matter, nothing is read.
+        assert_eq!((chart_bucket(&s, None, now - 6 * 3600, now, 0).await.ok().unwrap(), chart_bucket(&s, None, now - 86400, now, 1).await.ok().unwrap()), (300, 300));
+        // The samples are read through the key, or the time index.
+        let plan = |sql: &str| -> String { s.store.read(Db::Metrics, |c| Ok(c.query_row(&format!("EXPLAIN QUERY PLAN {sql}"), [], |r| r.get(3))?)).unwrap() };
+        assert!(plan("SELECT MIN(ts) FROM ap_stats WHERE mac = 'x' AND ts >= 1 AND ts <= 2 GROUP BY mac").contains("PRIMARY KEY (mac=? AND ts>? AND ts<?)"));
+        assert!(plan("SELECT MIN(ts) FROM ap_stats WHERE ts >= 1 AND ts <= 2 GROUP BY mac").contains("ap_stats_ts"));
     }
 
     #[test]
