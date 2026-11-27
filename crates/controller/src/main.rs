@@ -623,10 +623,12 @@ const INFORMS_IN_FLIGHT: usize = 256;
 const BODIES_IN_FLIGHT: usize = 32;
 
 /// How many of the [`BODIES_IN_FLIGHT`] one sender (an address, or an IPv6 /64: see
-/// `auth::sender`) has read at once: an AP sends one inform at a time, and a few APs
-/// behind one address seldom send theirs in the same moment. So no sender can take every
-/// place from the APs; its next request is answered 503 before its body is read.
-const BODIES_PER_SENDER: usize = 4;
+/// `auth::sender`) has read at once: an AP sends one inform at a time, but a remote
+/// site's APs reach apctl through one address (NAT over a routed link), and a slow link
+/// can have several of their bodies arriving at once. So no sender can take more than
+/// half the places from the other APs; its next request is answered 503 before its body
+/// is read.
+const BODIES_PER_SENDER: usize = 16;
 
 /// Requests turned away at a cap, and how many since the last warning (given at most
 /// once a minute).
@@ -1137,7 +1139,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn one_sender_has_at_most_four_bodies_read_at_once_and_each_within_ten_seconds() {
+    async fn one_sender_has_at_most_sixteen_bodies_read_at_once_and_each_within_ten_seconds() {
         use axum::body::Body;
         use axum::http::{Request, StatusCode};
         use std::net::IpAddr;
@@ -1151,7 +1153,7 @@ mod tests {
             let peer = axum::extract::ConnectInfo(SocketAddr::new(from.parse::<IpAddr>().unwrap(), 4711));
             app.clone().oneshot(Request::post("/inform").extension(peer).body(body).unwrap())
         };
-        // One sender (an IPv6 /64) trickles in four bodies, a chunk a second.
+        // One sender (an IPv6 /64) trickles in sixteen bodies, a chunk a second.
         let mut senders = Vec::new();
         let mut slow = Vec::new();
         for i in 0..BODIES_PER_SENDER {
@@ -1162,14 +1164,14 @@ mod tests {
         }
         let started = tokio::time::Instant::now();
         tokio::time::sleep(Duration::from_secs(1)).await;
-        // Its fifth is answered at once, its body not read, while another sender's inform is read.
+        // Its seventeenth is answered at once, its body not read, while another sender's inform is read.
         let (polled, body) = watched();
         assert_eq!(post("2001:db8::99", body).await.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(!polled.load(Ordering::Relaxed), "its body was not read");
         let (polled, body) = watched();
         assert_eq!(post("192.0.2.1", body).await.unwrap().status(), StatusCode::BAD_REQUEST, "read: it is no packet");
         assert!(polled.load(Ordering::Relaxed));
-        // The four keep trickling: each is cut off ten seconds after it began.
+        // The sixteen keep trickling: each is cut off ten seconds after it began.
         let feed = tokio::spawn(async move {
             loop {
                 for tx in &senders {
@@ -1185,7 +1187,7 @@ mod tests {
         feed.abort();
         // Their places are free again.
         assert_eq!(post("2001:db8::99", Body::from(vec![0u8; 64])).await.unwrap().status(), StatusCode::BAD_REQUEST);
-        assert_eq!(BODIES_PER_SENDER, 4);
+        assert_eq!(BODIES_PER_SENDER, 16);
     }
 
     #[tokio::test]
