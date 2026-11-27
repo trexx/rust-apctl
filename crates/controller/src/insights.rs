@@ -1588,7 +1588,7 @@ mod tests {
                     let snapshot = crate::model::parse(base, &p).unwrap();
                     let mac: inform::Mac = ap.parse().unwrap();
                     for c in &snapshot.clients {
-                        l.put_client(ClientView { sample: c.clone(), connected: true, first_seen: 0, last_seen: base });
+                        l.put_client(ClientView { sample: c.clone(), connected: true, first_seen: 0, last_seen: base, assoc_start: None });
                     }
                     let d = DeviceView {
                         snapshot, online: true, last_seen: base, interval: 10,
