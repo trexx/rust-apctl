@@ -869,6 +869,15 @@ const BATCH: Duration = Duration::from_secs(1);
 /// How often the writer does its maintenance (see `maintenance`).
 const MAINTENANCE: Duration = Duration::from_secs(300);
 
+/// How long after its start the writer does its first maintenance, with the hourly retention.
+const FIRST_MAINTENANCE: Duration = Duration::from_secs(60);
+
+/// When the writer's maintenance is due: [`FIRST_MAINTENANCE`] after its `start` until
+/// one has run, then [`MAINTENANCE`] after the `last` one.
+fn maintenance_due(start: Instant, last: Option<Instant>) -> Instant {
+    last.map_or(start + FIRST_MAINTENANCE, |t| t + MAINTENANCE)
+}
+
 /// The channel to the writer stays unbounded: the engine and the request
 /// handlers must never block on the disk, and the writer drains a second's
 /// worth of writes per commit, far more than the APs produce. Its backlog is
@@ -888,12 +897,12 @@ fn writer_loop(dir: &Path, rx: Receiver<Msg>, health: &Health) -> Result<()> {
     let mut committed = true;
     // When the pending batch's first write came; None while nothing is pending.
     let mut batch_since: Option<Instant> = None;
-    // The first maintenance a minute after start, with the hourly retention (see `maintenance`).
-    let mut last_maintenance = Instant::now().checked_sub(MAINTENANCE - Duration::from_secs(60)).unwrap_or_else(Instant::now);
+    let start = Instant::now();
+    let mut last_maintenance: Option<Instant> = None;
     let mut last_hourly: Option<Instant> = None;
     loop {
         // Until the pending batch is due; with none, until the next maintenance.
-        let wait = batch_since.map_or_else(|| MAINTENANCE.saturating_sub(last_maintenance.elapsed()), |t| BATCH.saturating_sub(t.elapsed()));
+        let wait = batch_since.map_or_else(|| maintenance_due(start, last_maintenance).saturating_duration_since(Instant::now()), |t| BATCH.saturating_sub(t.elapsed()));
         match rx.recv_timeout(wait) {
             Ok(Msg::Flush(ack)) => acks.push(ack),
             Ok(Msg::Write(w)) => {
@@ -917,14 +926,15 @@ fn writer_loop(dir: &Path, rx: Receiver<Msg>, health: &Health) -> Result<()> {
                 committed = true;
             }
         }
-        if last_maintenance.elapsed() >= MAINTENANCE {
+        if Instant::now() >= maintenance_due(start, last_maintenance) {
             committed &= commit(&mut conns, &mut pending, health);
             batch_since = None;
             let hourly = last_hourly.is_none_or(|t| t.elapsed() >= Duration::from_secs(3600));
             maintenance(&mut conns, crate::clock::now_ts(), hourly);
-            last_maintenance = Instant::now();
+            let done = Instant::now();
+            last_maintenance = Some(done);
             if hourly {
-                last_hourly = Some(last_maintenance);
+                last_hourly = Some(done);
             }
         }
     }
@@ -2502,6 +2512,16 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         };
         assert!(seen >= BATCH, "committed {seen:?} after the first write, before the batch was {BATCH:?} old");
+    }
+
+    #[test]
+    fn the_first_maintenance_is_a_minute_after_the_start_then_every_five_minutes() {
+        // Instants a host up for only seconds can give: nothing is taken back from the start.
+        let start = Instant::now();
+        assert_eq!(maintenance_due(start, None), start + Duration::from_secs(60));
+        let first = start + Duration::from_secs(61);
+        assert_eq!(maintenance_due(start, Some(first)), first + Duration::from_secs(300));
+        assert_eq!(maintenance_due(start, Some(first + MAINTENANCE)), first + 2 * MAINTENANCE);
     }
 
     #[test]
