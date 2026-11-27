@@ -131,13 +131,13 @@ impl Groups {
 
 /// What the watcher keeps between ticks.
 #[derive(Default)]
-struct Limits {
+pub(crate) struct Limits {
     sent: HashMap<Mac, Sent>,
     groups: Groups,
 }
 
 /// The commands due now, as (AP, command); updates what was sent.
-fn due(live: &Live, l: &mut Limits) -> Vec<(Mac, Value)> {
+pub(crate) fn due(live: &Live, l: &mut Limits) -> Vec<(Mac, Value)> {
     let Some(state) = &live.state else { return Vec::new() };
     l.groups.refresh(state);
     // The usual case: no client has a group of its own, and none was ever limited.

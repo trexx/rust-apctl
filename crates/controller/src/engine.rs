@@ -886,11 +886,17 @@ impl Engine {
 
     /// Updates the clients a full inform lists in the live view, under its
     /// lock; returns each with the view it replaced (none for a new one), for
-    /// `client_rows` once the lock is released.
+    /// `client_rows` once the lock is released. A listing older than the live
+    /// view's (see `stale_listing`) is left out: the live view, the clients'
+    /// rows and the speed limits keep the AP the client is on; its sample is
+    /// still stored with the AP's metrics.
     fn update_clients(&mut self, live: &mut Live, ts: Ts, clients: &[Arc<ClientSample>]) -> Vec<(Arc<ClientSample>, Option<ClientView>)> {
         use std::collections::btree_map::Entry;
         let mut updated = Vec::with_capacity(clients.len());
         for c in clients {
+            if live.clients.get(&c.mac).is_some_and(|v| stale_listing(v, c, ts)) {
+                continue;
+            }
             live.connected.insert(c.mac);
             let view = ClientView { sample: c.clone(), connected: true, first_seen: ts, last_seen: ts };
             let old = match live.clients.entry(c.mac) {
@@ -2093,6 +2099,24 @@ fn device_view(ts: Ts, snap: Snapshot, prev: Option<DeviceView>) -> (DeviceView,
     }
 }
 
+/// How far apart two APs' times for the start of a client's association may be
+/// and still be taken for one start: each is the time an inform was handled less
+/// the client's uptime in it, so a queue before the engine moves it a little.
+const ASSOC_SLACK_SECS: Ts = 10;
+
+/// Whether `c`, listed at `ts` by another AP than the one of the live view's `v`,
+/// is an association older than `v`'s: it started over [`ASSOC_SLACK_SECS`]
+/// before. A client is associated with one AP at a time, so an AP that still
+/// lists it after it went to another (until it times the client out) lists the
+/// older one. Without both uptimes (as a view restored from the database), none
+/// is. A disconnected view is compared too: the older listing of an AP that has
+/// not let go of the client does not bring it back after its newer AP stopped
+/// listing it; a new association does.
+fn stale_listing(v: &ClientView, c: &ClientSample, ts: Ts) -> bool {
+    let start = |at: Ts, s: &ClientSample| s.uptime.map(|u| at - u);
+    v.sample.ap_mac != c.ap_mac && matches!((start(v.last_seen, &v.sample), start(ts, c)), (Some(live), Some(listed)) if listed < live - ASSOC_SLACK_SECS)
+}
+
 /// `new`: never seen before (not even in an earlier run).
 fn connected_event(ts: Ts, c: &ClientSample, new: bool) -> Event {
     Event::client_on(ts, EventKind::ClientConnected, c.ap_mac, c.mac, json!({ "essid": c.essid, "radio": c.radio, "channel": c.channel, "signal": c.signal, "new": new }))
@@ -2386,6 +2410,67 @@ mod tests {
         h.engine.handle(Input::Tick(20 + CLIENT_GRACE_SECS + 1));
         assert_eq!(events(&mut h), vec![("client_disconnected", Some(C1.into()))]);
         assert!(!h.live.read().unwrap().clients[&C1.parse().unwrap()].connected);
+    }
+
+    #[test]
+    fn of_two_aps_listing_a_client_the_one_with_the_newer_association_has_it() {
+        let mut h = harness();
+        h.live.write().unwrap().state = Some(Arc::new(json!({
+            "usergroup": [{ "_id": "slow", "name": "Slow", "qos_rate_max_down": 2000, "qos_rate_max_up": 500 }],
+            "wlanconf": [{ "name": "Home" }],
+            "clients": [{ "mac": C1, "usergroup_id": "slow" }],
+        })));
+        // The client as an AP lists it: associated `uptime` seconds before `ts`; none listed when None.
+        let feed = |h: &mut Harness, ts: Ts, ap: &str, uptime: Option<Ts>| {
+            let sta: Vec<Value> = uptime.into_iter().map(|u| json!({ "mac": C1, "signal": -60, "uptime": u })).collect();
+            let vap = json!({ "bssid": format!("{ap}-b"), "essid": "Home", "radio": "na", "channel": 36, "usage": "user", "sta_table": sta });
+            h.engine.handle(Input::Inform { ts, payload: json!({ "mac": ap, "uptime": 1000 + ts, "vap_table": [vap] }) });
+        };
+        let mut limits = crate::ratelimit::Limits::default();
+        let mut rate_updates = |h: &Harness| -> Vec<Mac> { crate::ratelimit::due(&h.live.read().unwrap(), &mut limits).into_iter().map(|(ap, _)| ap).collect() };
+        let on = |h: &Harness| h.live.read().unwrap().clients[&C1.parse().unwrap()].sample.ap_mac.to_string();
+        let row = |h: &Harness| -> (String, i64) {
+            flushed(&h.writer);
+            h.store.read(Db::Config, |c| Ok(c.query_row("SELECT ap_mac, connected FROM clients WHERE mac = ?1", [C1], |r| Ok((r.get(0)?, r.get(1)?)))?)).unwrap()
+        };
+        // AP1 has kept listing the client since it went to AP2 at 2: AP2 has it from its first listing on.
+        feed(&mut h, 0, AP1, Some(500));
+        feed(&mut h, 5, AP2, Some(3));
+        let mut sent = rate_updates(&h);
+        for ts in (10..100).step_by(10) {
+            feed(&mut h, ts, AP1, Some(500 + ts));
+            sent.extend(rate_updates(&h));
+            feed(&mut h, ts + 5, AP2, Some(ts + 3));
+            sent.extend(rate_updates(&h));
+        }
+        assert_eq!(events(&mut h), [("ap_seen", None), ("client_connected", Some(C1.into())), ("ap_seen", None), ("client_roamed", Some(C1.into()))]);
+        assert_eq!((on(&h), row(&h), sent), (AP2.to_string(), (AP2.to_string(), 1), vec![AP2.parse().unwrap()]));
+        // AP1's listings are still stored with its metrics.
+        let stats: i64 = h.store.read(Db::Metrics, |c| Ok(c.query_row("SELECT COUNT(*) FROM client_stats WHERE mac = ?1 AND ap_mac = ?2", [C1, AP1], |r| r.get(0))?)).unwrap();
+        assert_eq!(stats, 10);
+        // A new association on AP1 is a roam back, however long AP2 still lists the old one.
+        feed(&mut h, 100, AP1, Some(2));
+        sent = rate_updates(&h);
+        for ts in (105..150).step_by(10) {
+            feed(&mut h, ts, AP2, Some(ts - 2));
+            sent.extend(rate_updates(&h));
+            feed(&mut h, ts + 5, AP1, Some(ts + 3 - 98));
+            sent.extend(rate_updates(&h));
+        }
+        assert_eq!(events(&mut h), [("client_roamed", Some(C1.into()))]);
+        assert_eq!((on(&h), row(&h), sent), (AP1.to_string(), (AP1.to_string(), 1), vec![AP1.parse().unwrap()]));
+        // AP1 no longer lists it: gone after the grace, though AP2 still lists the old association, which brings it back no more.
+        for ts in (155..155 + CLIENT_GRACE_SECS + 20).step_by(10) {
+            feed(&mut h, ts, AP2, Some(ts - 2));
+            feed(&mut h, ts + 5, AP1, None);
+            h.engine.handle(Input::Tick(ts + 6));
+        }
+        assert_eq!(events(&mut h), [("client_disconnected", Some(C1.into()))]);
+        assert_eq!(row(&h), (AP1.to_string(), 0));
+        // A new association on AP2 brings it back there.
+        feed(&mut h, 300, AP2, Some(1));
+        assert_eq!(events(&mut h), [("client_connected", Some(C1.into()))]);
+        assert_eq!(on(&h), AP2);
     }
 
     #[test]
