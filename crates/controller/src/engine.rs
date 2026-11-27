@@ -1713,7 +1713,8 @@ impl Engine {
     /// whole seconds. (An input gap longer than the jump would blur the two; the engine
     /// handles one every tick.) The clients' views, and the upgrade's deadline but for the
     /// one its command sets, are set only by the engine, which reads the clocks before each
-    /// input: all of those predate the jump.
+    /// input: all of those predate the jump. The reading is noted in `Adoption::jump_handled`,
+    /// which the forget loop waits for after it finds a jump itself.
     fn clock_jumped(&mut self, now: Ts, by: Ts, before: Ts) {
         tracing::warn!("the clock jumped {by}s ahead (suspended, or set): the APs' and the clients' silence is counted from now");
         self.resumed = now;
@@ -1723,6 +1724,7 @@ impl Engine {
             j.expires.iter_mut().for_each(|e| *e += by);
         }
         let a = &mut live.adoption;
+        a.jump_handled = before + by;
         a.forgetting.values_mut().filter(|t| earlier(**t)).for_each(|t| *t += by);
         a.pending.values_mut().filter(|p| earlier(p.last_seen)).for_each(|p| p.last_seen += by);
         live.clients.values_mut().filter_map(|c| c.assoc_start.as_mut()).for_each(|t| *t += by);
@@ -2885,6 +2887,48 @@ mod tests {
         let at = |wall: Ts| crate::clock::Reading { wall, at: std::time::Instant::now() };
         assert_eq!(overdue(&mut live, at(605 + FORGET_TIMEOUT)), [ap1]);
         assert_eq!(overdue(&mut live, at(jumped - 2 + FORGET_TIMEOUT)), [ap2], "the one pressed after it times out after FORGET_TIMEOUT");
+    }
+
+    #[test]
+    fn the_forget_loop_judges_nothing_after_a_jump_until_the_engine_has_handled_it() {
+        use crate::adopt::{FORGET_TIMEOUT, Rounds, note_pending, overdue};
+        use crate::clock::Reading;
+        let mut h = harness();
+        let clocks = Clocks::on(&mut h.engine, 5);
+        let ap1: Mac = AP1.parse().unwrap();
+        h.engine.handle(Input::Tick(5));
+        {
+            let mut live = h.live.write().unwrap();
+            live.adoption.forgetting.insert(ap1, 5);
+            note_pending(&mut live, json!({ "mac": "02:00:00:00:00:07", "model": "U6M" }), false, 5, "192.0.2.1".parse().unwrap());
+        }
+        // The loop's own clocks: the wall clock as the engine's, the monotonic one from its start.
+        let base = std::time::Instant::now();
+        let at = |wall: Ts, mono: u64| Reading { wall, at: base + std::time::Duration::from_secs(mono) };
+        let mut rounds = Rounds::new(at(5, 0));
+        let round = |h: &Harness, rounds: &mut Rounds, read: Reading| {
+            let mut live = h.live.write().unwrap();
+            let handled = live.adoption.jump_handled;
+            rounds.judge(read, handled).then(|| overdue(&mut live, read))
+        };
+        assert_eq!(round(&h, &mut rounds, at(15, 10)), Some(vec![]));
+        // Fifteen minutes skipped 12 s in; the engine is busy for 30 s after it.
+        for mono in [20, 30, 40] {
+            assert_eq!(round(&h, &mut rounds, at(mono as Ts + 905, mono)), None, "at {mono}: nothing judged");
+        }
+        {
+            let live = h.live.read().unwrap();
+            assert_eq!((live.adoption.forgetting.len(), live.adoption.pending.len()), (1, 1), "no forget finished without the reset, no pending AP dropped");
+        }
+        clocks.set(947, 42);
+        h.engine.handle(Input::Tick(947));
+        assert_eq!(h.live.read().unwrap().adoption.forgetting[&ap1], 905);
+        assert_eq!(round(&h, &mut rounds, at(955, 50)), Some(vec![]), "judged again, on the times given back");
+        assert_eq!(h.live.read().unwrap().adoption.pending.len(), 1);
+        // Expiry as usual from there.
+        assert_eq!(round(&h, &mut rounds, at(905 + FORGET_TIMEOUT, (FORGET_TIMEOUT + 5) as u64)), Some(vec![ap1]));
+        round(&h, &mut rounds, at(905 + 600, 605));
+        assert!(h.live.read().unwrap().adoption.pending.is_empty(), "the pending AP goes quiet 600 s after its last inform");
     }
 
     #[test]

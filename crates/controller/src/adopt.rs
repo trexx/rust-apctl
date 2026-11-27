@@ -105,6 +105,10 @@ pub struct Adoption {
     pub forgetting: HashMap<Mac, Ts>,
     /// APs whose adoption's record edit is under way (see [`Claim`]).
     pub starting: HashSet<Mac>,
+    /// The wall clock's reading at which the engine last gave the forgets and the pending
+    /// APs the time a jump of it skipped (`Engine::clock_jumped`); 0 if it never did. The
+    /// forget loop waits for it after a jump (see [`Rounds`]).
+    pub jump_handled: Ts,
 }
 
 /// An adoption's record edit under way: while it is held, another adoption
@@ -432,21 +436,57 @@ pub fn spawn(s: AppState) {
         return;
     }
     tokio::spawn(async move {
-        let mut last = clock::Reading::now();
+        let mut rounds = Rounds::new(clock::Reading::now());
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(10)).await;
             let read = clock::Reading::now();
-            // The wall clock jumped ahead: the engine gives the forgets and the pending APs
-            // the time back at its next input (see `Engine::clock_jumped`), within a tick.
-            if clock::jump(std::mem::replace(&mut last, read), read).is_some() {
-                continue;
-            }
-            let overdue = overdue(&mut s.live.write().unwrap(), read);
+            let overdue = {
+                let mut live = s.live.write().unwrap();
+                if rounds.judge(read, live.adoption.jump_handled) { overdue(&mut live, read) } else { Vec::new() }
+            };
             for mac in overdue {
                 complete_forget(&s.engine, &s.live, mac, false).await;
             }
         }
     });
+}
+
+/// How long the forget loop waits, after a jump of the wall clock, for the engine to
+/// handle it before it judges by the times as they are.
+const JUMP_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The forget loop's rounds. After a jump of the wall clock that a round finds
+/// ([`clock::jump`]), the forgets and the pending APs are not judged until the engine
+/// has given them the time back (`Engine::clock_jumped`, which it does at its next input,
+/// within a tick or as long as it is busy): until [`Adoption::jump_handled`] is later
+/// than the latest the clock can have read before this jump. After [`JUMP_WAIT`] the
+/// loop judges anyway, and says so.
+pub(crate) struct Rounds {
+    last: clock::Reading,
+    /// The jump waited for: the latest the wall clock read before it, and when it was found.
+    waiting: Option<(Ts, std::time::Instant)>,
+}
+
+impl Rounds {
+    pub(crate) fn new(read: clock::Reading) -> Self {
+        Rounds { last: read, waiting: None }
+    }
+
+    /// Whether the round at `read` judges, with `handled` the engine's [`Adoption::jump_handled`].
+    pub(crate) fn judge(&mut self, read: clock::Reading, handled: Ts) -> bool {
+        if let Some(by) = clock::jump(std::mem::replace(&mut self.last, read), read) {
+            self.waiting = Some((read.wall - by, read.at));
+        }
+        let Some((before, found)) = self.waiting else { return true };
+        // A second for the rounding of the readings to whole seconds, as the engine's.
+        if handled > before + 1 {
+            self.waiting = None;
+        } else if read.at.saturating_duration_since(found) >= JUMP_WAIT {
+            tracing::warn!("the engine has not handled the clock's jump in {} s: the forgets and the pending APs are judged by their times as they are", JUMP_WAIT.as_secs());
+            self.waiting = None;
+        }
+        self.waiting.is_none()
+    }
 }
 
 /// Drops the adoptions and pending APs timed out at `now` (see [`expire`]), and takes the
@@ -974,5 +1014,19 @@ mod tests {
         assert!(note_pending(&mut live, ap(MAX_PENDING), false, 5000, SRC));
         assert_eq!(live.adoption.pending.len(), MAX_PENDING);
         assert!(!live.adoption.pending.contains_key(&"02:00:00:00:00:00".parse().unwrap()));
+    }
+
+    #[test]
+    fn the_forget_loop_waits_for_the_engine_after_a_jump_at_most_two_minutes() {
+        let base = std::time::Instant::now();
+        let at = |wall: Ts, mono: u64| clock::Reading { wall, at: base + std::time::Duration::from_secs(mono) };
+        let mut rounds = Rounds::new(at(0, 0));
+        assert!(rounds.judge(at(10, 10), 0));
+        // Fifteen minutes skipped; the engine never handles it (or handled only an earlier one).
+        for mono in [20, 30, 120] {
+            assert!(!rounds.judge(at(mono as Ts + 900, mono), 5), "at {mono}");
+        }
+        assert!(rounds.judge(at(1040, 140), 5), "two minutes after it was found");
+        assert!(rounds.judge(at(1050, 150), 5), "and on, without waiting again");
     }
 }
