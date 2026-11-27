@@ -743,13 +743,24 @@ const freshFor = (s: TimeSpan) => (settled(s) ? { staleTime: Infinity } : {});
 const onlySpanDiffers = (a: QueryKey, b: QueryKey) => hashKey([a[0], ...a.slice(2)]) === hashKey([b[0], ...b.slice(2)]);
 
 /**
- * A query over a time span, keyed `family(span, ...choices)`: refreshes while the span is live, and keeps the old data on screen
- * (`isPlaceholderData`) while another span loads. Another choice (a band, an AP) shows as loading instead, unless `keepAcrossChoices`,
- * for a caller that dims the old data while it shows it. It refreshes every minute, and every 5 minutes where an answer changes only
- * that often: a view of the metric tables (`metrics`) over a window longer than 6 h, which it reads from the roll-ups, written every
- * 5 minutes; and any view over a window longer than 8 days, whose read of the hourly tier the server reuses for 5 minutes, unless the
- * view is `unmemoised` (it reads rows that change at any time). A view that also shows the present (`present`: who is connected now,
- * the settings) keeps refreshing on a settled window, every 5 minutes, for its present parts alone, and goes stale there as on any
+ * How often a `useSpanQuery` view refreshes (ms; false: not at all). Every minute, and every 5 minutes where an answer changes only that
+ * often: a view of the metric tables (`metrics`) over a window longer than 6 h, which it reads from the roll-ups, written every 5 minutes;
+ * and any view over a window longer than 8 days, whose read of the hourly tier the server reuses for 5 minutes, unless the view is
+ * `unmemoised` (it reads rows that change at any time). A settled window is not refreshed, except a view that also shows the present
+ * (`present`: who is connected now, the settings), every 5 minutes for its present parts alone; on a live window such a view refreshes
+ * every minute, so its present parts are never older than that.
+ */
+function spanPoll(span: TimeSpan, opts: { metrics?: boolean; present?: boolean; unmemoised?: boolean }): number | false {
+  if (settled(span)) return opts.present ? 300_000 : false;
+  if (opts.present) return 60_000;
+  const len = spanLength(span);
+  return (opts.metrics && len > 6 * 3600) || (!opts.unmemoised && len > 8 * 86400) ? 300_000 : 60_000;
+}
+
+/**
+ * A query over a time span, keyed `family(span, ...choices)`: refreshes while the span is live, as `spanPoll` says, and keeps the old
+ * data on screen (`isPlaceholderData`) while another span loads. Another choice (a band, an AP) shows as loading instead, unless
+ * `keepAcrossChoices`, for a caller that dims the old data while it shows it. A `present` view goes stale on a settled window as on any
  * other. `C`: the family's choices, after the span.
  */
 function useSpanQuery<T, C extends unknown[] = []>(
@@ -761,12 +772,10 @@ function useSpanQuery<T, C extends unknown[] = []>(
   opts: { keepAcrossChoices?: boolean; metrics?: boolean; present?: boolean; unmemoised?: boolean; structuralSharing?: (prev: unknown, next: unknown) => unknown } = {},
 ) {
   const key = family(span, ...choices);
-  const len = spanLength(span);
-  const poll = (opts.metrics && len > 6 * 3600) || (!opts.unmemoised && len > 8 * 86400) ? 300_000 : 60_000;
   return useQuery<T>({
     queryKey: key,
     queryFn: getting<T>(`${path}${qs({ ...spanParams(span), ...extra })}`),
-    refetchInterval: () => (opts.present && settled(span) ? 300_000 : refreshFor(span, poll)),
+    refetchInterval: () => spanPoll(span, opts),
     ...(opts.present ? {} : freshFor(span)),
     placeholderData: (prev, prevQuery) => (prevQuery && (opts.keepAcrossChoices || onlySpanDiffers(prevQuery.queryKey, key)) ? prev : undefined),
     ...(opts.structuralSharing && { structuralSharing: opts.structuralSharing }),
@@ -1085,7 +1094,9 @@ export const resumeFirmware = () => send<{ resumed: boolean }>("POST", "/api/fir
 export const useMulticast = (span: TimeSpan, mac?: Mac) => useSpanQuery<SiteMulticast, [Mac | undefined]>(keys.multicast, span, [mac], "/api/site/multicast", { mac }, { metrics: true, present: true });
 
 // The RF views cover the last `range` seconds.
-export const useRadios = (range: number) => useSpanQuery<RadioOverview[]>(keys.rfRadios, { last: range }, [], "/api/rf/radios", {}, { metrics: true });
+/** Each radio's channel, power, clients, noise floor and whether its AP is online come from the live view, with averages over the window
+ *  from `radio_stats` and the SSIDs' counters: not a `metrics` view, so its live fields refresh every minute over a day's window. */
+export const useRadios = (range: number) => useSpanQuery<RadioOverview[]>(keys.rfRadios, { last: range }, [], "/api/rf/radios");
 
 export const useNeighbors = (range: number, band: string) =>
   useSpanQuery<{ neighbors: Neighbor[] }, [string]>(keys.rfNeighbors, { last: range }, [band], "/api/rf/neighbors", { band: bandParam(band), neighbors_only: "true" }, { unmemoised: true });
@@ -1854,7 +1865,7 @@ export interface DeviceSettings {
   led_override_color_brightness: number | null;
   outdoor_mode_override: "default" | "on" | "off" | null;
   bandsteering_mode: "off" | "equal" | "prefer_5g" | null;
-  /** As the AP is given it (unset is on, but off on the models without it). */
+  /** As the AP is given it while the site's advanced features are on (unset is on, but off on four models); with them off it is sent off. */
   atf_enabled: boolean;
   green_ap_enabled: boolean | null;
   resetbtn_enabled: "on" | "off" | null;

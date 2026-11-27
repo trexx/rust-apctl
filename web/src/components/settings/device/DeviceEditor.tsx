@@ -203,7 +203,15 @@ export function DeviceEditor({
       {(has("airtime_fairness") || has("green_ap")) && (
         <Row label="Radio features">
           {has("airtime_fairness") && (
-            <Toggle {...bind("atf_enabled")} label="Airtime fairness" />
+            <>
+              <Toggle {...bind("atf_enabled")} label="Airtime fairness" />
+              {!d.advanced_features && form.atf_enabled && (
+                <div className="form-warn">
+                  The site's advanced features are off, so the AP is sent
+                  airtime fairness off.
+                </div>
+              )}
+            </>
           )}
           {has("green_ap") && (
             <Toggle

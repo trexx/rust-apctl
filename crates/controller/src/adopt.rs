@@ -424,25 +424,33 @@ pub fn spawn(s: AppState) {
         return;
     }
     tokio::spawn(async move {
+        let mut last = clock::Reading::now();
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-            let now = clock::now_ts();
-            // Taken out of `forgetting` here, so an inform arriving meanwhile
-            // doesn't finish the same forget a second time.
-            let overdue: Vec<Mac> = {
-                let mut live = s.live.write().unwrap();
-                expire(&mut live, now);
-                let overdue: Vec<Mac> = live.adoption.forgetting.iter().filter(|(_, t)| now - **t >= FORGET_TIMEOUT).map(|(m, _)| *m).collect();
-                for m in &overdue {
-                    live.adoption.forgetting.remove(m);
-                }
-                overdue
-            };
+            let read = clock::Reading::now();
+            // The wall clock jumped ahead: the engine gives the forgets and adoptions the
+            // time back at its next input (see `Engine::clock_jumped`), within a tick.
+            if clock::jump(std::mem::replace(&mut last, read), read).is_some() {
+                continue;
+            }
+            let overdue = overdue(&mut s.live.write().unwrap(), read.wall);
             for mac in overdue {
                 complete_forget(&s.engine, &s.live, mac, false).await;
             }
         }
     });
+}
+
+/// Drops the adoptions and pending APs timed out at `now` (see [`expire`]), and takes the
+/// forgets overdue out of `forgetting`, so an inform arriving meanwhile doesn't finish the
+/// same forget a second time: each is to be finished without the reset.
+pub(crate) fn overdue(live: &mut Live, now: Ts) -> Vec<Mac> {
+    expire(live, now);
+    let overdue: Vec<Mac> = live.adoption.forgetting.iter().filter(|(_, t)| now - **t >= FORGET_TIMEOUT).map(|(m, _)| *m).collect();
+    for m in &overdue {
+        live.adoption.forgetting.remove(m);
+    }
+    overdue
 }
 
 /// Finishes a forget accepted for an AP that was online, taken out of `forgetting`:
