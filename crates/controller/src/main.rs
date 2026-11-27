@@ -589,7 +589,7 @@ async fn start_active(state: Arc<active::Active>, live: &SharedLive, inform_host
     if let Err(e) = stun::serve(stun_listen, advertised, live).await {
         tracing::warn!("STUN not available on {stun_listen}: {e}");
     }
-    let inform_app = inform_router(state, INFORM_TIMEOUT, INFORMS_IN_FLIGHT);
+    let inform_app = inform_router(state, INFORM_TIMEOUT, BODIES_IN_FLIGHT, INFORMS_IN_FLIGHT);
     tracing::warn!("ACTIVE MODE: answering AP informs on http://{inform_listen}/inform and pushing config");
     tokio::spawn(async move {
         if let Err(e) = axum::serve(inform_socket.tap_io(keep_alive), inform_app.into_make_service_with_connect_info::<SocketAddr>()).await {
@@ -614,27 +614,37 @@ const INFORM_BODY_MAX: usize = 2 << 20;
 /// again at its next interval.
 const INFORMS_IN_FLIGHT: usize = 256;
 
-/// The informs being handled, up to a cap (see [`INFORMS_IN_FLIGHT`]), and how many
-/// were turned away since the last warning (given at most once a minute).
+/// How many inform bodies are read at once (see [`inform_router`]): an AP's arrives
+/// in a moment, so only senders that trickle theirs in fill it. What the port buffers
+/// is then at most this many bodies of [`INFORM_BODY_MAX`] being read, besides those
+/// of the informs being handled. The next request is answered 503 before its body is
+/// read.
+const BODIES_IN_FLIGHT: usize = 32;
+
+/// The requests in one phase (bodies being read, informs being handled), up to a cap
+/// (see [`BODIES_IN_FLIGHT`], [`INFORMS_IN_FLIGHT`]), and how many were turned away
+/// since the last warning (given at most once a minute).
 struct InFlight {
     permits: Arc<tokio::sync::Semaphore>,
     cap: usize,
+    /// What the warning says the cap holds, after its number.
+    what: &'static str,
     refused: std::sync::Mutex<(u64, Option<std::time::Instant>)>,
 }
 
 impl InFlight {
-    fn new(cap: usize) -> InFlight {
-        InFlight { permits: Arc::new(tokio::sync::Semaphore::new(cap)), cap, refused: Default::default() }
+    fn new(cap: usize, what: &'static str) -> InFlight {
+        InFlight { permits: Arc::new(tokio::sync::Semaphore::new(cap)), cap, what, refused: Default::default() }
     }
 
-    /// A permit for one more inform; None, counted and warned of, when the cap is reached.
+    /// A permit for one more request; None, counted and warned of, when the cap is reached.
     fn enter(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
         let permit = self.permits.clone().try_acquire_owned().ok();
         if permit.is_none() {
             let (refused, warned) = &mut *self.refused.lock().unwrap();
             *refused += 1;
             if warned.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
-                tracing::warn!("{} informs are being handled already (is the engine stuck?): turned {refused} away", self.cap);
+                tracing::warn!("{} {}: turned {refused} away", self.cap, self.what);
                 (*refused, *warned) = (0, Some(std::time::Instant::now()));
             }
         }
@@ -649,20 +659,24 @@ impl InFlight {
 /// inform is handled to its end in a task of its own, however long it waits (on the
 /// engine, say) and whatever becomes of the connection: once it is opened it may
 /// change state (an adoption completed, a forget begun) that the engine has to hear of.
-/// At most `in_flight` are ([`INFORMS_IN_FLIGHT`]): one past them is answered 503
-/// before it is looked at.
-fn inform_router(state: Arc<active::Active>, timeout: Duration, in_flight: usize) -> axum::Router {
+/// At most `bodies` are read at once ([`BODIES_IN_FLIGHT`]) and `in_flight` handled
+/// ([`INFORMS_IN_FLIGHT`]): one past either is answered 503 at once, past the first
+/// before its body is read, past the second before it is looked at.
+fn inform_router(state: Arc<active::Active>, timeout: Duration, bodies: usize, in_flight: usize) -> axum::Router {
     use axum::extract::{ConnectInfo, FromRequest, Request, State};
     use axum::response::IntoResponse;
-    let in_flight = Arc::new(InFlight::new(in_flight));
+    let reading = Arc::new(InFlight::new(bodies, "inform bodies are being read already (senders that trickle them in?)"));
+    let in_flight = Arc::new(InFlight::new(in_flight, "informs are being handled already (is the engine stuck?)"));
     let handler = move |State(active): State<Arc<active::Active>>, peer: ConnectInfo<SocketAddr>, headers: axum::http::HeaderMap, request: Request| {
-        let in_flight = in_flight.clone();
+        let (reading, in_flight) = (reading.clone(), in_flight.clone());
         async move {
+            let Some(read) = reading.enter() else { return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response() };
             let body = match tokio::time::timeout(timeout, axum::body::Bytes::from_request(request, &())).await {
                 Ok(Ok(body)) => body,
                 Ok(Err(refused)) => return refused.into_response(),
                 Err(_) => return axum::http::StatusCode::REQUEST_TIMEOUT.into_response(),
             };
+            drop(read);
             let Some(permit) = in_flight.enter() else { return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response() };
             let handled = async move {
                 let response = active::inform(State(active), peer, headers, body).await;
@@ -931,7 +945,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         tx.send(Input::Tick(0)).await.unwrap();
         let state = Arc::new(active::Active::new(&store, writer, Default::default(), Arc::new(keys), tx, apcfg::Controller::default(), Default::default()).unwrap());
-        let app = inform_router(state.clone(), INFORM_TIMEOUT, INFORMS_IN_FLIGHT);
+        let app = inform_router(state.clone(), INFORM_TIMEOUT, BODIES_IN_FLIGHT, INFORMS_IN_FLIGHT);
         let peer = axum::extract::ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 4711)));
         let post = |body: Body| app.clone().oneshot(Request::post("/inform").extension(peer).body(body).unwrap());
         // In whole and in time, an inform gets the handler's answer (this one is no packet).
@@ -973,7 +987,7 @@ mod tests {
         let gone: inform::Mac = GONE.parse().unwrap();
         live.write().unwrap().adoption.forgetting.insert(gone, 0);
         let state = Arc::new(active::Active::new(&store, writer, live.clone(), Arc::new(keys), tx, apcfg::Controller::default(), Default::default()).unwrap());
-        let app = inform_router(state, INFORM_TIMEOUT, 1);
+        let app = inform_router(state, INFORM_TIMEOUT, BODIES_IN_FLIGHT, 1);
         let peer = axum::extract::ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 4711)));
         let post = |body: Vec<u8>| app.clone().oneshot(Request::post("/inform").extension(peer).body(Body::from(body)).unwrap());
         let packet = |ap: &str, uptime: i64| {
@@ -996,6 +1010,47 @@ mod tests {
         assert_eq!(post(packet(GONE, 230)).await.unwrap().status(), StatusCode::OK);
         assert!(live.read().unwrap().adoption.forgetting.is_empty());
         engine.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn past_the_bodies_being_read_a_request_is_turned_away_before_its_body_is_read() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tower::ServiceExt;
+        let dir = model::tests::TestDir::new("inform-bodies");
+        let (store, writer) = store::Store::open(&dir).unwrap();
+        let (tx, _rx) = mpsc::channel(1);
+        let state = Arc::new(active::Active::new(&store, writer, Default::default(), Arc::new(KeyStore::default()), tx, apcfg::Controller::default(), Default::default()).unwrap());
+        let app = inform_router(state, INFORM_TIMEOUT, BODIES_IN_FLIGHT, INFORMS_IN_FLIGHT);
+        let peer = axum::extract::ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 4711)));
+        let post = |body: Body| app.clone().oneshot(Request::post("/inform").extension(peer).body(body).unwrap());
+        // Bodies that trickle in: each ends when its sender is dropped.
+        let mut senders = Vec::new();
+        let mut slow = Vec::new();
+        for _ in 0..BODIES_IN_FLIGHT {
+            let (tx, rx) = mpsc::channel::<Result<Vec<u8>, std::io::Error>>(1);
+            let body = futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|chunk| (chunk, rx)) });
+            tx.send(Ok(vec![0u8; 64])).await.unwrap();
+            senders.push(tx);
+            slow.push(tokio::spawn(post(Body::from_stream(body))));
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(slow.iter().all(|r| !r.is_finished()));
+        // The next is answered at once, its body not read.
+        let polled = Arc::new(AtomicBool::new(false));
+        let flag = polled.clone();
+        let body = futures_util::stream::once(async move {
+            flag.store(true, Ordering::Relaxed);
+            Ok::<_, std::io::Error>(vec![0u8; 64])
+        });
+        assert_eq!(post(Body::from_stream(body)).await.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!polled.load(Ordering::Relaxed), "its body was not read");
+        // One body is in (and is no packet): its place goes to the next, whose body is read.
+        drop(senders.remove(0));
+        assert_eq!(slow.remove(0).await.unwrap().unwrap().status(), StatusCode::BAD_REQUEST);
+        assert_eq!(post(Body::from(vec![0u8; 64])).await.unwrap().status(), StatusCode::BAD_REQUEST);
+        assert_eq!(BODIES_IN_FLIGHT, 32);
     }
 
     #[tokio::test]

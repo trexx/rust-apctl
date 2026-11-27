@@ -1,7 +1,7 @@
 //! Local time for schedules set in the site's time zone (e.g. the nightly
 //! channel optimisation at 05:00). The image has no zoneinfo, so the zone's
 //! POSIX rule (`apcfg::tz`, the same table the APs get) is evaluated here.
-//! Also the wall clock, and how a jump of it is told ([`jump`]).
+//! Also the wall clock, and how a jump of it either way is told ([`jump`]).
 
 use crate::model::Ts;
 
@@ -25,18 +25,41 @@ impl Reading {
     }
 }
 
-/// A forward jump of the wall clock over this many seconds is one (see [`jump`]): well
+/// A jump of the wall clock over this many seconds, either way, is one (see [`jump`]): well
 /// over the rounding of two readings to whole seconds, under the shortest silence that counts.
 pub const JUMP_SECS: Ts = 30;
 
-/// How far the wall clock jumped ahead between two readings: the time it moved less the
-/// time the monotonic clock measured (the host was suspended, or the clock stepped). None
-/// within [`JUMP_SECS`], so a late reading, a stalled task or queue, or a change in what a
-/// reader keeps beside the wall clock (a capture's lag) is never one; nor is a step back.
-pub fn jump(last: Reading, now: Reading) -> Option<Ts> {
+/// A jump of the wall clock between two readings (see [`jump`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Jump {
+    /// Seconds: ahead if positive (the host was suspended, or the clock set ahead), back if negative.
+    pub by: Ts,
+    /// The wall time of the reading that found it.
+    pub wall: Ts,
+    /// The seconds the monotonic clock measured since the reading before.
+    measured: Ts,
+}
+
+impl Jump {
+    /// Whether the wall clock can have read `t` only before the jump. Since it, the clock read
+    /// from `wall − measured` to `wall`, one second more either side for the rounding of the
+    /// readings to whole seconds; any other time was read before it. (A gap between the two
+    /// readings longer than the jump would blur the two: those who read the clocks do it far
+    /// more often.)
+    pub fn before(&self, t: Ts) -> bool {
+        t < self.wall - self.measured - 1 || t > self.wall + 1
+    }
+}
+
+/// How far the wall clock jumped between two readings: the time it moved less the time
+/// the monotonic clock measured (ahead: the host was suspended, or the clock stepped;
+/// back: the clock was set back). None within [`JUMP_SECS`] either way, so a late reading,
+/// a stalled task or queue, or a change in what a reader keeps beside the wall clock (a
+/// capture's lag) is never one.
+pub fn jump(last: Reading, now: Reading) -> Option<Jump> {
     let measured = Ts::try_from(now.at.saturating_duration_since(last.at).as_secs()).unwrap_or(Ts::MAX);
     let by = now.wall.saturating_sub(last.wall).saturating_sub(measured);
-    (by > JUMP_SECS).then_some(by)
+    (!(-JUMP_SECS..=JUMP_SECS).contains(&by)).then_some(Jump { by, wall: now.wall, measured })
 }
 
 /// Civil date (year, month, day) of a day number.
@@ -157,11 +180,19 @@ mod tests {
     fn a_jump_is_the_wall_clock_moving_further_than_the_monotonic_clock_measured() {
         let base = std::time::Instant::now();
         let at = |wall, mono| Reading { wall, at: base + std::time::Duration::from_secs(mono) };
-        assert_eq!(jump(at(1000, 0), at(1601, 1)), Some(600), "stepped ten minutes in a second");
-        assert_eq!(jump(at(1000, 0), at(1065, 65)), None, "a reading 65 s late");
-        assert_eq!(jump(at(1000, 0), at(1031, 1)), None, "within JUMP_SECS");
-        assert_eq!(jump(at(1000, 0), at(1032, 1)), Some(31));
-        assert_eq!(jump(at(1000, 5), at(400, 6)), None, "a step back");
+        let by = |last, now| jump(last, now).map(|j| j.by);
+        assert_eq!(by(at(1000, 0), at(1601, 1)), Some(600), "stepped ten minutes in a second");
+        assert_eq!(by(at(1000, 0), at(1065, 65)), None, "a reading 65 s late");
+        assert_eq!(by(at(1000, 0), at(1031, 1)), None, "within JUMP_SECS");
+        assert_eq!(by(at(1000, 0), at(1032, 1)), Some(31));
+        assert_eq!(by(at(1000, 5), at(400, 6)), Some(-601), "a step back");
+        assert_eq!(by(at(1000, 0), at(980, 10)), None, "back within JUMP_SECS");
+        assert_eq!(by(at(1000, 0), at(979, 10)), Some(-31));
+        // What the clock read since the jump: from the step (at 1000 + s by the monotonic clock) to the reading.
+        let ahead = jump(at(1000, 0), at(1610, 10)).unwrap();
+        assert_eq!([995, 1010, 1598, 1599, 1611, 1612].map(|t| ahead.before(t)), [true, true, true, false, false, true]);
+        let back = jump(at(1000, 0), at(-6190, 10)).unwrap();
+        assert_eq!([1005, 0, -6202, -6201, -6189, -6188].map(|t| back.before(t)), [true, true, true, false, false, true]);
     }
 
     #[test]
