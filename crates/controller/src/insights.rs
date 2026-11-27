@@ -283,9 +283,10 @@ fn client_rises_sql(suffix: &str) -> String {
 /// client gone to another counts only what it saw itself. So is a step to a sample
 /// rolled up before the tier's totals began (`store::totals_since`), which holds the
 /// last value of whichever AP listed the client last. That last sample is looked
-/// for among those read (from `look_behind` before the window), and for an AP first
-/// read in the window in the two hours before it (`Table::before_sql`), as the
-/// client's chart takes it (`store::series`).
+/// for among those read (from `look_behind` before the window), and for a client (or,
+/// per AP, an AP) first read in the window in the two hours before it
+/// (`Table::any_before_sql`, `Table::before_sql`), as the client's chart takes it
+/// (`store::series`).
 pub(crate) fn client_rises(c: &Connection, tier: usize, from: Ts, to: Ts) -> anyhow::Result<ClientRises> {
     /// A sample's time and counters.
     type Sample = (Ts, [Option<f64>; 4]);
@@ -298,8 +299,8 @@ pub(crate) fn client_rises(c: &Connection, tier: usize, from: Ts, to: Ts) -> any
     let per_ap_until = store::totals_since(c, &store::CLIENT, tier)?;
     let mut clients: HashMap<String, Client> = HashMap::new();
     let mut stmt = c.prepare_cached(&client_rises_sql(TIERS[tier].suffix))?;
-    // The statement for an AP's earlier sample, and where `CLIENT_COLS` are among its counters.
-    let mut before = None;
+    // The statements for a client's earlier sample, on the same AP and on any, and where `CLIENT_COLS` are among its counters.
+    let (mut before, mut any_before) = (None, None);
     let at = CLIENT_COLS.map(|col| store::CLIENT.counters.iter().position(|c| *c == col).expect("a counter of client_stats"));
     // From a sample before the window, so the first step in it is known.
     let mut rows = stmt.query([from - look_behind(tier), to])?;
@@ -321,20 +322,27 @@ pub(crate) fn client_rises(c: &Connection, tier: usize, from: Ts, to: Ts) -> any
         });
         let on = &mut cl.on[i];
         let per_ap = ts < per_ap_until;
+        let sample = |r: &rusqlite::Row| {
+            let mut then = [None; 4];
+            for (v, i) in then.iter_mut().zip(at) {
+                *v = r.get(1 + i)?;
+            }
+            Ok((r.get::<_, Ts>(0)?, then))
+        };
+        let table = || format!("{}{}", store::CLIENT.name, TIERS[tier].suffix);
         if per_ap && on.1.is_none() && ts >= from {
             let stmt = match &mut before {
                 Some(stmt) => stmt,
-                None => before.insert(c.prepare_cached(&store::CLIENT.before_sql(&format!("{}{}", store::CLIENT.name, TIERS[tier].suffix)))?),
-            };
-            let sample = |r: &rusqlite::Row| {
-                let mut then = [None; 4];
-                for (v, i) in then.iter_mut().zip(at) {
-                    *v = r.get(1 + i)?;
-                }
-                Ok((r.get::<_, Ts>(0)?, then))
+                None => before.insert(c.prepare_cached(&store::CLIENT.before_sql(&table()))?),
             };
             // A sample without an AP steps from one without (bound as NULL, which `IS` matches).
             on.1 = rusqlite::OptionalExtension::optional(stmt.query_row(rusqlite::params![ts, mac, ap_mac], sample))?;
+        } else if !per_ap && cl.last.is_none() && ts >= from {
+            let stmt = match &mut any_before {
+                Some(stmt) => stmt,
+                None => any_before.insert(c.prepare_cached(&store::CLIENT.any_before_sql(&table()))?),
+            };
+            cl.last = rusqlite::OptionalExtension::optional(stmt.query_row(rusqlite::params![ts, mac], sample))?;
         }
         let before = if per_ap { on.1 } else { cl.last };
         if let Some((_, prev)) = before.filter(|(pt, _)| ts >= from && interval(*pt, ts).is_some()) {
@@ -1373,6 +1381,26 @@ mod tests {
         }
         let rises = client_rises(&c, 0, 3000, 4000).unwrap();
         assert_eq!(rises["no-ap"], [(String::new(), [75.0, 150.0, 0.0, 0.0])]);
+    }
+
+    #[test]
+    fn a_rolled_up_clients_first_step_in_the_window_is_taken_from_its_last_row_before_as_its_chart_does() {
+        let t = TestStore::new("client-rises-before");
+        let c = t.db(Db::Metrics);
+        c.execute("INSERT INTO rollup_state (name, upto) VALUES ('totals_since:client_stats_5m', 0)", []).unwrap();
+        // Last heard on `a` 20 minutes before the window (past the look-behind), back on `b` in it.
+        let (from, to) = (2700, 9000);
+        assert!(from - 1500 > look_behind(1));
+        for (ts, ap, tx) in [(1200, "a", 100.0), (1500, "a", 150.0), (3000, "b", 400.0), (3300, "b", 460.0)] {
+            c.execute("INSERT INTO client_stats_5m (mac, ts, ap_mac, tx_bytes, rx_bytes, mcast_tx_pkts) VALUES ('late', ?1, ?2, ?3, 2 * ?3, ?3 / 10)", rusqlite::params![ts, ap, tx]).unwrap();
+        }
+        let rises = client_rises(&c, 1, from, to).unwrap();
+        assert_eq!(rises["late"], [("b".to_string(), [310.0, 620.0, 31.0, 0.0])], "the step from 1500 counted, for `b`");
+        // What the client's chart draws over the window, from the same row.
+        let chart = store::series(&c, &store::CLIENT, &["late".into()], Some(&store::CLIENT.numbers_named("tx_bytes,mcast_tx_pkts").unwrap()), from, to, 1).unwrap();
+        let steps: Vec<f64> = chart.ts.iter().scan(1500, |prev, &t| Some((t - std::mem::replace(prev, t)) as f64)).collect();
+        let charted = |field: &str| chart.fields[field].iter().zip(&steps).map(|(rate, dt)| rate.unwrap() * dt).sum::<f64>();
+        assert!((charted("tx_bytes") - 310.0).abs() < 1e-9 && (charted("mcast_tx_pkts") - 31.0).abs() < 1e-9, "{chart:?}");
     }
 
     #[test]
