@@ -17,7 +17,7 @@
 //! the allow-list.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -517,7 +517,7 @@ impl Sanitizer {
         } else if PASS_SET.contains(last.as_str()) || PASS_AT_SET.contains(at.as_str()) {
             self.remember_kept(value);
             let value = self.url_hosts(value);
-            let value = if address { self.address_hosts(&value) } else { value };
+            let value = if address { self.address_hosts(&at, &value) } else { value };
             self.scrub(&value)
         } else if !TEXT_SET.contains(last.as_str()) && (self.is_plain(value) || self.kept.contains(&value.to_lowercase())) {
             self.scrub(value)
@@ -601,31 +601,48 @@ impl Sanitizer {
         if harmless { host.to_string() } else { self.fakes.get(Kind::Domain, &lower, |n| format!("host-{n}.example.net")) }
     }
 
-    /// Replaces the host names in the value of an address field ([`is_address_field`]),
-    /// as [`Self::url_hosts`] replaces a URL's (and after it has: such a field can hold a
-    /// URL too): the syslog server's `ip` may be a name. Each part between commas,
-    /// semicolons and spaces that is a dotted name and nothing [`Self::is_plain`] (an
-    /// address, a number) is one, without its final dot; anything else is left to
-    /// [`Self::scrub`].
-    fn address_hosts(&mut self, value: &str) -> String {
+    /// Replaces the host names in the value of an address field ([`is_address_field`])
+    /// `at`, as [`Self::url_hosts`] replaces a URL's (and after it has: such a field can
+    /// hold a URL too): the syslog server's `ip` may be a name. See
+    /// [`Self::address_part`] for each part between commas, semicolons and spaces.
+    fn address_hosts(&mut self, at: &str, value: &str) -> String {
         let mut out = String::with_capacity(value.len());
         let mut rest = value;
         while !rest.is_empty() {
             let separator = |c: char| matches!(c, ',' | ';') || c.is_whitespace();
             let (part, tail) = rest.split_at(rest.find(separator).unwrap_or(rest.len()));
-            if !self.is_plain(part) && is_dotted_name(part) {
-                // The name is learned without the root's dot, as it is written elsewhere.
-                let name = part.strip_suffix('.').unwrap_or(part);
-                out.push_str(&self.host(name));
-                out.push_str(&part[name.len()..]);
-            } else {
-                out.push_str(part);
-            }
+            out.push_str(&self.address_part(at, part));
             let (separator, after) = tail.split_at(tail.chars().next().map_or(0, char::len_utf8));
             out.push_str(separator);
             rest = after;
         }
         out
+    }
+
+    /// One part of an address field's value, without the port after it (`:514`, or
+    /// `[2001:db8::1]:514`), which is kept. A URL (already done), an address or a
+    /// number, which [`Self::scrub`] rewrites, and a single-label name, which passes
+    /// as in any allow-listed field, are left as they are; a dotted name is a host
+    /// ([`Self::host`]), without its final dot; anything else is replaced whole as text.
+    fn address_part(&mut self, at: &str, part: &str) -> String {
+        let (host, port) = match part.rsplit_once(':') {
+            Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && if h.starts_with('[') { h.ends_with(']') } else { !h.contains(':') } => (h, &part[h.len()..]),
+            _ => (part, ""),
+        };
+        // An IPv6 address may be bracketed and carry a zone (`fe80::1%br0`).
+        let bare = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+        let address = bare.split('%').next().is_some_and(|a| a.parse::<IpAddr>().is_ok());
+        let label = host.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'));
+        if part.is_empty() || part.contains("://") || address || label || self.is_plain(host) {
+            part.to_string()
+        } else if is_dotted_name(host) {
+            // The name is learned without the root's dot, as it is written elsewhere.
+            let name = host.strip_suffix('.').unwrap_or(host);
+            format!("{}{}{port}", self.host(name), &host[name.len()..])
+        } else {
+            self.text_fields.entry(part.to_string()).or_insert_with(|| at.to_string());
+            self.fakes.get(Kind::Text, part, |n| format!("text-{n}"))
+        }
     }
 
     /// A key of the object under `parent`, rewritten when it is an identifier (`sta_stats`
@@ -1384,6 +1401,29 @@ mod tests {
         let no_names = [("host", false), ("a..b", false), (".a", false), ("a.b/24", false), ("a b.c", false), ("tcp://a.b", false), ("a.b:514", false), ("", false)];
         for (name, dotted) in names.into_iter().chain(no_names) {
             assert_eq!(is_dotted_name(name), dotted, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_host_before_a_port_in_an_address_field_is_replaced_and_the_port_kept() {
+        let mut s = Sanitizer::new(Vec::new(), Vec::new());
+        let v = json!({
+            "setting": [{ "key": "rsyslogd", "ip": "logs.smith.lan:514" }, { "key": "other", "ip": "[2001:db8::53]:514" }, { "key": "third", "ip": "[2a00:1450:4001:80b::200e]:514" }],
+            "system_cfg": "syslog.remote.ip=logs.smith.lan:514\nsyslog.remote.port=514\n",
+            "gateway_ip": "10.0.0.1:514", "inform_ip": "81.2.69.160:8080", "nameserver": "fe80::1%br0", "group_ip": "nas:514",
+            "primary_dns_server": "dns.smith.lan.:53,9.9.9.9:53", "dns_assistance_servers": ["user@ns.smith.lan", "a.b:c", "ok m!th"],
+        });
+        let out = s.json(&v);
+        let ips: Vec<&Value> = (0..3).map(|i| &out["setting"][i]["ip"]).collect();
+        assert_eq!(ips, [&json!("host-1.example.net:514"), &json!("[2001:db8::53]:514"), &json!("[2001:db8::1]:514")]);
+        assert_eq!(out["system_cfg"], "syslog.remote.ip=host-1.example.net:514\nsyslog.remote.port=514\n", "in a config too");
+        assert_eq!((&out["gateway_ip"], &out["inform_ip"]), (&json!("10.0.0.1:514"), &json!("192.0.2.1:8080")), "the address rule as before");
+        assert_eq!((&out["nameserver"], &out["group_ip"]), (&json!("fe80::db8:2%br0"), &json!("nas:514")), "an address with a zone, as scrub rewrites it; a single label passes");
+        assert_eq!(out["primary_dns_server"], "host-2.example.net.:53,192.0.2.2:53");
+        assert_eq!(out["dns_assistance_servers"], json!(["text-1", "text-2", "ok text-3"]), "nothing an address or a name is text");
+        s.check_clean(&out.to_string(), "test").unwrap();
+        for leak in ["to logs.smith.lan", "ask dns.smith.lan", "user@ns.smith.lan"] {
+            assert!(s.check_clean(leak, "leak").is_err(), "{leak}");
         }
     }
 
