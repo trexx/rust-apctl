@@ -194,7 +194,7 @@ pub struct ClientView {
     /// When its association started, on the monotonic clock: the instant the listing that
     /// set the view was received (`Engine::instant_of`) less the client's uptime, so a step
     /// of the wall clock either way leaves it comparable with another AP's listing; none
-    /// without an uptime (as a view restored from the database). See `stale_listing`.
+    /// without an uptime (as a view restored from the database). See `left_out`.
     #[serde(skip)]
     pub assoc_start: Option<std::time::Instant>,
 }
@@ -905,17 +905,17 @@ impl Engine {
 
     /// Updates the clients a full inform lists in the live view, under its
     /// lock; returns each with the view it replaced (none for a new one), for
-    /// `client_rows` once the lock is released. A listing older than the live
-    /// view's (see `stale_listing`) is left out: the live view, the clients'
-    /// rows and the speed limits keep the AP the client is on; its sample is
-    /// still stored with the AP's metrics.
+    /// `client_rows` once the lock is released. Another AP's listing that is not
+    /// of a newer association than the live view's (see `left_out`) is left out:
+    /// the live view, the clients' rows and the speed limits keep the AP the
+    /// client is on; its sample is still stored with the AP's metrics.
     fn update_clients(&mut self, live: &mut Live, ts: Ts, clients: &[Arc<ClientSample>]) -> Vec<(Arc<ClientSample>, Option<ClientView>)> {
         use std::collections::btree_map::Entry;
         let mut updated = Vec::with_capacity(clients.len());
         let at = self.instant_of(ts);
         for c in clients {
             let assoc_start = at.zip(c.uptime).and_then(|(at, u)| at.checked_sub(std::time::Duration::from_secs(u64::try_from(u).ok()?)));
-            if live.clients.get(&c.mac).is_some_and(|v| stale_listing(v, c, assoc_start)) {
+            if live.clients.get(&c.mac).is_some_and(|v| left_out(v, c, assoc_start, &live.devices)) {
                 continue;
             }
             live.connected.insert(c.mac);
@@ -2158,15 +2158,24 @@ fn device_view(ts: Ts, snap: Snapshot, prev: Option<DeviceView>) -> (DeviceView,
 const ASSOC_SLACK: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Whether `c`, listed by another AP than the one of the live view's `v` as associated
-/// since `listed`, is an association older than `v`'s (`ClientView::assoc_start`, both
-/// on the monotonic clock): it started over [`ASSOC_SLACK`] before. A client is
-/// associated with one AP at a time, so an AP that still lists it after it went to
-/// another (until it times the client out) lists the older one. Without both uptimes
-/// (as a view restored from the database), none is. A disconnected view is compared
-/// too: the older listing of an AP that has not let go of the client does not bring it
-/// back after its newer AP stopped listing it; a new association does.
-fn stale_listing(v: &ClientView, c: &ClientSample, listed: Option<std::time::Instant>) -> bool {
-    v.sample.ap_mac != c.ap_mac && matches!((v.assoc_start, listed), (Some(live), Some(listed)) if listed + ASSOC_SLACK < live)
+/// since `listed`, leaves the view where it is (both starts on the monotonic clock:
+/// `ClientView::assoc_start`). A client is associated with one AP at a time, so an AP
+/// that still lists it after it went to another (until it times the client out) lists
+/// the older association:
+/// - one that started over [`ASSOC_SLACK`] before the view's is left out. A disconnected
+///   view is compared too: the older listing of an AP that has not let go of the client
+///   does not bring it back after its newer AP stopped listing it; a new association does;
+/// - one within the slack of the view's cannot be told from it (a client that left and
+///   came back within seconds): it is left out while the view's AP still lists the
+///   client, so the view does not flip between the two, and taken as a roam once that
+///   AP's latest full inform no longer listed it, or the AP is offline;
+/// - one that started over the slack after the view's is a roam.
+///
+/// Without both uptimes (as a view restored from the database), nothing is left out.
+fn left_out(v: &ClientView, c: &ClientSample, listed: Option<std::time::Instant>, devices: &BTreeMap<Mac, DeviceView>) -> bool {
+    let (Some(live), Some(listed)) = (v.assoc_start, listed) else { return false };
+    let still_listed = || v.connected && devices.get(&v.sample.ap_mac).is_some_and(|d| d.online && d.last_full_inform <= v.last_seen);
+    v.sample.ap_mac != c.ap_mac && (listed + ASSOC_SLACK < live || (listed <= live + ASSOC_SLACK && still_listed()))
 }
 
 /// `new`: never seen before (not even in an earlier run).
@@ -2559,6 +2568,49 @@ mod tests {
         }
         assert_eq!(events(&mut h), []);
         assert_eq!((h.live.read().unwrap().clients[&C1.parse().unwrap()].sample.ap_mac.to_string(), sent), (AP2.to_string(), vec![]));
+    }
+
+    #[test]
+    fn two_listings_within_the_slack_leave_the_client_where_it_is_while_its_ap_lists_it() {
+        let mut h = harness();
+        h.live.write().unwrap().state = Some(Arc::new(json!({
+            "usergroup": [{ "_id": "slow", "name": "Slow", "qos_rate_max_down": 2000, "qos_rate_max_up": 500 }],
+            "wlanconf": [{ "name": "Home" }],
+            "clients": [{ "mac": C1, "usergroup_id": "slow" }],
+        })));
+        let clocks = Clocks::on(&mut h.engine, 10_000);
+        // The client as an AP lists it at `mono` seconds into the run, associated since `start`; not listed when None.
+        let feed = |h: &mut Harness, mono: Ts, ap: &str, start: Option<Ts>| {
+            clocks.set(10_000 + mono, mono as u64);
+            let sta: Vec<Value> = start.into_iter().map(|s| json!({ "mac": C1, "signal": -60, "uptime": mono - s })).collect();
+            let vap = json!({ "bssid": format!("{ap}-b"), "essid": "Home", "radio": "na", "channel": 36, "usage": "user", "sta_table": sta });
+            h.engine.handle(Input::Inform { ts: 10_000 + mono, payload: json!({ "mac": ap, "uptime": 1000 + mono, "vap_table": [vap] }) });
+        };
+        let mut limits = crate::ratelimit::Limits::default();
+        let mut rate_updates = |h: &Harness| -> Vec<Mac> { crate::ratelimit::due(&h.live.read().unwrap(), &mut limits).into_iter().map(|(ap, _)| ap).collect() };
+        let on = |h: &Harness| h.live.read().unwrap().clients[&C1.parse().unwrap()].sample.ap_mac.to_string();
+        // On AP1 from 0, on AP2 from 5, back on AP1 from 8: AP2 lists its association of 5 for five minutes.
+        feed(&mut h, 0, AP1, Some(0));
+        let mut sent = rate_updates(&h);
+        feed(&mut h, 6, AP2, Some(5));
+        sent.extend(rate_updates(&h));
+        for mono in (10..=300).step_by(10) {
+            feed(&mut h, mono, AP1, Some(8));
+            sent.extend(rate_updates(&h));
+            feed(&mut h, mono + 6, AP2, Some(5));
+            sent.extend(rate_updates(&h));
+        }
+        assert_eq!(events(&mut h), [("ap_seen", None), ("client_connected", Some(C1.into())), ("ap_seen", None)]);
+        assert_eq!((on(&h), sent), (AP1.to_string(), vec![AP1.parse().unwrap()]));
+        // AP1's full inform no longer lists it: AP2's listing is a roam.
+        feed(&mut h, 310, AP1, None);
+        feed(&mut h, 316, AP2, Some(5));
+        assert_eq!((events(&mut h), on(&h), rate_updates(&h)), (vec![("client_roamed", Some(C1.into()))], AP2.to_string(), vec![AP2.parse().unwrap()]));
+        for mono in (320..360).step_by(10) {
+            feed(&mut h, mono, AP1, None);
+            feed(&mut h, mono + 6, AP2, Some(5));
+        }
+        assert_eq!((events(&mut h), on(&h), rate_updates(&h)), (vec![], AP2.to_string(), vec![]));
     }
 
     #[test]
