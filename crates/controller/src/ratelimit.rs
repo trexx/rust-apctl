@@ -3,11 +3,11 @@
 //! controller does it:
 //! `{"_type":"cmd","cmd":"rate-update","mac","dl_max","dl_min":64,"ul_max","ul_min":64}`
 //! (kbps, -1 unlimited). It is sent when the client connects, roams to another
-//! AP or associates again (it changed band on the same AP, its association
-//! started over [`START_SLACK`] later than the one last seen, or the AP
-//! restarted), and again when its limit or the group changes; when the client's
-//! own limit is removed, its SSID's limit is sent instead. SSID-wide limits are
-//! in the config (`apcfg`).
+//! AP or associates again (it changed band on the same AP, its uptime went
+//! down while the AP's did not, its association started over [`START_SLACK`]
+//! later than the one last seen, or the AP restarted), and again when its
+//! limit or the group changes; when the client's own limit is removed, its
+//! SSID's limit is sent instead. SSID-wide limits are in the config (`apcfg`).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -50,19 +50,28 @@ impl Assoc {
         Some(Assoc { start: ap_uptime - c.uptime?, ap_uptime })
     }
 
-    /// Whether `now` is another association than this one, seen before it: it started
-    /// over [`START_SLACK`] later, or the AP's uptime went down (it restarted, and
-    /// forgot its commands). An earlier start alone is none.
+    /// The client's uptime when this was seen.
+    fn uptime(self) -> Ts {
+        self.ap_uptime - self.start
+    }
+
+    /// Whether `now` is another association than this one, seen before it: the AP's
+    /// uptime went down (it restarted, and forgot its commands), the client's went
+    /// down while the AP's did not, or it started over [`START_SLACK`] later. An
+    /// earlier start alone is none.
     fn new_since(self, now: Assoc) -> bool {
-        now.ap_uptime < self.ap_uptime || now.start - self.start > START_SLACK
+        now.ap_uptime < self.ap_uptime || now.uptime() < self.uptime() || now.start - self.start > START_SLACK
     }
 }
 
 /// How much later than the one last seen an association's start must be to be a new
 /// association: the AP's uptime and the client's are read apart, so the start moves a
 /// little from one inform to the next. A new association on the same band moves it by
-/// the length of the one before (and the moment between): one after an association
-/// shorter than this is not told, and is not sent the limit again.
+/// the length of the one before (and the moment between). One that is seen first at a
+/// lower uptime than the last look's is told by that (see [`Assoc::new_since`]); what is
+/// missed is one that began less than this after the last look's start and is seen
+/// first at an uptime no lower than that look's (an association of a few seconds, then
+/// a longer gap to the next inform), which is not sent the limit again.
 const START_SLACK: Ts = 10;
 
 /// What the limits depend on in the settings, worked out again only when they
@@ -160,7 +169,8 @@ pub(crate) fn due(live: &Live, l: &mut Limits) -> Vec<(Mac, Value)> {
         // not drop below the one seen before). It times both by its own clock when it
         // handles the inform; apctl takes both from the AP's inform, so an inform
         // handled late is no new association. A change of band is one however soon,
-        // and so is anything after the AP restarted.
+        // and so is an uptime lower than the last look's (on the AP's same clock), and
+        // anything after the AP restarted.
         let reassociated = |b: &Sent| {
             matches!((&b.radio, radio), (Some(was), Some(now)) if was != now) || matches!((b.seen, assoc), (Some(was), Some(now)) if was.new_since(now))
         };
@@ -322,7 +332,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_association_after_a_short_one_is_sent_the_limit_again_on_another_band() {
+    fn a_new_association_after_a_short_one_is_sent_the_limit_again() {
         let mut live = live(Some("slow"));
         // Sampled 4 s into an association; 2 s later it moves to the other band, and is
         // next sampled 8 s into that one: its uptime is higher than at the last look.
@@ -333,10 +343,14 @@ mod tests {
         sample(&mut live, 1010, 8, "na");
         tick(&mut live, &mut sent);
         assert_eq!(sent_to(&mut live, AP1).len(), 1, "it started after the one the limit was sent for");
-        // On the same band, one after an association shorter than START_SLACK is not told.
+        // On the same band, one started less than START_SLACK after it: its uptime is
+        // lower than at the last look, while the AP's is not.
         sample(&mut live, 1013, 2, "na");
         tick(&mut live, &mut sent);
-        assert!(sent_to(&mut live, AP1).is_empty());
+        assert_eq!(sent_to(&mut live, AP1).len(), 1, "its uptime went down");
+        sample(&mut live, 1023, 12, "na");
+        tick(&mut live, &mut sent);
+        assert!(sent_to(&mut live, AP1).is_empty(), "the same association");
     }
 
     #[test]
