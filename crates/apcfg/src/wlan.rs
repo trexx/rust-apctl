@@ -729,7 +729,9 @@ pub fn render_vap(c: &mut Cfg, ctx: &Ctx, radios: &[Radio], vaps: &[Vap], v: &Va
         nas_identifier(c, ctx, w, a);
     }
     if mac_auth {
-        // An enterprise WLAN has its servers above, with its keys.
+        // An enterprise WLAN has its servers above, with its keys. A personal one with private
+        // keys, or SAE keys on VLANs, then has a second `dynamic_vlan` line, the profile's: the
+        // official writes both.
         if !eap {
             radius_servers(c, ctx, w, a);
         }
@@ -1070,6 +1072,11 @@ mod tests {
     /// The `aaa.1.` lines, without that prefix, from `from` on, of the AP's one VAP:
     /// `wlan` on 2.4 GHz with the RADIUS profile `profile`.
     fn aaa_lines(wlan: Value, profile: Value, from: &str) -> Vec<String> {
+        aaa_lines_of(json!({}), None, wlan, profile, from)
+    }
+
+    /// As `aaa_lines`, on an AP whose document is `device` (see `sample::state`) and whose last inform is `inform`.
+    fn aaa_lines_of(device: Value, inform: Option<&Value>, wlan: Value, profile: Value, from: &str) -> Vec<String> {
         let mut wlan = wlan;
         wlan["_id"] = json!("w");
         wlan["name"] = json!("ssid");
@@ -1078,9 +1085,9 @@ mod tests {
         wlan["radiusprofile_id"] = json!("p");
         let mut profile = profile;
         profile["_id"] = json!("p");
-        let mut state = sample::state(json!({}), vec![wlan]);
+        let mut state = sample::state(device, vec![wlan]);
         state["radiusprofile"] = json!([profile]);
-        let lines: Vec<String> = sample::system_cfg(&state, None).iter().filter_map(|l| l.strip_prefix("aaa.1.")).map(str::to_string).collect();
+        let lines: Vec<String> = sample::system_cfg(&state, inform).iter().filter_map(|l| l.strip_prefix("aaa.1.")).map(str::to_string).collect();
         let at = lines.iter().position(|l| l.starts_with(from)).unwrap_or_else(|| panic!("no {from} line: {lines:?}"));
         lines[at..].to_vec()
     }
@@ -1120,6 +1127,43 @@ mod tests {
         let mut plain = wlan;
         plain["radius_mac_auth_enabled"] = json!(false);
         assert_eq!(aaa_lines(plain, json!({ "auth_servers": [server("192.0.2.1", "one")] }), "pmf.cipher"), ["pmf.cipher=AES-128-CMAC", "radius.macacl.status=disabled", "hide_ssid=false"]);
+    }
+
+    /// A WPA personal WLAN with private keys, or with SAE keys on VLANs, and MAC authentication
+    /// has two `dynamic_vlan` lines, as the official writes them: the keys' (1, or 2 for SAE keys
+    /// whose VLAN is required) with the keys, then the RADIUS profile's (0 without its
+    /// `vlan_wlan_mode`) after the servers. Worked out from the official generator; no capture
+    /// has it.
+    #[test]
+    fn private_keys_with_mac_authentication_have_the_keys_and_the_profiles_dynamic_vlan_lines() {
+        let ppsk = json!({ "security": "wpapsk", "x_passphrase": "pass", "private_preshared_keys_enabled": true,
+            "private_preshared_keys": [{ "password": "key-one" }], "radius_mac_auth_enabled": true });
+        let inform = json!({ "wifi_caps": 1 << 20 });
+        let ppsk_lines = |profile: Value| {
+            let mut lines = aaa_lines_of(json!({}), Some(&inform), ppsk.clone(), profile, "wpa.key.1.mgmt");
+            lines.retain(|l| !l.starts_with("radius.auth."));
+            lines
+        };
+        let profile = |mode: Option<&str>| {
+            let mut p = json!({ "auth_servers": [server("192.0.2.1", "one")] });
+            if let Some(mode) = mode {
+                p["vlan_wlan_mode"] = json!(mode);
+            }
+            p
+        };
+        for (mode, last) in [(Some("required"), "dynamic_vlan=2"), (Some("optional"), "dynamic_vlan=1"), (None, "dynamic_vlan=0")] {
+            assert_eq!(ppsk_lines(profile(mode)), [
+                "wpa.key.1.mgmt=WPA-PSK", "wpa.psk=pass", "dynamic_vlan=1", "wpa.psk_file.status=enabled", "wpa.psk_file.1.psk=key-one",
+                "wpa.1.pairwise=CCMP", "pmf.cipher=AES-128-CMAC", last,
+                "radius.macacl.status=enabled", "radius.macacl.emptypassword=disabled", "radius.macacl.format=%.2x%.2x%.2x%.2x%.2x%.2x", "hide_ssid=false",
+            ], "{mode:?}");
+        }
+        // SAE keys on a VLAN the same way.
+        let sae = json!({ "security": "wpapsk", "x_passphrase": "pass", "wpa3_support": true, "sae_psk_vlan_required": true,
+            "sae_psk": [{ "psk": "key-one", "mac": "02:00:00:00:02:01", "vlan": 30 }], "radius_mac_auth_enabled": true });
+        let device = json!({ "radio_table": [{ "name": "wifi0", "radio": "ng", "radio_caps2": 1 }] });
+        let lines = aaa_lines_of(device, None, sae, profile(None), "sae.psk.");
+        assert_eq!(lines.iter().filter(|l| l.starts_with("dynamic_vlan=")).collect::<Vec<_>>(), ["dynamic_vlan=2", "dynamic_vlan=0"], "{lines:?}");
     }
 
     /// A WPA enterprise WLAN has its servers with its keys, once: MAC authentication adds
