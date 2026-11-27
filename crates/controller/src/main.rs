@@ -582,8 +582,8 @@ async fn start_active(state: Arc<active::Active>, live: &SharedLive, inform_host
     });
 }
 
-/// How long an inform may take from its head to its answer, the body's arrival
-/// included. An AP's whole exchange takes well under a second.
+/// How long an inform's body may take to arrive. An AP's whole exchange takes well
+/// under a second.
 const INFORM_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The largest inform body taken: axum's default limit (2 MiB), kept by name so that
@@ -593,14 +593,23 @@ const INFORM_BODY_MAX: usize = 2 << 20;
 
 /// The APs' side: POST /inform. The port is open to anyone who can reach it, and an
 /// inform is counted against the gates (see `active::Gate`) only once its body is in:
-/// a body is held to [`INFORM_BODY_MAX`], and a request not answered within `timeout`
-/// (a sender that stops short of its last byte) is answered 408 and let go.
+/// a body is held to [`INFORM_BODY_MAX`], and one not in within `timeout` (a sender
+/// that stops short of its last byte) is answered 408 and let go. From then on the
+/// inform is handled to its end in a task of its own, however long it waits (on the
+/// engine, say) and whatever becomes of the connection: once it is opened it may
+/// change state (an adoption completed, a forget begun) that the engine has to hear of.
 fn inform_router(state: Arc<active::Active>, timeout: Duration) -> axum::Router {
-    axum::Router::new()
-        .route("/inform", axum::routing::post(active::inform))
-        .layer(axum::extract::DefaultBodyLimit::max(INFORM_BODY_MAX))
-        .layer(tower_http::timeout::TimeoutLayer::with_status_code(axum::http::StatusCode::REQUEST_TIMEOUT, timeout))
-        .with_state(state)
+    use axum::extract::{ConnectInfo, FromRequest, Request, State};
+    use axum::response::IntoResponse;
+    let handler = move |State(active): State<Arc<active::Active>>, peer: ConnectInfo<SocketAddr>, headers: axum::http::HeaderMap, request: Request| async move {
+        let body = match tokio::time::timeout(timeout, axum::body::Bytes::from_request(request, &())).await {
+            Ok(Ok(body)) => body,
+            Ok(Err(refused)) => return refused.into_response(),
+            Err(_) => return axum::http::StatusCode::REQUEST_TIMEOUT.into_response(),
+        };
+        tokio::spawn(active::inform(State(active), peer, headers, body)).await.unwrap_or_else(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    };
+    axum::Router::new().route("/inform", axum::routing::post(handler)).layer(axum::extract::DefaultBodyLimit::max(INFORM_BODY_MAX)).with_state(state)
 }
 
 /// How long an accepted connection is silent before the kernel probes its peer.
@@ -844,17 +853,22 @@ mod tests {
         keep_alive(&mut tcp);
     }
 
-    #[tokio::test]
-    async fn the_inform_port_holds_a_body_to_a_size_and_a_request_to_a_time() {
+    #[tokio::test(start_paused = true)]
+    async fn the_inform_port_holds_a_body_to_a_size_and_a_time_and_an_inform_read_to_its_end() {
         use axum::body::Body;
         use axum::http::{Request, StatusCode};
         use futures_util::StreamExt;
         use tower::ServiceExt;
+        const AP: &str = "02:00:00:00:00:01";
         let dir = model::tests::TestDir::new("inform-router");
         let (store, writer) = store::Store::open(&dir).unwrap();
-        let (tx, _rx) = mpsc::channel(8);
-        let state = active::Active::new(&store, writer, Default::default(), Default::default(), tx, apcfg::Controller::default(), Default::default()).unwrap();
-        let app = inform_router(Arc::new(state), Duration::from_millis(200));
+        let mut keys = KeyStore::default();
+        keys.insert(AP, &"42".repeat(16)).unwrap();
+        // Room for one input, taken by one that waits for the engine.
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.send(Input::Tick(0)).await.unwrap();
+        let state = Arc::new(active::Active::new(&store, writer, Default::default(), Arc::new(keys), tx, apcfg::Controller::default(), Default::default()).unwrap());
+        let app = inform_router(state.clone(), INFORM_TIMEOUT);
         let peer = axum::extract::ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 4711)));
         let post = |body: Body| app.clone().oneshot(Request::post("/inform").extension(peer).body(body).unwrap());
         // In whole and in time, an inform gets the handler's answer (this one is no packet).
@@ -862,9 +876,16 @@ mod tests {
         assert_eq!(post(Body::from(vec![0u8; INFORM_BODY_MAX + 1])).await.unwrap().status(), StatusCode::PAYLOAD_TOO_LARGE);
         // A body that stops short of its end is not waited for past the timeout.
         let stalled = futures_util::stream::once(async { Ok::<_, std::io::Error>(vec![0u8; 64]) }).chain(futures_util::stream::pending());
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
         assert_eq!(post(Body::from_stream(stalled)).await.unwrap().status(), StatusCode::REQUEST_TIMEOUT);
-        assert!(started.elapsed() >= Duration::from_millis(200));
+        assert_eq!(started.elapsed().as_secs(), INFORM_TIMEOUT.as_secs());
+        // An inform of the AP under its key, in AES-GCM: it pins AES-GCM, then waits for the engine,
+        // past the timeout and after the AP gave up on it, and is still handed to the engine.
+        let payload = serde_json::json!({ "mac": AP, "uptime": 100 });
+        let packet = inform::seal(AP.parse().unwrap(), inform::Flags(inform::Flags::ENCRYPTED.0 | inform::Flags::GCM.0), [7; 16], &[0x42; 16], payload.to_string().as_bytes());
+        assert!(tokio::time::timeout(INFORM_TIMEOUT * 2, post(Body::from(packet))).await.is_err(), "waits for the engine");
+        assert!(matches!(rx.recv().await, Some(Input::Tick(0))));
+        assert!(matches!(tokio::time::timeout(Duration::from_secs(5), rx.recv()).await, Ok(Some(Input::Inform { payload, .. })) if payload["uptime"] == 100));
         assert_eq!((INFORM_TIMEOUT, INFORM_BODY_MAX), (Duration::from_secs(30), 2 << 20));
     }
 
