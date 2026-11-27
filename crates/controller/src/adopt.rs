@@ -233,7 +233,8 @@ pub fn pending_inform(payload: &Value) -> Value {
 /// sent from `source`; true the first time it is listed. When its source's
 /// allowance or the list is full, a new AP makes room only by dropping one that
 /// has gone quiet (not heard from for [`PENDING_QUIET`]), the one heard from
-/// longest ago: of its source's, else of all. Otherwise it stays unlisted
+/// longest ago: of its source's, else of all; or, in a full list, one of a source
+/// that holds more than its share (see `fair_share`). Otherwise it stays unlisted
 /// (false: nothing to tell of) until a listed one is adopted or goes quiet, so
 /// APs behind one address do not push each other out with every inform.
 pub fn note_pending(live: &mut Live, payload: Value, known: bool, now: Ts, source: IpAddr) -> bool {
@@ -246,7 +247,7 @@ pub fn note_pending(live: &mut Live, payload: Value, known: bool, now: Ts, sourc
         let full = if pending.values().filter(|p| p.source == source).count() >= MAX_PENDING_PER_SOURCE {
             Some(quiet(true))
         } else if pending.len() >= MAX_PENDING {
-            Some(quiet(false))
+            Some(quiet(false).or_else(|| fair_share(pending, source)))
         } else {
             None
         };
@@ -259,6 +260,26 @@ pub fn note_pending(live: &mut Live, payload: Value, known: bool, now: Ts, sourc
     let first_seen = pending.get(&mac).map_or(now, |p| p.first_seen);
     pending.insert(mac, Pending { mac, known, first_seen, last_seen: now, source, payload: Arc::new(payload) });
     new
+}
+
+/// In a full pending list with none gone quiet, the place a new AP from `source` takes: the
+/// entry heard from longest ago of the source that holds the most, if `source` holds at
+/// least two fewer. So no sources can keep the list from another (each holds at most
+/// [`MAX_PENDING_PER_SOURCE`], and a source with fewer takes places until the shares are
+/// within one), and a place only ever moves towards an even share, never back: the AP it
+/// drops, informing again, cannot take one in turn.
+fn fair_share(pending: &BTreeMap<Mac, Pending>, source: IpAddr) -> Option<Mac> {
+    let mut held: HashMap<IpAddr, (usize, &Pending)> = HashMap::new();
+    for p in pending.values() {
+        let (n, stalest) = held.entry(p.source).or_insert((0, p));
+        *n += 1;
+        if p.last_seen < stalest.last_seen {
+            *stalest = p;
+        }
+    }
+    let own = held.get(&source).map_or(0, |(n, _)| *n);
+    let (most, stalest) = held.into_values().max_by_key(|(n, p)| (*n, std::cmp::Reverse(p.last_seen)))?;
+    (own + 2 <= most).then_some(stalest.mac)
 }
 
 /// Forgets pending APs not heard from for a while, and adoptions that timed
@@ -1016,6 +1037,42 @@ mod tests {
         assert!(note_pending(&mut live, ap(MAX_PENDING), false, 5000, SRC));
         assert_eq!(live.adoption.pending.len(), MAX_PENDING);
         assert!(!live.adoption.pending.contains_key(&"02:00:00:00:00:00".parse().unwrap()));
+    }
+
+    #[test]
+    fn no_sources_can_hold_a_full_pending_list_against_another() {
+        let mut live = Live::default();
+        let ap = |n: usize| {
+            let mut p = inform();
+            p["mac"] = json!(format!("02:00:00:00:{:02x}:{:02x}", n / 256, n % 256));
+            pending_inform(&p)
+        };
+        let from = |s: usize| IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, s as u8));
+        let held = |live: &Live, s: usize| live.adoption.pending.values().filter(|p| p.source == from(s)).count();
+        // 25 sources list four made-up APs each, and keep them heard from: each informs every 60 s.
+        let fakes = |live: &mut Live, t: Ts| (0..100).filter(|&n| note_pending(live, ap(n), false, t + (n / 2) as Ts, from(n / 4))).count();
+        assert_eq!(fakes(&mut live, 0), 100);
+        assert_eq!(fakes(&mut live, 60), 0);
+        // A real AP from a 26th source is listed, in the place of the entry heard from longest ago of a source with four.
+        let real = 1000;
+        assert!(note_pending(&mut live, ap(real), false, 100, from(25)));
+        assert_eq!((live.adoption.pending.len(), held(&live, 0)), (MAX_PENDING, 3), "the place of 02:00:00:00:00:00, heard from at 60");
+        // The AP it dropped, informing again, takes no place back, nor does any other: no churn.
+        for t in (120..1200).step_by(60) {
+            assert_eq!(fakes(&mut live, t), 0, "at {t}");
+            assert!(!note_pending(&mut live, ap(real), false, t + 30, from(25)));
+        }
+        assert!(live.adoption.pending.contains_key(&ap(real)["mac"].as_str().unwrap().parse().unwrap()));
+        // A flood from one source takes places only until it holds within one of the most, never one of the real AP's.
+        let flooded = (2000..2050).filter(|&n| note_pending(&mut live, ap(n), false, 1200, from(26))).count();
+        assert_eq!((flooded, held(&live, 26), held(&live, 25)), (3, 3, 1));
+        assert!((0..25).all(|s| held(&live, s) >= 3), "each fake source keeps at least three");
+        // In a list of a hundred sources with one each, a new source takes none.
+        let mut live = Live::default();
+        for n in 0..MAX_PENDING {
+            note_pending(&mut live, ap(n), false, 1000 + n as Ts, from(n));
+        }
+        assert_eq!((3000..3020).filter(|&n| note_pending(&mut live, ap(n), false, 1100, SRC)).count(), 0);
     }
 
     #[test]
