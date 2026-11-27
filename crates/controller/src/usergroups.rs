@@ -32,7 +32,7 @@ fn default_usergroup_doc(id: &str) -> Value {
 /// The id a default user group made now keeps: the one most SSIDs point at
 /// (the first of a tie) that no group has (an id a group has is a speed limit,
 /// not the default). `None` when no SSID points at a missing group.
-fn orphan_usergroup_id(state: &Value) -> Option<&str> {
+pub fn orphan_usergroup_id(state: &Value) -> Option<&str> {
     most_named(docs(state, "wlanconf").filter_map(|w| w["usergroup_id"].as_str()).filter(|g| !g.is_empty() && doc_by_id(state, "usergroup", g).is_none()))
 }
 

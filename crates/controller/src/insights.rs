@@ -15,8 +15,8 @@ use crate::api::{ApiError, AppState, Json, Query, read};
 use crate::clock;
 use crate::engine::{ClientView, Live};
 use crate::model::Ts;
-use crate::series::{Delta, Loaded, Only, RangeQuery, Samples, Spec, ap_name, ap_name_of, bucket_for, client_name, cols_at, deltas, increase, interval, load, longest_interval, look_behind, memo_read, own_bssid_map, window};
-use crate::store::{Db, TIERS};
+use crate::series::{Delta, Loaded, Only, RangeQuery, Samples, Spec, ap_name, ap_name_of, chart_bucket, client_name, cols_at, deltas, increase, interval, load, look_behind, memo_read, own_bssid_map, window};
+use crate::store::{self, Db, TIERS};
 use crate::threats::nearness;
 
 /// The BSSIDs an AP's SSIDs have had in a tier of `vap_stats` (a BSSID stays
@@ -84,7 +84,7 @@ enum Parts {
 /// own airtime), so one AP's airtime is for API callers only.
 pub async fn activity(State(s): State<AppState>, Query(q): Query<RangeQuery>, Query(p): Query<ActivityParts>) -> Result<Json<Value>, ApiError> {
     let (from, to, tier) = window(&q);
-    let bucket = bucket_for(to - from, tier, longest_interval(&s.live.read().unwrap(), from));
+    let bucket = chart_bucket(&s, q.mac, from, to, tier).await?;
     let one_band = q.band.clone().filter(|b| b != "all");
     let ap = q.mac.map(|m| m.to_string());
     let band = one_band.clone();
@@ -281,7 +281,9 @@ fn client_rises_sql(suffix: &str) -> String {
 /// AP (`store::Table::raw_per`), so a step is taken from its last sample on the same
 /// AP: one that starts again on a move counts nothing, and an AP that still lists a
 /// client gone to another counts only what it saw itself. That last sample is looked
-/// for among those read (from `look_behind` before the window).
+/// for among those read (from `look_behind` before the window), and for an AP first
+/// read in the window in the two hours before it (`Table::before_sql`), as the
+/// client's chart takes it (`store::series`).
 pub(crate) fn client_rises(c: &Connection, tier: usize, from: Ts, to: Ts) -> anyhow::Result<ClientRises> {
     /// A sample's time and counters.
     type Sample = (Ts, [Option<f64>; 4]);
@@ -294,6 +296,9 @@ pub(crate) fn client_rises(c: &Connection, tier: usize, from: Ts, to: Ts) -> any
     let per_ap = TIERS[tier].step == 0;
     let mut clients: HashMap<String, Client> = HashMap::new();
     let mut stmt = c.prepare_cached(&client_rises_sql(TIERS[tier].suffix))?;
+    // The statement for an AP's earlier sample, and where `CLIENT_COLS` are among its counters.
+    let mut before = None;
+    let at = CLIENT_COLS.map(|col| store::CLIENT.counters.iter().position(|c| *c == col).expect("a counter of client_stats"));
     // From a sample before the window, so the first step in it is known.
     let mut rows = stmt.query([from - look_behind(tier), to])?;
     while let Some(r) = rows.next()? {
@@ -312,6 +317,20 @@ pub(crate) fn client_rises(c: &Connection, tier: usize, from: Ts, to: Ts) -> any
             cl.on.len() - 1
         });
         let on = &mut cl.on[i];
+        if per_ap && on.1.is_none() && ts >= from {
+            let stmt = match &mut before {
+                Some(stmt) => stmt,
+                None => before.insert(c.prepare_cached(&store::CLIENT.before_sql(store::CLIENT.name))?),
+            };
+            let sample = |r: &rusqlite::Row| {
+                let mut then = [None; 4];
+                for (v, i) in then.iter_mut().zip(at) {
+                    *v = r.get(1 + i)?;
+                }
+                Ok((r.get::<_, Ts>(0)?, then))
+            };
+            on.1 = rusqlite::OptionalExtension::optional(stmt.query_row(rusqlite::params![ts, mac, ap], sample))?;
+        }
         let before = if per_ap { on.1 } else { cl.last };
         if let Some((_, prev)) = before.filter(|(pt, _)| ts >= from && interval(*pt, ts).is_some()) {
             for ((sum, p), v) in on.2.iter_mut().zip(prev).zip(now) {
@@ -591,7 +610,7 @@ pub async fn retries(State(s): State<AppState>, Query(q): Query<RangeQuery>) -> 
 /// traffic (as many as its table shows). `tx` is what the APs delivered to clients, `rx` what clients sent.
 pub async fn multicast(State(s): State<AppState>, Query(q): Query<RangeQuery>) -> Result<Json<Value>, ApiError> {
     let (from, to, tier) = window(&q);
-    let bucket = bucket_for(to - from, tier, longest_interval(&s.live.read().unwrap(), from));
+    let bucket = chart_bucket(&s, q.mac, from, to, tier).await?;
     let ap = q.mac.map(|m| m.to_string());
     let of = ap.clone();
     let got = memo_read(&s, Db::Metrics, "multicast", &q.read_by(true), tier, move |c| {
@@ -742,7 +761,7 @@ fn wlan_settings(state: Option<&Value>, essid: &str) -> Value {
 /// traffic, TX retries, multicast share, client signal and a time series.
 pub async fn wlans(State(s): State<AppState>, Query(q): Query<RangeQuery>) -> Result<Json<Value>, ApiError> {
     let (from, to, tier) = window(&q);
-    let bucket = bucket_for(to - from, tier, longest_interval(&s.live.read().unwrap(), from));
+    let bucket = chart_bucket(&s, None, from, to, tier).await?;
     // The history, summed up per network.
     let per = with_site_vaps(&s, &q, move |vaps| wlan_history(vaps, from, bucket)).await?;
     // Now: per network, the APs and bands broadcasting it (online APs: one gone

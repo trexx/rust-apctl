@@ -348,6 +348,8 @@ export interface Status {
   clients_weak: number;
   /** The signal (dBm) below which a client counts as weak. */
   weak_signal_dbm: number;
+  /** The stored settings did not parse at start, and apctl runs (in shadow mode) without them until a backup is restored or they are imported. */
+  settings_unreadable: boolean;
   /** Since apctl started. */
   counters: Record<"informs" | "notifications" | "log_errors" | "replies" | "config_pushes" | "decode_errors" | "logs" | "events" | "syslog_dropped", number>;
 }
