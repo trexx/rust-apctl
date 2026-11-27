@@ -48,6 +48,9 @@ const LASTING: Ts = 3600;
 const STATUS_EVERY: Ts = 30;
 /// The first status check comes this long after the start, giving APs a chance to report after a restart.
 const FIRST_CHECK: Ts = 90;
+/// How long the status checks wait, after a jump of the wall clock, for the engine to
+/// handle it before they judge the APs by their last contact as it is.
+const JUMP_WAIT: Duration = Duration::from_secs(120);
 /// How long a Wi-Fi health condition must hold.
 const HEALTH_WINDOW: Ts = 900;
 /// The same health alert is not raised again sooner than this after it cleared.
@@ -275,6 +278,11 @@ struct ApWatch {
     /// The clocks as the last status check read them, or `spawn` after the start (none
     /// while the engine has no time: see [`Watcher::status`]).
     last_read: Option<clock::Reading>,
+    /// The engine's jump mark (`Adoption::jump_handled`) as read just before `last_read`.
+    mark: Ts,
+    /// A jump the engine has not handled yet (see [`ApWatch::checked`]): the mark as read
+    /// before the reading that found it, and when it was found.
+    waiting: Option<(Ts, std::time::Instant)>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -351,8 +359,19 @@ impl ApWatch {
     /// offline alert, limit or cooldown is put off by it. A late check, or a change of
     /// the engine's time against the wall clock (a capture's lag), is none. The jump,
     /// if there was one.
-    fn checked(&mut self, now: Ts, read: clock::Reading, cleared: &mut HashMap<OpenKey, Ts>) -> Option<clock::Jump> {
+    ///
+    /// `handled` is the engine's jump mark (`Adoption::jump_handled`), read before `read`.
+    /// The engine moves the APs' last contact with a jump at its next input
+    /// (`Engine::clock_jumped`), within a tick or as long as it is busy: until it has, an AP
+    /// is not judged (see [`ApWatch::judges`]): after a step back its last contact would be
+    /// ahead of the moved times, and a down AP would look back.
+    fn checked(&mut self, now: Ts, read: clock::Reading, handled: Ts, cleared: &mut HashMap<OpenKey, Ts>) -> Option<clock::Jump> {
         let jump = self.last_read.replace(read).and_then(|last| clock::jump(last, read));
+        let mark = std::mem::replace(&mut self.mark, handled);
+        if jump.is_some() {
+            // A newer jump while one is waited for restarts the wait.
+            self.waiting = Some((mark, read.at));
+        }
         match jump {
             Some(j) if j.by > 0 => self.started = now,
             Some(j) => {
@@ -370,6 +389,21 @@ impl ApWatch {
             None => {}
         }
         jump
+    }
+
+    /// Whether the check at `read` judges the APs: not after a jump until the engine's mark
+    /// `handled` differs from the one read before the reading that found it (the engine
+    /// handled a jump since: this one, as it finds each at its first input after it, or one
+    /// spanning it). After [`JUMP_WAIT`] the APs are judged anyway, and that is logged.
+    fn judges(&mut self, read: clock::Reading, handled: Ts) -> bool {
+        let Some((mark, found)) = self.waiting else { return true };
+        if handled != mark {
+            self.waiting = None;
+        } else if read.at.saturating_duration_since(found) >= JUMP_WAIT {
+            tracing::warn!("the engine has not handled the clock's jump in {} s: the APs are judged by their last contact as it is", JUMP_WAIT.as_secs());
+            self.waiting = None;
+        }
+        self.waiting.is_none()
     }
 
     /// Forgets what no longer counts: drops and offline alerts over a day old
@@ -791,20 +825,29 @@ impl Watcher {
         self.live.read().unwrap().state.as_deref().and_then(crate::settings::timezone).map(str::to_string)
     }
 
+    /// The engine's jump mark (`Adoption::jump_handled`), which a status check is given.
+    fn jump_mark(&self) -> Ts {
+        self.live.read().unwrap().adoption.jump_handled
+    }
+
     /// A status check at the engine's time, if it has one, with the clocks read then
-    /// (`read`). While it has none (a capture replayed) no check runs, and the first
-    /// after it notes the clocks without judging a jump (see [`ApWatch::checked`]).
-    fn status(&mut self, now: Option<Ts>, read: clock::Reading) {
+    /// (`read`) and the engine's jump mark read before them (`handled`). While it has
+    /// none (a capture replayed) no check runs, and the first after it notes the clocks
+    /// without judging a jump (see [`ApWatch::checked`]). After a jump the APs are judged
+    /// again once the engine has handled it (see [`ApWatch::judges`]).
+    fn status(&mut self, now: Option<Ts>, handled: Ts, read: clock::Reading) {
         let Some(now) = now else {
-            self.aps.last_read = None;
+            (self.aps.last_read, self.aps.mark, self.aps.waiting) = (None, handled, None);
             return;
         };
-        match self.aps.checked(now, read, &mut self.cleared).map(|j| j.by) {
+        match self.aps.checked(now, read, handled, &mut self.cleared).map(|j| j.by) {
             Some(by) if by > 0 => tracing::info!("the wall clock jumped ahead by about {by} s: APs not heard from since are given their time from now"),
             Some(by) => tracing::info!("the wall clock was set back by about {} s: the APs' silence and the alerts' limits are counted back with it", -by),
             None => {}
         }
-        self.status_tick(now);
+        if self.aps.judges(read, handled) {
+            self.status_tick(now);
+        }
     }
 
     /// AP status: offline after a while without contact, back online.
@@ -966,6 +1009,7 @@ pub fn spawn(store: Arc<Store>, writer: Writer, live: SharedLive, tx: broadcast:
     tokio::spawn(async move {
         let mut w = Watcher::start(store, writer, live, tx, engine_clock.now().unwrap_or_else(clock::now_ts), &restored).await;
         // Read after the start's reads, so that a jump before the first check is seen too.
+        w.aps.mark = w.jump_mark();
         w.aps.last_read = Some(clock::Reading::now());
         let mut status = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(FIRST_CHECK as u64), Duration::from_secs(STATUS_EVERY as u64));
         let mut health = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(120), Duration::from_secs(60));
@@ -976,7 +1020,8 @@ pub fn spawn(store: Arc<Store>, writer: Writer, live: SharedLive, tx: broadcast:
                     Some(e) => if engine_clock.is_news(e.ts) { w.event(e.ts, &e) },
                     None => return,
                 },
-                _ = status.tick() => w.status(engine_clock.now(), clock::Reading::now()),
+                // The mark before the clocks: one the engine left for a jump after this reading is then never taken for one before it.
+                _ = status.tick() => { let handled = w.jump_mark(); w.status(engine_clock.now(), handled, clock::Reading::now()) }
                 _ = health.tick() => if let Some(now) = engine_clock.now() { w.health_tick(now).await },
             }
         }
@@ -1235,7 +1280,8 @@ mod tests {
     /// A status check at the engine's time `now`, with the wall clock at `wall` and the
     /// monotonic clock `mono` seconds after `base`.
     fn check_at(w: &mut Watcher, base: std::time::Instant, now: Ts, wall: Ts, mono: Ts) {
-        w.status(Some(now), clock::Reading { wall, at: base + Duration::from_secs(mono as u64) });
+        let handled = w.jump_mark();
+        w.status(Some(now), handled, clock::Reading { wall, at: base + Duration::from_secs(mono as u64) });
     }
 
     /// What live subscribers were told: (action, alert key).
@@ -1571,6 +1617,8 @@ mod tests {
             check_at(&mut w, base, now, now, now - 1030);
         }
         // The host slept for ten minutes, which the monotonic clock did not count: neither AP is offline at the first check after it.
+        // The engine handled the jump first.
+        w.live.write().unwrap().adoption.jump_handled = 1745;
         check_at(&mut w, base, 1750, 1750, 150);
         assert!(told(&mut rx).is_empty() && w.aps.down.is_empty());
         assert_eq!(w.aps.started, 1750);
@@ -1601,6 +1649,7 @@ mod tests {
         // The clock is set two hours back, and the engine moves the AP's last contact back with it.
         const BACK: Ts = -7200;
         last_seen(&w, 1300 + BACK);
+        w.live.write().unwrap().adoption.jump_handled = 1325 + BACK;
         check_at(&mut w, base, 1330 + BACK, 1330 + BACK, 300);
         assert_eq!((w.aps.started, w.cleared[&cooling]), (1000 + BACK, 1200 + BACK), "the start and the cooldown are moved back");
         // The AP stays silent: offline OFFLINE_AFTER after its last contact, as without the step.
@@ -1610,6 +1659,49 @@ mod tests {
         assert!(told(&mut rx).is_empty());
         check_at(&mut w, base, 1300 + OFFLINE_AFTER + BACK, 1300 + OFFLINE_AFTER + BACK, 270 + OFFLINE_AFTER);
         assert_eq!(told(&mut rx), [("raised", "ap_offline")]);
+    }
+
+    #[tokio::test]
+    async fn after_a_step_back_of_the_clock_no_ap_is_judged_until_the_engine_has_moved_its_last_contact() {
+        let (mut w, mut rx, _dir) = watcher();
+        let ap: Mac = "02:00:00:00:00:01".parse().unwrap();
+        let last_seen = |w: &Watcher, t: Ts| w.live.write().unwrap().known_devices.insert(ap, crate::engine::KnownDevice { last_seen: t, ..Default::default() });
+        let k = (Key::ApOffline, Entity::Ap(ap));
+        w.aps.started = 900;
+        last_seen(&w, 1000);
+        let base = std::time::Instant::now();
+        for now in (1030..=1300).step_by(STATUS_EVERY as usize) {
+            check_at(&mut w, base, now, now, now - 1030);
+        }
+        assert_eq!(told(&mut rx), [("raised", "ap_offline")]);
+        // Down five minutes, the clock is set ten minutes back: the watcher moves its times at once, the engine
+        // the AP's last contact only at its next input, after this check. No AP is judged meanwhile.
+        const BACK: Ts = -600;
+        check_at(&mut w, base, 1330 + BACK, 1330 + BACK, 300);
+        assert_eq!(w.aps.down[&ap], 1000 + BACK);
+        check_at(&mut w, base, 1360 + BACK, 1360 + BACK, 330);
+        assert!(told(&mut rx).is_empty(), "not back online");
+        // The engine handles it: the same drop, its alert still open.
+        last_seen(&w, 1000 + BACK);
+        w.live.write().unwrap().adoption.jump_handled = 1365 + BACK;
+        for now in (1390..1390 + LASTING).step_by(STATUS_EVERY as usize) {
+            check_at(&mut w, base, now + BACK, now + BACK, now - 1030);
+        }
+        assert!(told(&mut rx).is_empty());
+        assert_eq!((w.aps.drops[&ap].len(), w.aps.sent[&ap].len()), (1, 1));
+        assert!(w.book.open.contains_key(&k));
+        // An engine that never handles a jump (here ahead, the AP back) holds the checks two minutes at most.
+        let now = 1390 + LASTING + 3600;
+        last_seen(&w, now);
+        check_at(&mut w, base, now, now, LASTING + 360);
+        for t in (30..120).step_by(STATUS_EVERY as usize) {
+            last_seen(&w, now + t);
+            check_at(&mut w, base, now + t, now + t, LASTING + 360 + t);
+        }
+        assert!(told(&mut rx).is_empty() && w.book.open.contains_key(&k));
+        last_seen(&w, now + 120);
+        check_at(&mut w, base, now + 120, now + 120, LASTING + 480);
+        assert_eq!(told(&mut rx), [("resolved", "ap_offline"), ("raised", "ap_online")]);
     }
 
     #[tokio::test]
@@ -1655,7 +1747,7 @@ mod tests {
         // clocks without judging a jump, here even one of the wall clock during the replay.
         let mut replayed = start().await;
         for k in 0..20 {
-            replayed.status(None, clock::Reading { wall: 1000 + FIRST_CHECK + 30 * k, at: base + Duration::from_secs((FIRST_CHECK + 30 * k) as u64) });
+            replayed.status(None, 0, clock::Reading { wall: 1000 + FIRST_CHECK + 30 * k, at: base + Duration::from_secs((FIRST_CHECK + 30 * k) as u64) });
         }
         check_at(&mut replayed, base, 1000 + FIRST_CHECK + 1200, 1000 + FIRST_CHECK + 1200, FIRST_CHECK + 600);
         assert_eq!(replayed.aps.started, 1000);

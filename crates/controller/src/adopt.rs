@@ -107,7 +107,8 @@ pub struct Adoption {
     pub starting: HashSet<Mac>,
     /// The wall clock's reading at which the engine last moved the forgets' and the pending
     /// APs' times with a jump of it, either way (`Engine::clock_jumped`); 0 if it never did.
-    /// The forget loop waits for it after a jump ahead (see [`Rounds`]).
+    /// The forget loop waits for it after a jump ahead (see [`Rounds`]), and the alert
+    /// watcher's status checks after a jump either way (`alerts::ApWatch::judges`).
     pub jump_handled: Ts,
 }
 
