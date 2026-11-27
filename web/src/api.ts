@@ -1865,7 +1865,7 @@ export interface DeviceSettings {
   led_override_color_brightness: number | null;
   outdoor_mode_override: "default" | "on" | "off" | null;
   bandsteering_mode: "off" | "equal" | "prefer_5g" | null;
-  /** As the AP is given it (unset is on, but off on the models without it). */
+  /** As the AP is given it while the site's advanced features are on (unset is on, but off on four models); with them off it is sent off. */
   atf_enabled: boolean;
   green_ap_enabled: boolean | null;
   resetbtn_enabled: "on" | "off" | null;
