@@ -1040,8 +1040,8 @@ pub fn stored_pushes(c: &Connection, of: Option<&[inform::Mac]>) -> rusqlite::Re
 /// Each step runs on its own: one that fails is logged and the rest still run.
 /// The retention of a year of clients, of alerts and of sessions only runs
 /// when `hourly`: an hour's delay is nothing to them, and the clients' (by
-/// `last_seen`, which has no index) reads the whole table. After it, once a
-/// day, the logs' full-text index is merged.
+/// `last_seen`, which has no index) reads the whole table. Last, the logs'
+/// full-text index is merged a little (see `merge_log_index`).
 ///
 /// Both go by the wall clock. A capture replayed from the past writes raw rows
 /// that are older than the roll-up's progress mark (or than the raw tier's
@@ -1075,33 +1075,62 @@ fn maintenance(conns: &mut Conns, now: Ts, hourly: bool) {
             step(&format!("retention of {table}"), delete_before(config, table, time, rows, now - keep));
         }
     }
-    if !hourly {
-        return;
+    if hourly {
+        step("expiring sessions", config.execute("DELETE FROM sessions WHERE expires < ?1", [now]).map(drop).map_err(Into::into));
+        step("retention of clients", config.execute(&format!("DELETE FROM clients WHERE {}", old_clients("main")), [now - CLIENT_RETENTION]).map(drop).map_err(Into::into));
+        step("retention of alerts", config.execute(&format!("DELETE FROM alerts WHERE {OLD_ALERTS}"), [now - ALERT_RETENTION]).map(drop).map_err(Into::into));
     }
-    step("expiring sessions", config.execute("DELETE FROM sessions WHERE expires < ?1", [now]).map(drop).map_err(Into::into));
-    step("retention of clients", config.execute(&format!("DELETE FROM clients WHERE {}", old_clients("main")), [now - CLIENT_RETENTION]).map(drop).map_err(Into::into));
-    step("retention of alerts", config.execute(&format!("DELETE FROM alerts WHERE {OLD_ALERTS}"), [now - ALERT_RETENTION]).map(drop).map_err(Into::into));
-    // Once a day the logs' full-text index is merged into one segment. Every expired
-    // line leaves a delete marker in it, and FTS5 drops a line's entries and its marker
-    // only when it merges the index's oldest segments: left to do that when it comes to
-    // it, the index swings between its merged size and about six times that. When it
-    // was last merged is kept with the roll-ups' marks (one past now was made while the
-    // clock was ahead, and counts for nothing).
-    let merge = || -> Result<()> {
-        let merged = read_state(metrics, LOG_INDEX_MERGED)?;
-        if (0..LOG_INDEX_MERGE_SECS).contains(&(now - merged)) {
-            return Ok(());
-        }
-        logs.execute("INSERT INTO logs_fts (logs_fts) VALUES ('optimize')", [])?;
-        write_state(metrics, LOG_INDEX_MERGED, now)
-    };
-    step("merging the log index", merge());
+    step("merging the log index", merge_log_index(logs, metrics, now, hourly, LOG_MERGE_BUDGET));
 }
 
-/// How often the logs' full-text index is merged (see `maintenance`), and the
-/// name its mark is kept under.
+/// Once a day the logs' full-text index is merged into one segment, a few steps
+/// in each maintenance run. Every expired line leaves a delete marker in it, and
+/// FTS5 drops a line's entries and its marker only when it merges the index's
+/// oldest segments: left to do that when it comes to it, the index swings between
+/// its merged size and about six times that. In one statement the merge of a large
+/// index would hold the writer for minutes, so a run does at most `steps` steps of
+/// `pages` pages written each (FTS5's 'merge'), and none that would end it past a
+/// second, going by the step before; the next runs go on where it stopped (a
+/// positive 'merge' carries on the one begun; only the first step, a negative one,
+/// gathers every segment into it). A merge is begun only in an `hourly` run a day
+/// after the last one ended, and has ended when a step finds nothing to do. When it
+/// began and when the last one ended are kept with the roll-ups' marks (an end past
+/// now was made while the clock was ahead, and counts for nothing).
+fn merge_log_index(logs: &Connection, metrics: &Connection, now: Ts, hourly: bool, (pages, steps): (i64, usize)) -> Result<()> {
+    let begun = read_state(metrics, LOG_INDEX_MERGING)?;
+    let due = || -> Result<bool> { Ok(hourly && !(0..LOG_INDEX_MERGE_SECS).contains(&(now - read_state(metrics, LOG_INDEX_MERGED)?))) };
+    if begun == 0 && !due()? {
+        return Ok(());
+    }
+    let start = Instant::now();
+    for i in 0..steps {
+        let (first, step) = (begun == 0 && i == 0, Instant::now());
+        let before = logs.total_changes();
+        logs.execute("INSERT INTO logs_fts (logs_fts, rank) VALUES ('merge', ?1)", [if first { -pages } else { pages }])?;
+        // FTS5's own test of a step that merged nothing: under two rows changed.
+        if logs.total_changes() - before < 2 {
+            write_state(metrics, LOG_INDEX_MERGED, now)?;
+            return write_state(metrics, LOG_INDEX_MERGING, 0);
+        }
+        if first {
+            write_state(metrics, LOG_INDEX_MERGING, now)?;
+        }
+        // Not another step that would end past the second, going by this one.
+        if start.elapsed() + step.elapsed() > Duration::from_secs(1) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// How often the logs' full-text index is merged (see `merge_log_index`), the
+/// names its marks are kept under, and a run's pages per step and steps: a
+/// thousand pages take 0.1 s on an index of 400,000 lines, 0.3 s (up to 0.6 s)
+/// on one of 1.5 million.
 const LOG_INDEX_MERGE_SECS: Ts = 86400;
 const LOG_INDEX_MERGED: &str = "merged:logs_fts";
+const LOG_INDEX_MERGING: &str = "merging:logs_fts";
+const LOG_MERGE_BUDGET: (i64, usize) = (1000, 10);
 
 /// How long after a bucket ends it is rolled up: rows still queued in the
 /// engine or the writer, or from a shadow capture running a little behind, are
@@ -2118,6 +2147,46 @@ mod tests {
         assert_eq!((segments(&conns), merged(&conns)), (1, now + 86400 + 3600));
         assert_eq!(found(&conns, "associated").len(), 28 + 3 + 3 - 3, "three more have expired");
         conns[Db::Logs as usize].execute("INSERT INTO logs_fts (logs_fts, rank) VALUES ('integrity-check', 1)", []).unwrap();
+    }
+
+    #[test]
+    fn a_large_log_index_is_merged_a_few_pages_a_run_over_runs() {
+        let dir = temp_dir("log-index-steps");
+        std::fs::create_dir_all(&dir).unwrap();
+        migrate(&dir).unwrap();
+        let conns = open_all(&dir).unwrap();
+        let (metrics, logs) = (&conns[Db::Metrics as usize], &conns[Db::Logs as usize]);
+        let now = 1_800_000_000;
+        // Three thousand lines, each stored on its own; the oldest hundred expire.
+        for i in 0..3000 {
+            logs.execute("INSERT INTO logs (ts, program, msg) VALUES (?1, 'hostapd', ?2)", rusqlite::params![now - 3000 + i, format!("line{i} station associated")]).unwrap();
+        }
+        logs.execute("DELETE FROM logs WHERE ts < ?1", [now - 2900]).unwrap();
+        let segments = || -> i64 { logs.query_row("SELECT COUNT(DISTINCT segid) FROM logs_fts_idx", [], |r| r.get(0)).unwrap() };
+        let found = |words: &str| -> i64 { logs.query_row("SELECT COUNT(*) FROM logs_fts WHERE logs_fts MATCH ?1", [words], |r| r.get(0)).unwrap() };
+        let marks = || (read_state(metrics, LOG_INDEX_MERGING).unwrap(), read_state(metrics, LOG_INDEX_MERGED).unwrap());
+        let check = || logs.execute("INSERT INTO logs_fts (logs_fts, rank) VALUES ('integrity-check', 1)", []).unwrap();
+        assert!(segments() > 1);
+        merge_log_index(logs, metrics, now, false, (1, 1)).unwrap();
+        assert_eq!(marks(), (0, 0), "begun only by an hourly run");
+        merge_log_index(logs, metrics, now, true, (1, 1)).unwrap();
+        assert_eq!(marks(), (now, 0));
+        // It goes on in the next runs, hourly or not, and the index answers right between them.
+        let mut runs = 1;
+        while marks().0 != 0 {
+            assert!(runs < 1000);
+            assert_eq!((found("station"), found("line2950"), found("line50")), (2900, 1, 0));
+            check();
+            merge_log_index(logs, metrics, now + runs * 300, false, (1, 1)).unwrap();
+            runs += 1;
+        }
+        assert!(runs > 5, "{runs}");
+        assert_eq!((segments(), marks()), (1, (0, now + (runs - 1) * 300)));
+        assert_eq!((found("station"), found("line2950"), found("line50")), (2900, 1, 0));
+        check();
+        // Not begun again within the day.
+        merge_log_index(logs, metrics, now + runs * 300, true, (1, 1)).unwrap();
+        assert_eq!(marks().0, 0);
     }
 
     #[test]
