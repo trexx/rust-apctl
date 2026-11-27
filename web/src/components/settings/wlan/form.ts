@@ -1,6 +1,6 @@
 import type { WlanFields, WlanSettings, WlanSettingsList } from "../../../api";
 import { toggled } from "../form";
-import type { Option, SettingsForm } from "../form";
+import type { Fields, Option, SettingsForm } from "../form";
 
 export type Protection = WlanSettings["protection"];
 export type PmfMode = NonNullable<WlanFields["pmf_mode"]>;
@@ -118,7 +118,7 @@ export function withBand(
 
 /**
  * The fields the form hides behind a switch or a mode: a value typed and then
- * hidden is not sent.
+ * hidden is not sent (see `wlanPatch`).
  */
 export function hiddenFields(f: WlanForm): (keyof WlanForm)[] {
   const out: (keyof WlanForm)[] = [];
@@ -127,6 +127,23 @@ export function hiddenFields(f: WlanForm): (keyof WlanForm)[] {
     out.push("mac_filter_policy", "mac_filter_list");
   if (f.mdns_proxy_mode !== "custom") out.push("mdns_proxy_custom");
   return out;
+}
+
+/**
+ * What saving the form sends: a stored SSID's `changes`, or the whole form of
+ * a new one (`changes` null). A hidden field (`hiddenFields`) sends nothing
+ * typed in it: a stored SSID's keeps what it has, and a new one's is created
+ * with a new SSID's value (`wlanForm(null)`), so a filter turned on later
+ * still starts at "allow".
+ */
+export function wlanPatch(form: WlanForm, changes: Fields | null): Fields {
+  const patch: Fields = changes ?? { ...form };
+  const fresh: Fields = changes ? {} : { ...wlanForm(null) };
+  for (const k of hiddenFields(form)) {
+    if (k in fresh) patch[k] = fresh[k];
+    else delete patch[k];
+  }
+  return patch;
 }
 
 /** What each section of the SSID editor gets. */

@@ -1,15 +1,14 @@
 import { useState } from "react";
 import type { WlanSettings, WlanSettingsList } from "../../../api";
 import { useSettingsForm } from "../form";
-import type { Fields } from "../form";
 import { EditorShell } from "../Review";
 import {
   badName,
   badRekey,
-  hiddenFields,
   needsPassword,
   takesPassword,
   wlanForm,
+  wlanPatch,
 } from "./form";
 import type { Protection, WlanForm } from "./form";
 import { Advanced } from "./Advanced";
@@ -79,8 +78,7 @@ export function WlanEditor({
         }),
       }),
     );
-  const patch: Fields = wlan ? w.changes() : { ...form };
-  for (const k of hiddenFields(form)) delete patch[k];
+  const patch = wlanPatch(form, wlan ? w.changes() : null);
   // Only while its field shows: an open, Enhanced Open or Enterprise SSID takes none.
   if (password && takesPassword(form.protection, wlan))
     patch.passphrase = password;
