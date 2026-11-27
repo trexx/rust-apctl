@@ -37,6 +37,10 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 ureq = "3.4.2"
 wire.workspace = true
 
+# CLOCK_BOOTTIME (`clock::Boot`): std has no clock that counts a suspend.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2.191"
+
 [[bin]]
 name = "apctl"
 path = "src/main.rs"

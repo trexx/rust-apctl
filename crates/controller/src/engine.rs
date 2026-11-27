@@ -203,12 +203,14 @@ pub struct ClientView {
     pub connected: bool,
     pub first_seen: Ts,
     pub last_seen: Ts,
-    /// When its association started, on the monotonic clock: the instant the listing that
-    /// set the view was received (`Engine::instant_of`) less the client's uptime, so a step
-    /// of the wall clock either way leaves it comparable with another AP's listing; none
-    /// without an uptime (as a view restored from the database). See `left_out`.
+    /// When its association started, on the clock that counts a suspend
+    /// ([`crate::clock::Boot`]): when the listing that set the view was received
+    /// (`Engine::boot_of`) less the client's uptime, so a step of the wall clock either way,
+    /// or a suspend of the host while the APs' clocks ran on, leaves it comparable with
+    /// another AP's listing; none without an uptime (as a view restored from the database).
+    /// See `left_out`.
     #[serde(skip)]
-    pub assoc_start: Option<std::time::Instant>,
+    pub assoc_start: Option<crate::clock::Boot>,
 }
 
 /// Declares `Counters` with one atomic per name, serialised as plain numbers.
@@ -573,6 +575,9 @@ pub struct Engine {
     last_read: Option<crate::clock::Reading>,
     /// The last jump acted on, for `QUEUED_SECS` after it (see `on_clock`).
     jumped: Option<crate::clock::Jump>,
+    /// How long the host was suspended since the input being handled was read (it waited in
+    /// the queue across the suspend; see `on_clock`): zero for most.
+    slept: std::time::Duration,
     /// How far the engine's time was behind the wall clock at the last reading (a capture's
     /// lag); none while a capture is replayed.
     lag: Option<Ts>,
@@ -604,7 +609,7 @@ impl Engine {
                 let read = crate::clock::Reading::now();
                 (read, Some(read.wall))
             }),
-            last_read: None, jumped: None, lag: None, stored_config: HashMap::new(),
+            last_read: None, jumped: None, slept: std::time::Duration::ZERO, lag: None, stored_config: HashMap::new(),
         }
     }
 
@@ -715,8 +720,9 @@ impl Engine {
 
     pub fn handle(&mut self, mut input: Input) {
         self.read_clock();
+        self.slept = std::time::Duration::ZERO;
         if let Some(ts) = input.ts_mut() {
-            *ts = self.on_clock(*ts);
+            (*ts, self.slept) = self.on_clock(*ts);
         }
         match input {
             Input::Inform { ts, payload } => self.inform(ts, payload),
@@ -936,9 +942,9 @@ impl Engine {
     fn update_clients(&mut self, live: &mut Live, ts: Ts, clients: &[Arc<ClientSample>]) -> Vec<(Arc<ClientSample>, Option<ClientView>)> {
         use std::collections::btree_map::Entry;
         let mut updated = Vec::with_capacity(clients.len());
-        let at = self.instant_of(ts);
+        let at = self.boot_of(ts);
         for c in clients {
-            let assoc_start = at.zip(c.uptime).and_then(|(at, u)| at.checked_sub(std::time::Duration::from_secs(u64::try_from(u).ok()?)));
+            let assoc_start = at.zip(c.uptime).and_then(|(at, u)| Some(at - std::time::Duration::from_secs(u64::try_from(u).ok()?)));
             if live.clients.get(&c.mac).is_some_and(|v| left_out(v, c, assoc_start, &live.devices)) {
                 continue;
             }
@@ -1710,16 +1716,17 @@ impl Engine {
         }
     }
 
-    /// The monotonic instant at which the wall clock read `ts`, an input's time (moved by
-    /// `on_clock` if it was read before a jump), by this input's reading of the two clocks
-    /// (see `read_clock`): when an inform was received, however long it waited. A capture
-    /// replayed maps onto it the same way, by the wall clock now: its times keep their
-    /// spacing, and its last ones meet the live feed's. A time ahead of the reading is taken
-    /// as now.
-    fn instant_of(&self, ts: Ts) -> Option<std::time::Instant> {
+    /// The time on the clock that counts a suspend ([`crate::clock::Boot`]) at which the
+    /// wall clock read `ts`, an input's time (moved by `on_clock` if it was read before a
+    /// jump), by this input's reading of the clocks (see `read_clock`): when an inform was
+    /// received, however long it waited, a suspend it waited across included (`slept`). A
+    /// capture replayed maps onto it the same way, by the wall clock now: its times keep
+    /// their spacing, and its last ones meet the live feed's. A time ahead of the reading is
+    /// taken as now.
+    fn boot_of(&self, ts: Ts) -> Option<crate::clock::Boot> {
         let read = self.last_read?;
         let waited = read.wall - ts;
-        read.at.checked_sub(std::time::Duration::from_secs(u64::try_from(waited).unwrap_or(0)))
+        Some(read.boot - std::time::Duration::from_secs(u64::try_from(waited).unwrap_or(0)) - self.slept)
     }
 
     /// An input's time on the clock the engine's own times are on: one read before the last
@@ -1727,11 +1734,12 @@ impl Engine {
     /// moved by the jump, as `clock_jumped` moved what was set before it, so it is not judged
     /// against the moved times by the clock as it was. It is told on the wall clock (the
     /// capture's lag added, see [`crate::clock::Jump::queued_before`]); while a capture is
-    /// replayed none is moved.
-    fn on_clock(&self, ts: Ts) -> Ts {
+    /// replayed none is moved. With it, how long the host was suspended since the input was
+    /// read: the jump's sleep for one moved, else zero.
+    fn on_clock(&self, ts: Ts) -> (Ts, std::time::Duration) {
         match (self.jumped, self.lag, self.last_read) {
-            (Some(j), Some(lag), Some(read)) if j.queued_before(ts.saturating_add(lag), read.wall) => ts + j.by,
-            _ => ts,
+            (Some(j), Some(lag), Some(read)) if j.queued_before(ts.saturating_add(lag), read.wall) => (ts + j.by, j.slept),
+            _ => (ts, std::time::Duration::ZERO),
         }
     }
 
@@ -1771,8 +1779,8 @@ impl Engine {
     /// finished without the reset for the time the clock skipped, nor put off by a step
     /// back), and so does a pending AP's silence (it is neither dropped and listed as new
     /// at its next inform, nor kept for the step). An adoption goes by the monotonic clock
-    /// (`Adopting::started`), and so do the clients' association starts
-    /// (`ClientView::assoc_start`): nothing to move.
+    /// (`Adopting::started`), and the clients' association starts by the one that counts a
+    /// suspend (`ClientView::assoc_start`): nothing to move.
     ///
     /// Only what was set before the jump is moved. The jump is found at the input after it,
     /// so a forget pressed, a pending AP's inform, an upgrade command sent or a scan begun in
@@ -2226,14 +2234,14 @@ fn device_view(ts: Ts, snap: Snapshot, prev: Option<DeviceView>) -> (DeviceView,
 }
 
 /// How far apart two APs' times for the start of a client's association may be
-/// and still be taken for one start: each is the instant an inform was received
+/// and still be taken for one start: each is the time an inform was received
 /// less the client's uptime in it, and an AP's uptimes go by its own clock and
 /// may be read a little before it sends them.
 const ASSOC_SLACK: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Whether `c`, listed by another AP than the one of the live view's `v` as associated
-/// since `listed`, leaves the view where it is (both starts on the monotonic clock:
-/// `ClientView::assoc_start`). A client is associated with one AP at a time, so an AP
+/// since `listed`, leaves the view where it is (both starts on the clock that counts a
+/// suspend: `ClientView::assoc_start`). A client is associated with one AP at a time, so an AP
 /// that still lists it after it went to another (until it times the client out) lists
 /// the older association:
 /// - one that started over [`ASSOC_SLACK`] before the view's is left out. A disconnected
@@ -2246,7 +2254,7 @@ const ASSOC_SLACK: std::time::Duration = std::time::Duration::from_secs(10);
 /// - one that started over the slack after the view's is a roam.
 ///
 /// Without both uptimes (as a view restored from the database), nothing is left out.
-fn left_out(v: &ClientView, c: &ClientSample, listed: Option<std::time::Instant>, devices: &BTreeMap<Mac, DeviceView>) -> bool {
+fn left_out(v: &ClientView, c: &ClientSample, listed: Option<crate::clock::Boot>, devices: &BTreeMap<Mac, DeviceView>) -> bool {
     let (Some(live), Some(listed)) = (v.assoc_start, listed) else { return false };
     let still_listed = || v.connected && devices.get(&v.sample.ap_mac).is_some_and(|d| d.online && d.last_full_inform <= v.last_seen);
     v.sample.ap_mac != c.ap_mac && (listed + ASSOC_SLACK < live || (listed <= live + ASSOC_SLACK && still_listed()))
@@ -2457,21 +2465,29 @@ mod tests {
     }
 
     /// The clocks the engine reads (see `Engine::read_clock`), as the test sets them: the
-    /// wall clock, the monotonic clock's seconds since they were put in, and whether a
-    /// capture is replayed (the engine has no time); else the engine's time is the wall clock's.
+    /// wall clock, the monotonic clock's seconds since they were put in, whether a capture
+    /// is replayed (the engine has no time; else the engine's time is the wall clock's), and
+    /// the seconds the host has been suspended since (the clock that counts a suspend is
+    /// that far ahead of the monotonic one).
     #[derive(Clone)]
-    struct Clocks(Arc<std::sync::Mutex<(Ts, u64, bool)>>);
+    struct Clocks(Arc<std::sync::Mutex<(Ts, u64, bool, u64)>>);
 
     impl Clocks {
         /// The engine reads these clocks, the wall clock at `wall`.
         fn on(engine: &mut Engine, wall: Ts) -> Clocks {
-            let clocks = Clocks(Arc::new(std::sync::Mutex::new((wall, 0, false))));
-            let (base, read) = (std::time::Instant::now(), clocks.0.clone());
+            let clocks = Clocks(Arc::new(std::sync::Mutex::new((wall, 0, false, 0))));
+            let (base, read) = (crate::clock::Reading::now(), clocks.0.clone());
             engine.clock = Box::new(move || {
-                let (wall, mono, replay) = *read.lock().unwrap();
-                (crate::clock::Reading { wall, at: base + std::time::Duration::from_secs(mono) }, (!replay).then_some(wall))
+                let (wall, mono, replay, slept) = *read.lock().unwrap();
+                let (at, boot) = (base.at + std::time::Duration::from_secs(mono), base.boot + std::time::Duration::from_secs(mono + slept));
+                (crate::clock::Reading { wall, at, boot }, (!replay).then_some(wall))
             });
             clocks
+        }
+
+        /// The host has been suspended for `secs` more (set the wall clock with `set`).
+        fn sleep(&self, secs: u64) {
+            self.0.lock().unwrap().3 += secs;
         }
 
         fn set(&self, wall: Ts, mono: u64) {
@@ -2737,6 +2753,55 @@ mod tests {
             sent.extend(rate_updates(&h));
         }
         assert_eq!((events(&mut h), view(&h, C1), sent), (vec![], (AP2.to_string(), true), vec![]));
+    }
+
+    #[test]
+    fn a_client_that_roams_while_the_host_is_suspended_is_on_its_new_ap_after_the_resume() {
+        let mut h = harness();
+        h.live.write().unwrap().state = Some(Arc::new(json!({
+            "usergroup": [{ "_id": "slow", "name": "Slow", "qos_rate_max_down": 2000, "qos_rate_max_up": 500 }],
+            "wlanconf": [{ "name": "Home" }],
+            "clients": [{ "mac": C1, "usergroup_id": "slow" }],
+        })));
+        let clocks = Clocks::on(&mut h.engine, 10_000);
+        // The client as an AP lists it (its uptime, by the APs' clocks; not listed when None) in an inform read
+        // `real` seconds into the run and handled at `handled`, the host suspended for `slept` seconds of them.
+        let feed = |h: &mut Harness, (real, handled): (Ts, Ts), slept: Ts, ap: &str, uptime: Option<Ts>| {
+            clocks.set(10_000 + handled, (handled - slept) as u64);
+            let sta: Vec<Value> = uptime.into_iter().map(|u| json!({ "mac": C1, "signal": -60, "uptime": u })).collect();
+            let vap = json!({ "bssid": format!("{ap}-b"), "essid": "Home", "radio": "na", "channel": 36, "usage": "user", "sta_table": sta });
+            h.engine.handle(Input::Inform { ts: 10_000 + real, payload: json!({ "mac": ap, "uptime": 1000 + real, "vap_table": [vap] }) });
+        };
+        let mut limits = crate::ratelimit::Limits::default();
+        let mut rate_updates = |h: &Harness| -> Vec<Mac> { crate::ratelimit::due(&h.live.read().unwrap(), &mut limits).into_iter().map(|(ap, _)| ap).collect() };
+        let on = |h: &Harness| h.live.read().unwrap().clients[&C1.parse().unwrap()].sample.ap_mac.to_string();
+        // On AP1 since 500 s before the run.
+        for real in (0..80).step_by(10) {
+            feed(&mut h, (real, real), 0, AP1, Some(500 + real));
+            feed(&mut h, (real + 5, real + 5), 0, AP2, None);
+        }
+        assert_eq!(events(&mut h), [("ap_seen", None), ("client_connected", Some(C1.into())), ("ap_seen", None)]);
+        assert_eq!(rate_updates(&h), [AP1.parse::<Mac>().unwrap()]);
+        // The host is suspended for an hour at 80; the client goes to AP2 at 1880. AP2's listing after the resume
+        // is a roam at once, though AP1 has not let go of it yet and lists the older association.
+        clocks.sleep(3600);
+        feed(&mut h, (3685, 3685), 3600, AP2, Some(3685 - 1880));
+        assert_eq!((events(&mut h), on(&h), rate_updates(&h)), (vec![("client_roamed", Some(C1.into()))], AP2.to_string(), vec![AP2.parse().unwrap()]));
+        let mut sent = Vec::new();
+        for real in (3690..3750).step_by(10) {
+            feed(&mut h, (real, real), 3600, AP1, Some(500 + real));
+            sent.extend(rate_updates(&h));
+            feed(&mut h, (real + 5, real + 5), 3600, AP2, Some(real + 5 - 1880));
+            sent.extend(rate_updates(&h));
+        }
+        assert_eq!((events(&mut h), on(&h), sent), (vec![], AP2.to_string(), vec![]));
+        // AP1's inform read at 3755 waits in the queue across another hour's suspend: still the older association.
+        clocks.sleep(3600);
+        feed(&mut h, (3755, 7356), 7200, AP1, Some(500 + 3755));
+        sent = rate_updates(&h);
+        feed(&mut h, (7360, 7360), 7200, AP2, Some(7360 - 1880));
+        sent.extend(rate_updates(&h));
+        assert_eq!((events(&mut h), on(&h), sent), (vec![], AP2.to_string(), vec![]));
     }
 
     #[test]
@@ -3039,7 +3104,7 @@ mod tests {
         let started = live.adoption.adopting[&ap2].started;
         assert_eq!(live.adoption.adopting[&ap2].since, 5, "shown as it started");
         // Not finished without the reset, nor the adoption timed out, for the time the clock skipped.
-        let at = |wall: Ts, after: std::time::Duration| Reading { wall, at: started + after };
+        let at = |wall: Ts, after: std::time::Duration| Reading::awake(wall, started + after);
         assert!(overdue(&mut live, at(jumped, std::time::Duration::from_secs(5))).is_empty());
         assert!(live.adoption.adopting.contains_key(&ap2));
         assert_eq!(overdue(&mut live, at(605 + FORGET_TIMEOUT, std::time::Duration::from_secs(5))), [ap1], "once its own time is up");
@@ -3064,7 +3129,7 @@ mod tests {
         h.engine.handle(Input::Tick(jumped));
         let mut live = h.live.write().unwrap();
         // The forget loop's next round drops none of them, and their next informs are no new ones (no ap_pending).
-        assert!(overdue(&mut live, crate::clock::Reading { wall: jumped + 10, at: std::time::Instant::now() }).is_empty());
+        assert!(overdue(&mut live, crate::clock::Reading::awake(jumped + 10, std::time::Instant::now())).is_empty());
         assert_eq!(live.adoption.pending.len(), 3);
         for ap in aps {
             assert!(!note_pending(&mut live, json!({ "mac": ap, "model": "U6M" }), false, jumped + 20, source), "{ap}");
@@ -3103,7 +3168,7 @@ mod tests {
         assert_eq!((live.adoption.forgetting[&ap1], live.adoption.forgetting[&ap2]), (605, jumped - 2), "only the forget pressed before it has the time back");
         assert_eq!((live.adoption.pending[&early].last_seen, live.adoption.pending[&late].last_seen), (605, jumped - 1));
         assert_eq!(live.firmware.current.as_ref().and_then(|j| j.expires), Some(jumped - 1 + 450), "the upgrade sent after it keeps its deadline");
-        let at = |wall: Ts| crate::clock::Reading { wall, at: std::time::Instant::now() };
+        let at = |wall: Ts| crate::clock::Reading::awake(wall, std::time::Instant::now());
         assert_eq!(overdue(&mut live, at(605 + FORGET_TIMEOUT)), [ap1]);
         assert_eq!(overdue(&mut live, at(jumped - 2 + FORGET_TIMEOUT)), [ap2], "the one pressed after it times out after FORGET_TIMEOUT");
     }
@@ -3147,7 +3212,7 @@ mod tests {
             assert_eq!((live.adoption.forgetting[&before], live.adoption.forgetting[&after]), (moved, back), "only the forget pressed before it is moved");
             assert_eq!(live.adoption.pending[&pending].last_seen, moved);
             assert_eq!(live.firmware.current.as_ref().and_then(|j| j.expires), Some(moved + 450));
-            let read = |wall: Ts| crate::clock::Reading { wall, at: std::time::Instant::now() };
+            let read = |wall: Ts| crate::clock::Reading::awake(wall, std::time::Instant::now());
             assert_eq!(overdue(&mut live, read(moved + FORGET_TIMEOUT - 1)), [], "nothing early");
             assert_eq!(overdue(&mut live, read(moved + FORGET_TIMEOUT)), [before], "the forget pressed before the step times out on time");
             assert_eq!(overdue(&mut live, read(back + FORGET_TIMEOUT)), [after]);
@@ -3223,7 +3288,7 @@ mod tests {
         }
         // The loop's own clocks: the wall clock as the engine's, the monotonic one from its start.
         let base = std::time::Instant::now();
-        let at = |wall: Ts, mono: u64| Reading { wall, at: base + std::time::Duration::from_secs(mono) };
+        let at = |wall: Ts, mono: u64| Reading::awake(wall, base + std::time::Duration::from_secs(mono));
         let mut rounds = Rounds::new(at(5, 0));
         let round = |h: &Harness, rounds: &mut Rounds, read: Reading| {
             let mut live = h.live.write().unwrap();

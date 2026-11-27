@@ -1281,7 +1281,7 @@ mod tests {
     /// monotonic clock `mono` seconds after `base`.
     fn check_at(w: &mut Watcher, base: std::time::Instant, now: Ts, wall: Ts, mono: Ts) {
         let handled = w.jump_mark();
-        w.status(Some(now), handled, clock::Reading { wall, at: base + Duration::from_secs(mono as u64) });
+        w.status(Some(now), handled, clock::Reading::awake(wall, base + Duration::from_secs(mono as u64)));
     }
 
     /// What live subscribers were told: (action, alert key).
@@ -1731,7 +1731,7 @@ mod tests {
         // As `spawn` starts it, the clocks read after the start.
         let start = async || {
             let mut w = Watcher::start(w.store.clone(), w.book.writer.clone(), live.clone(), w.book.tx.clone(), 1000, &none).await;
-            w.aps.last_read = Some(clock::Reading { wall: 1000, at: base });
+            w.aps.last_read = Some(clock::Reading::awake(1000, base));
             w
         };
         // The first check on time is no jump.
@@ -1747,7 +1747,7 @@ mod tests {
         // clocks without judging a jump, here even one of the wall clock during the replay.
         let mut replayed = start().await;
         for k in 0..20 {
-            replayed.status(None, 0, clock::Reading { wall: 1000 + FIRST_CHECK + 30 * k, at: base + Duration::from_secs((FIRST_CHECK + 30 * k) as u64) });
+            replayed.status(None, 0, clock::Reading::awake(1000 + FIRST_CHECK + 30 * k, base + Duration::from_secs((FIRST_CHECK + 30 * k) as u64)));
         }
         check_at(&mut replayed, base, 1000 + FIRST_CHECK + 1200, 1000 + FIRST_CHECK + 1200, FIRST_CHECK + 600);
         assert_eq!(replayed.aps.started, 1000);
