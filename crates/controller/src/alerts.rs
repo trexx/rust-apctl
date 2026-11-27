@@ -268,9 +268,9 @@ struct ApWatch {
     flapping_day: HashMap<Mac, Ts>,
     /// The site's time zone (UTC without one): its days, and the times of day alerts name.
     tz: Option<String>,
-    /// When the watcher started, or the wall clock last jumped ahead (see
-    /// [`ApWatch::checked`]): an AP not heard from since (and not down already)
-    /// is given [`UNHEARD_AFTER`] from then.
+    /// When the watcher started, or the wall clock last jumped ahead, moved back with a
+    /// step back (see [`ApWatch::checked`]): an AP not heard from since (and not down
+    /// already) is given [`UNHEARD_AFTER`] from then.
     started: Ts,
     /// The clocks as the last status check read them, or `spawn` after the start (none
     /// while the engine has no time: see [`Watcher::status`]).
@@ -342,15 +342,32 @@ impl ApWatch {
     }
 
     /// Notes a status check at `now` (the engine's time), with the clocks read then
-    /// (`read`). A forward jump of the wall clock since the last reading (see
+    /// (`read`). A jump ahead of the wall clock since the last reading (see
     /// [`clock::jump`]: the host suspended and resumed, a step of its clock) counts
     /// as a restart: an AP not heard from since is given its time from now, as after
-    /// the start. A late check, or a change of the engine's time against the wall
-    /// clock (a capture's lag), is none. The jump in seconds, if there was one.
-    fn checked(&mut self, now: Ts, read: clock::Reading) -> Option<Ts> {
+    /// the start. A step back moves the watcher's own times from before it back with
+    /// it (the start, the drops and the alerts sent, the APs' last contact while down,
+    /// the health alerts' cooldowns), as the engine does the APs' last contact, so no
+    /// offline alert, limit or cooldown is put off by it. A late check, or a change of
+    /// the engine's time against the wall clock (a capture's lag), is none. The jump,
+    /// if there was one.
+    fn checked(&mut self, now: Ts, read: clock::Reading, cleared: &mut HashMap<OpenKey, Ts>) -> Option<clock::Jump> {
         let jump = self.last_read.replace(read).and_then(|last| clock::jump(last, read));
-        if jump.is_some() {
-            self.started = now;
+        match jump {
+            Some(j) if j.by > 0 => self.started = now,
+            Some(j) => {
+                // The watcher's times are the engine's: on the wall clock less the capture's lag now.
+                let lag = read.wall - now;
+                let mv = |t: &mut Ts| {
+                    if j.before(*t + lag) {
+                        *t += j.by;
+                    }
+                };
+                mv(&mut self.started);
+                self.sent.values_mut().chain(self.drops.values_mut()).flatten().for_each(mv);
+                self.down.values_mut().chain(cleared.values_mut()).for_each(mv);
+            }
+            None => {}
         }
         jump
     }
@@ -782,8 +799,10 @@ impl Watcher {
             self.aps.last_read = None;
             return;
         };
-        if let Some(by) = self.aps.checked(now, read) {
-            tracing::info!("the wall clock jumped ahead by about {by} s: APs not heard from since are given their time from now");
+        match self.aps.checked(now, read, &mut self.cleared).map(|j| j.by) {
+            Some(by) if by > 0 => tracing::info!("the wall clock jumped ahead by about {by} s: APs not heard from since are given their time from now"),
+            Some(by) => tracing::info!("the wall clock was set back by about {} s: the APs' silence and the alerts' limits are counted back with it", -by),
+            None => {}
         }
         self.status_tick(now);
     }
@@ -1564,6 +1583,33 @@ mod tests {
         check_at(&mut w, base, 1750 + UNHEARD_AFTER, 1750 + UNHEARD_AFTER, 150 + UNHEARD_AFTER);
         assert_eq!(told(&mut rx), [("raised", "ap_offline")]);
         assert!(w.book.open.contains_key(&(Key::ApOffline, Entity::Ap(quiet))));
+    }
+
+    #[tokio::test]
+    async fn a_step_back_of_the_clock_puts_off_no_offline_alert_and_keeps_a_cooldown() {
+        let (mut w, mut rx, _dir) = watcher();
+        let ap: Mac = "02:00:00:00:00:01".parse().unwrap();
+        let last_seen = |w: &Watcher, t: Ts| w.live.write().unwrap().known_devices.insert(ap, crate::engine::KnownDevice { last_seen: t, ..Default::default() });
+        w.aps.started = 1000;
+        let cooling = (Key::BusyChannel, Entity::Radio(ap, "na".into()));
+        w.cleared.insert(cooling.clone(), 1200);
+        let base = std::time::Instant::now();
+        for now in (1030..=1300).step_by(STATUS_EVERY as usize) {
+            last_seen(&w, now);
+            check_at(&mut w, base, now, now, now - 1030);
+        }
+        // The clock is set two hours back, and the engine moves the AP's last contact back with it.
+        const BACK: Ts = -7200;
+        last_seen(&w, 1300 + BACK);
+        check_at(&mut w, base, 1330 + BACK, 1330 + BACK, 300);
+        assert_eq!((w.aps.started, w.cleared[&cooling]), (1000 + BACK, 1200 + BACK), "the start and the cooldown are moved back");
+        // The AP stays silent: offline OFFLINE_AFTER after its last contact, as without the step.
+        for now in (1360..1300 + OFFLINE_AFTER).step_by(STATUS_EVERY as usize) {
+            check_at(&mut w, base, now + BACK, now + BACK, now - 1030);
+        }
+        assert!(told(&mut rx).is_empty());
+        check_at(&mut w, base, 1300 + OFFLINE_AFTER + BACK, 1300 + OFFLINE_AFTER + BACK, 270 + OFFLINE_AFTER);
+        assert_eq!(told(&mut rx), [("raised", "ap_offline")]);
     }
 
     #[tokio::test]

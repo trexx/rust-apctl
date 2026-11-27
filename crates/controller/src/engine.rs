@@ -553,11 +553,13 @@ pub struct Engine {
     alerts: Option<crate::alerts::Sink>,
     /// The time of this run's first tick (the capture's time in shadow mode).
     first_tick: Option<Ts>,
-    /// When the wall clock last jumped ahead (see `clock_jumped`); `Ts::MIN` if it never did.
+    /// When the wall clock last jumped ahead (see `clock_jumped`), moved back with a step
+    /// back; `Ts::MIN` if it never did.
     resumed: Ts,
-    /// How the clocks are read (see `read_clock`), and their last reading.
+    /// How the clocks are read (see `read_clock`), their last reading, and the jump it found.
     clock: ReadClock,
     last_read: Option<crate::clock::Reading>,
+    jumped: Option<crate::clock::Jump>,
     /// Each AP's last push as stored before this run (its secrets masked): what
     /// the pushes to it are compared with, each field until a push carries it.
     stored_config: HashMap<Mac, PushedConfig>,
@@ -583,7 +585,7 @@ impl Engine {
                 let read = crate::clock::Reading::now();
                 (read, Some(read.wall))
             }),
-            last_read: None, stored_config: HashMap::new(),
+            last_read: None, jumped: None, stored_config: HashMap::new(),
         }
     }
 
@@ -1690,56 +1692,86 @@ impl Engine {
     /// input's reading of the two clocks (see `read_clock`): when an inform was received,
     /// however long it waited. A capture replayed maps onto it the same way, by the wall
     /// clock now: its times keep their spacing, and its last ones meet the live feed's.
-    /// A time ahead of the reading (as after a step back) is taken as now.
+    /// A time ahead of the reading is taken as now.
     fn instant_of(&self, ts: Ts) -> Option<std::time::Instant> {
         let read = self.last_read?;
-        read.at.checked_sub(std::time::Duration::from_secs(u64::try_from(read.wall - ts).unwrap_or(0)))
+        // A time from before a jump this reading found is measured from the clock as it was.
+        let waited = read.wall - ts - self.jumped.filter(|j| j.before(ts)).map_or(0, |j| j.by);
+        read.at.checked_sub(std::time::Duration::from_secs(u64::try_from(waited).unwrap_or(0)))
     }
 
-    /// Reads the clocks before an input is handled: a jump of the wall clock since the last
-    /// input (see [`crate::clock::jump`]) is acted on before any inform is measured across
-    /// it. A queue that stalled, or an input handled late, is no jump. While a capture is
-    /// replayed (the engine has no time of its own) one is not acted on.
+    /// Reads the clocks before an input is handled: a jump of the wall clock either way
+    /// since the last input (see [`crate::clock::jump`]) is acted on before any inform is
+    /// measured across it. A queue that stalled, or an input handled late, is no jump. While
+    /// a capture is replayed (the engine has no time of its own) one is not acted on.
     fn read_clock(&mut self) {
         let (read, now) = (self.clock)();
-        let jumped = self.last_read.replace(read).and_then(|last| crate::clock::jump(last, read));
-        if let (Some(by), Some(now)) = (jumped, now) {
-            self.clock_jumped(now, by, read.wall - by);
+        self.jumped = self.last_read.replace(read).and_then(|last| crate::clock::jump(last, read));
+        if let (Some(j), Some(now)) = (self.jumped, now) {
+            self.clock_jumped(now, j);
         }
     }
 
-    /// The wall clock jumped ahead by `by` seconds, found at `now` (the engine's time).
-    /// While it did nothing was heard because nothing was listening (or no time passed at
-    /// all), so the moment counts as a start of the run does: `tick` counts the silence of
-    /// the APs and the clients from it, an AP's uptime is compared over the time since it
-    /// (`lifecycle_events`), an upgrade or a forget under way gets the time back (a forget
-    /// is not finished without the reset for the time the clock skipped; an adoption goes by
-    /// the monotonic clock: `Adopting::started`), and so does a pending AP's silence (it is
-    /// not dropped, and listed as new at its next inform). The clients' association starts
-    /// are on the monotonic clock (`ClientView::assoc_start`): nothing to move.
+    /// The wall clock jumped by `j.by` seconds, found at `now` (the engine's time).
+    ///
+    /// Ahead: while it did nothing was heard because nothing was listening (or no time
+    /// passed at all), so the moment counts as a start of the run does: `tick` counts the
+    /// silence of the APs and the clients from it, and an AP's uptime is compared over the
+    /// time since it (`lifecycle_events`).
+    ///
+    /// Back: every wall time a silence or a timeout is counted from is moved back with the
+    /// clock, so none is put off by the step: the APs' and the clients' last contact (and an
+    /// AP's last full inform, which a client's is compared with), the start of the run and
+    /// the last jump ahead, the last pruning, an isolated AP's last report and the scans
+    /// under way. Nothing stored is rewritten.
+    ///
+    /// Either way an upgrade or a forget under way gets the time back (a forget is not
+    /// finished without the reset for the time the clock skipped, nor put off by a step
+    /// back), and so does a pending AP's silence (it is neither dropped and listed as new
+    /// at its next inform, nor kept for the step). An adoption goes by the monotonic clock
+    /// (`Adopting::started`), and so do the clients' association starts
+    /// (`ClientView::assoc_start`): nothing to move.
     ///
     /// Only what was set before the jump is moved. The jump is found at the input after it,
-    /// so a forget pressed, a pending AP's inform or an upgrade command sent in between (by
-    /// the API and the inform handler, on the wall clock) already has a time after it. Such a
-    /// time is past `before`, the wall clock's reading less `by`: the latest the clock can
-    /// have read before it jumped, one second more for the rounding of the two readings to
-    /// whole seconds. (An input gap longer than the jump would blur the two; the engine
-    /// handles one every tick.) The clients' views, and the upgrade's deadline but for the
-    /// one its command sets, are set only by the engine, which reads the clocks before each
-    /// input: all of those predate the jump. The reading is noted in `Adoption::jump_handled`,
-    /// which the forget loop waits for after it finds a jump itself.
-    fn clock_jumped(&mut self, now: Ts, by: Ts, before: Ts) {
-        tracing::warn!("the clock jumped {by}s ahead (suspended, or set): the APs' and the clients' silence is counted from now");
-        self.resumed = now;
-        let earlier = |t: Ts| t <= before + 1;
+    /// so a forget pressed, a pending AP's inform, an upgrade command sent or a scan begun in
+    /// between (by the API, the inform handler and Channel AI, on the wall clock) already has
+    /// a time after it, which `Jump::before` tells. What the engine sets (the live view's
+    /// devices and clients, its own times, the upgrade's deadline but for the one its command
+    /// sets) it sets only after it reads the clocks: all of that predates the jump. The
+    /// reading is noted in `Adoption::jump_handled`, which the forget loop waits for after it
+    /// finds a jump ahead itself.
+    fn clock_jumped(&mut self, now: Ts, j: crate::clock::Jump) {
+        let by = j.by;
+        if by > 0 {
+            tracing::warn!("the clock jumped {by}s ahead (suspended, or set): the APs' and the clients' silence is counted from now");
+            self.resumed = now;
+        } else {
+            tracing::warn!("the clock was set {}s back: the APs' and the clients' silence, and the timeouts under way, are counted back with it", -by);
+            if self.resumed != Ts::MIN {
+                self.resumed += by;
+            }
+            self.first_tick.iter_mut().for_each(|t| *t += by);
+            self.last_prune += by;
+            self.isolated.values_mut().for_each(|t| *t += by);
+        }
         let mut live = self.live.write().unwrap();
-        if let Some(j) = live.firmware.current.as_mut().filter(|j| j.sent_at.is_none_or(earlier)) {
-            j.expires.iter_mut().for_each(|e| *e += by);
+        if let Some(job) = live.firmware.current.as_mut().filter(|job| job.sent_at.is_none_or(|t| j.before(t))) {
+            job.expires.iter_mut().for_each(|e| *e += by);
         }
         let a = &mut live.adoption;
-        a.jump_handled = before + by;
-        a.forgetting.values_mut().filter(|t| earlier(**t)).for_each(|t| *t += by);
-        a.pending.values_mut().filter(|p| earlier(p.last_seen)).for_each(|p| p.last_seen += by);
+        a.jump_handled = j.wall;
+        a.forgetting.values_mut().filter(|t| j.before(**t)).for_each(|t| *t += by);
+        a.pending.values_mut().filter(|p| j.before(p.last_seen)).for_each(|p| p.last_seen += by);
+        if by < 0 {
+            for d in live.devices.values_mut() {
+                d.last_seen += by;
+                d.last_full_inform += by;
+                d.last_config_push.iter_mut().for_each(|t| *t += by);
+            }
+            live.known_devices.values_mut().for_each(|k| k.last_seen += by);
+            live.clients.values_mut().for_each(|c| c.last_seen += by);
+            live.scans.values_mut().filter(|s| j.before(s.started)).for_each(|s| s.started += by);
+        }
     }
 
     /// Time-based transitions: APs going quiet and clients disappearing.
@@ -3035,6 +3067,63 @@ mod tests {
     }
 
     #[test]
+    fn after_a_step_back_of_the_clock_silences_and_timeouts_are_counted_on_time() {
+        use crate::adopt::{FORGET_TIMEOUT, note_pending, overdue};
+        let mut h = harness();
+        let clocks = Clocks::on(&mut h.engine, 10_000);
+        const BACK: Ts = -7200;
+        // The wall clock at `mono` seconds into the run, `step` off it, set for the engine to read.
+        let at = |mono: Ts, step: Ts| {
+            clocks.set(10_000 + mono + step, mono as u64);
+            10_000 + mono + step
+        };
+        let mac = |m: &str| m.parse::<Mac>().unwrap();
+        let (before, after, pending) = (mac("02:00:00:00:00:03"), mac("02:00:00:00:00:04"), mac("02:00:00:00:00:07"));
+        // AP1 and AP2 inform every 10 s, AP2 with the client; a forget, a pending AP and an upgrade at 50.
+        for mono in (0..100).step_by(10) {
+            let ts = at(mono, 0);
+            h.engine.handle(Input::Inform { ts, payload: inform(AP1, 1000 + mono, &[]) });
+            h.engine.handle(Input::Inform { ts, payload: inform(AP2, 1000 + mono, &[(C1, "b2")]) });
+            if mono == 50 {
+                let mut live = h.live.write().unwrap();
+                live.adoption.forgetting.insert(before, ts);
+                note_pending(&mut live, json!({ "mac": pending.to_string(), "model": "U6M" }), false, ts, "192.0.2.1".parse().unwrap());
+                live.firmware.current = Some(crate::firmware::Job {
+                    mac: mac(AP2), name: None, from: None, target: "6.8.2".into(), url: String::new(), md5: None, sha256: None,
+                    state: crate::firmware::JobState::Sent, sent_at: Some(ts), expires: Some(ts + 450),
+                });
+            }
+        }
+        events(&mut h);
+        // The clock is set two hours back; before the engine's next input another forget is pressed.
+        let back = at(105, BACK);
+        h.live.write().unwrap().adoption.forgetting.insert(after, back);
+        h.engine.handle(Input::Tick(back));
+        {
+            let mut live = h.live.write().unwrap();
+            let moved = 10_050 + BACK;
+            assert_eq!((live.adoption.forgetting[&before], live.adoption.forgetting[&after]), (moved, back), "only the forget pressed before it is moved");
+            assert_eq!(live.adoption.pending[&pending].last_seen, moved);
+            assert_eq!(live.firmware.current.as_ref().and_then(|j| j.expires), Some(moved + 450));
+            let read = |wall: Ts| crate::clock::Reading { wall, at: std::time::Instant::now() };
+            assert_eq!(overdue(&mut live, read(moved + FORGET_TIMEOUT - 1)), [], "nothing early");
+            assert_eq!(overdue(&mut live, read(moved + FORGET_TIMEOUT)), [before], "the forget pressed before the step times out on time");
+            assert_eq!(overdue(&mut live, read(back + FORGET_TIMEOUT)), [after]);
+        }
+        // AP1 goes silent at 90, and AP2 no longer lists the client from 110: both are gone 60 s on, as without the step.
+        let mut gone = Vec::new();
+        for mono in (110..=200).step_by(5) {
+            let ts = at(mono, BACK);
+            if mono % 10 == 0 {
+                h.engine.handle(Input::Inform { ts, payload: inform(AP2, 1000 + mono, &[]) });
+            }
+            h.engine.handle(Input::Tick(ts));
+            gone.extend(events(&mut h).into_iter().map(|(kind, c)| (mono, kind, c)));
+        }
+        assert_eq!(gone, [(155, "ap_offline", None), (155, "client_disconnected", Some(C1.into()))]);
+    }
+
+    #[test]
     fn the_forget_loop_judges_nothing_after_a_jump_until_the_engine_has_handled_it() {
         use crate::adopt::{FORGET_TIMEOUT, Rounds, note_pending, overdue};
         use crate::clock::Reading;
@@ -3121,7 +3210,7 @@ mod tests {
         assert_eq!(resumed(&h), Ts::MIN);
         h.engine.handle(Input::Inform { ts: 50, payload: inform(AP1, 5, &[]) });
         assert_eq!(events(&mut h), [("ap_restarted", None)]);
-        // A step back is none, nor is the time after it.
+        // A step back is no jump ahead, nor is the time after it.
         clocks.set(445, 46);
         h.engine.handle(Input::Tick(55));
         clocks.set(455, 56);

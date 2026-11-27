@@ -105,9 +105,9 @@ pub struct Adoption {
     pub forgetting: HashMap<Mac, Ts>,
     /// APs whose adoption's record edit is under way (see [`Claim`]).
     pub starting: HashSet<Mac>,
-    /// The wall clock's reading at which the engine last gave the forgets and the pending
-    /// APs the time a jump of it skipped (`Engine::clock_jumped`); 0 if it never did. The
-    /// forget loop waits for it after a jump (see [`Rounds`]).
+    /// The wall clock's reading at which the engine last moved the forgets' and the pending
+    /// APs' times with a jump of it, either way (`Engine::clock_jumped`); 0 if it never did.
+    /// The forget loop waits for it after a jump ahead (see [`Rounds`]).
     pub jump_handled: Ts,
 }
 
@@ -455,12 +455,14 @@ pub fn spawn(s: AppState) {
 /// handle it before it judges by the times as they are.
 const JUMP_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// The forget loop's rounds. After a jump of the wall clock that a round finds
+/// The forget loop's rounds. After a jump ahead of the wall clock that a round finds
 /// ([`clock::jump`]), the forgets and the pending APs are not judged until the engine
 /// has given them the time back (`Engine::clock_jumped`, which it does at its next input,
 /// within a tick or as long as it is busy): until [`Adoption::jump_handled`] is later
 /// than the latest the clock can have read before this jump. After [`JUMP_WAIT`] the
-/// loop judges anyway, and says so.
+/// loop judges anyway, and says so. A step back is not waited for: until the engine
+/// moves their times back, the forgets and the pending APs look newer than they are, so
+/// none is judged early.
 pub(crate) struct Rounds {
     last: clock::Reading,
     /// The jump waited for: the latest the wall clock read before it, and when it was found.
@@ -474,8 +476,8 @@ impl Rounds {
 
     /// Whether the round at `read` judges, with `handled` the engine's [`Adoption::jump_handled`].
     pub(crate) fn judge(&mut self, read: clock::Reading, handled: Ts) -> bool {
-        if let Some(by) = clock::jump(std::mem::replace(&mut self.last, read), read) {
-            self.waiting = Some((read.wall - by, read.at));
+        if let Some(j) = clock::jump(std::mem::replace(&mut self.last, read), read).filter(|j| j.by > 0) {
+            self.waiting = Some((read.wall - j.by, read.at));
         }
         let Some((before, found)) = self.waiting else { return true };
         // A second for the rounding of the readings to whole seconds, as the engine's.
@@ -1028,5 +1030,7 @@ mod tests {
         }
         assert!(rounds.judge(at(1040, 140), 5), "two minutes after it was found");
         assert!(rounds.judge(at(1050, 150), 5), "and on, without waiting again");
+        // A step back is not waited for: the times it leaves only look newer than they are.
+        assert!(rounds.judge(at(1060 - 3600, 160), 1050), "set an hour back");
     }
 }
