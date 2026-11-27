@@ -1621,11 +1621,13 @@ export function useLiveUpdates(): void {
             // A plan run or a channel change can change the plan, and what the radios hear.
             for (const key of [keys.rfPlan(), keys.rfRadios(), keys.rfNeighbors(), keys.rfLinks()]) invalidate(key, 5000);
           }
-          // A scan, including one started in another tab: what the radios hear changes. The status lists it until a later full
-          // inform, polls while it does, and `useChannelAi` refetches the plan, neighbours and links once it is done.
+          // A scan, including one started in another tab: what the radios hear changes, the plan and the links with it, as their
+          // rows commit (a page without Channel AI on screen, as the AP spacing panel, has nothing else to follow it). The status lists
+          // the scan until a later full inform, polls while it does, and `useChannelAi` refetches the plan, neighbours and links once
+          // it is done; only a status on screen reads `scanAnnounced`.
           if (msg.kind === "ap_scan_done") {
-            for (const key of [keys.rfRadios(), keys.rfNeighbors()]) invalidate(key, 5000);
-            scanAnnounced = true;
+            for (const key of [keys.rfPlan(), keys.rfRadios(), keys.rfNeighbors(), keys.rfLinks()]) invalidate(key, 5000, true);
+            scanAnnounced = qc.getQueryCache().findAll({ queryKey: keys.channelAi(), type: "active" }).length > 0;
           }
           if (msg.kind === "channel_plan" || msg.kind === "ap_scan_done") invalidate(keys.channelAi());
           if (msg.kind === "network_threat") invalidate(keys.threats(), 0, true);
@@ -1977,8 +1979,9 @@ const scansDone = (prev: ChannelAiStatus | undefined, next: ChannelAiStatus): st
   [...new Set(prev?.scans.map((s) => s.band))].filter((band) => !next.scans.some((s) => s.band === band));
 
 /**
- * Set by an AP's `ap_scan_done`, cleared by the next status fetch, whatever it lists: when that fetch already lists no scan (the inform
- * that told of the scan ended it too, so this tab never saw it listed), the scan is done all the same; when it still lists one,
+ * Set by an AP's `ap_scan_done` while a status is on screen (else cleared), cleared by the next status fetch, whatever it lists: when
+ * that fetch already lists no scan (an inform since the notification ended it, so this tab never saw it listed), the scan is done all
+ * the same, and the follow-up runs `STORED` ms after that fetch, so it also has that inform's rows; when it still lists one,
  * `scansDone` tells when it is.
  */
 let scanAnnounced = false;
