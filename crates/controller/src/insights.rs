@@ -304,7 +304,8 @@ pub(crate) fn client_rises(c: &Connection, tier: usize, from: Ts, to: Ts) -> any
     // From a sample before the window, so the first step in it is known.
     let mut rows = stmt.query([from - look_behind(tier), to])?;
     while let Some(r) = rows.next()? {
-        let (mac, ts, ap) = (r.get_ref(0)?.as_str()?, r.get::<_, Ts>(1)?, r.get_ref(2)?.as_str_or_null()?.unwrap_or_default());
+        let (mac, ts, ap_mac) = (r.get_ref(0)?.as_str()?, r.get::<_, Ts>(1)?, r.get_ref(2)?.as_str_or_null()?);
+        let ap = ap_mac.unwrap_or_default();
         let mut now = [None; 4];
         for (i, v) in now.iter_mut().enumerate() {
             *v = r.get(3 + i)?;
@@ -332,7 +333,8 @@ pub(crate) fn client_rises(c: &Connection, tier: usize, from: Ts, to: Ts) -> any
                 }
                 Ok((r.get::<_, Ts>(0)?, then))
             };
-            on.1 = rusqlite::OptionalExtension::optional(stmt.query_row(rusqlite::params![ts, mac, ap], sample))?;
+            // A sample without an AP steps from one without (bound as NULL, which `IS` matches).
+            on.1 = rusqlite::OptionalExtension::optional(stmt.query_row(rusqlite::params![ts, mac, ap_mac], sample))?;
         }
         let before = if per_ap { on.1 } else { cl.last };
         if let Some((_, prev)) = before.filter(|(pt, _)| ts >= from && interval(*pt, ts).is_some()) {
@@ -1365,6 +1367,12 @@ mod tests {
         }
         let rises = client_rises(&c, 0, 3000, 4000).unwrap();
         assert_eq!((on(&rises, Some("a")), on(&rises, Some("b"))), (vec![("twice".to_string(), [900.0, 1800.0, 900.0])], vec![("twice".to_string(), [60.0, 120.0, 60.0])]));
+        // A sample without an AP steps from the last one without, ten minutes before the window too.
+        for (ts, tx) in [(2400, 100.0), (3010, 150.0), (3020, 175.0)] {
+            c.execute("INSERT INTO client_stats (mac, ts, ap_mac, tx_bytes, rx_bytes) VALUES ('no-ap', ?1, NULL, ?2, 2 * ?2)", rusqlite::params![ts, tx]).unwrap();
+        }
+        let rises = client_rises(&c, 0, 3000, 4000).unwrap();
+        assert_eq!(rises["no-ap"], [(String::new(), [75.0, 150.0, 0.0, 0.0])]);
     }
 
     #[test]
