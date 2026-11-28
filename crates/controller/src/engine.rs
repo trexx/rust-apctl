@@ -587,6 +587,12 @@ pub struct Engine {
     /// When the wall clock last jumped ahead (see `clock_jumped`), moved back with a step
     /// back; `Ts::MIN` if it never did.
     resumed: Ts,
+    /// Each AP's last reported uptime, and when it was reported on the clock its restart is
+    /// told by (see `lifecycle_events`): the inform's time less any suspend it waited across in
+    /// the queue (`slept`), moved by the step of the wall clock in every jump since
+    /// (`Jump::step`), so it counts the time the host was suspended (the AP ran on) and not a
+    /// step of the clock either way. From the database at start (`restore`), as last stored.
+    uptimes: HashMap<Mac, (i64, Ts)>,
     /// How the clocks are read (see `read_clock`), their last reading, and the readings a
     /// jump is told by.
     clock: ReadClock,
@@ -624,7 +630,7 @@ impl Engine {
             writer, keys, renderer: None, live, counters, tx, radios: HashMap::new(), mcast_prev: HashMap::new(), bss_prev: HashMap::new(),
             logevents: Default::default(), isolated: HashMap::new(), last_prune: 0, written: Default::default(), syslog_unknown: HashMap::new(),
             syslog_ciphers: Default::default(), logs_announced: HashMap::new(), lines_dropped: (0, None), alerts: None, first_tick: None,
-            resumed: Ts::MIN, clock: Box::new(|| {
+            resumed: Ts::MIN, uptimes: HashMap::new(), clock: Box::new(|| {
                 let read = crate::clock::Reading::now();
                 (read, Some(read.wall))
             }),
@@ -702,6 +708,9 @@ impl Engine {
         let mut live = self.live.write().unwrap();
         for (mac, known, hash_id) in devices {
             let Ok(mac) = mac.parse::<Mac>() else { continue };
+            if let Some(up) = known.uptime {
+                self.uptimes.insert(mac, (up, known.last_seen));
+            }
             if let Some(h) = hash_id.as_deref().and_then(crate::syslog::parse_hash_id) {
                 live.set_hash_id(h, mac);
             }
@@ -837,7 +846,13 @@ impl Engine {
             let prev = live.devices.get(&mac);
             let known = if prev.is_none() { live.known_devices.get(&mac) } else { None };
             self.write_device_if_due(ts, &snap.ap, prev);
-            (lifecycle_events(ts, &snap.ap, prev, known, self.resumed), prev.is_none_or(|p| !p.online))
+            // On the clock of `uptimes`: a suspend the inform waited across in the queue passed after it was read.
+            let at = ts - Ts::try_from(self.slept.as_secs()).unwrap_or(0);
+            let events = lifecycle_events(ts, at, &snap.ap, prev, known, self.uptimes.get(&mac).copied());
+            if let Some(up) = snap.ap.uptime {
+                self.uptimes.insert(mac, (up, at));
+            }
+            (events, prev.is_none_or(|p| !p.online))
         };
         if snap.has_vap_table {
             self.radio_events(ts, &snap, &mut events);
@@ -1321,6 +1336,7 @@ impl Engine {
         }
         self.radios.remove(&mac);
         self.isolated.remove(&mac);
+        self.uptimes.remove(&mac);
         self.written.devices.remove(&mac);
         self.written.neighbors.remove(&mac);
         self.written.spectrum.remove(&mac);
@@ -1802,8 +1818,7 @@ impl Engine {
     ///
     /// Ahead: while it did nothing was heard because nothing was listening (or no time
     /// passed at all), so the moment counts as a start of the run does: `tick` counts the
-    /// silence of the APs and the clients from it, and an AP's uptime is compared over the
-    /// time since it (`lifecycle_events`).
+    /// silence of the APs and the clients from it.
     ///
     /// Back: every wall time a silence or a timeout is counted from is moved back with the
     /// clock, so none is put off by the step: the APs' and the clients' last contact (and an
@@ -1815,9 +1830,12 @@ impl Engine {
     ///
     /// Either way an upgrade or a forget under way gets the time back (a forget is not
     /// finished without the reset for the time the clock skipped, nor put off by a step
-    /// back). An adoption and a pending AP's silence go by the monotonic clock
-    /// (`Adopting::started`, `Pending::heard`), and the clients' association starts by the
-    /// one that counts a suspend (`ClientView::assoc_start`): nothing to move.
+    /// back), and the times of the APs' last reported uptimes (`uptimes`) are moved by the
+    /// step of the wall clock in the jump (`Jump::step`): an AP's uptime ran on while the host
+    /// was suspended, and made no step of the clock. An adoption and a pending AP's silence
+    /// go by the monotonic clock (`Adopting::started`, `Pending::heard`), and the clients'
+    /// association starts by the one that counts a suspend (`ClientView::assoc_start`):
+    /// nothing to move.
     ///
     /// Only what was set before the jump is moved. The jump is found at the input after it
     /// (in shadow mode, at the first after the capture shows it: see `read_clock`), so a forget
@@ -1830,6 +1848,8 @@ impl Engine {
     /// the alert watcher wait for after they find a jump themselves.
     fn clock_jumped(&mut self, now: Ts, j: crate::clock::Jump) {
         let by = j.by;
+        let step = j.step();
+        self.uptimes.values_mut().for_each(|(_, at)| *at += step);
         if by > 0 {
             tracing::warn!("the clock jumped {by}s ahead (suspended, or set): the APs' and the clients' silence is counted from now");
             self.resumed = now;
@@ -2198,14 +2218,15 @@ pub(crate) fn section_labels(cfg: &str, radios: &[crate::model::RadioSample]) ->
     out
 }
 
-/// An AP's comings and goings, from its inform and what was known of it:
-/// `prev` from this run, else `known` from the database. `resumed`: when the
-/// wall clock last jumped ahead (see `Engine::clock_jumped`).
-fn lifecycle_events(ts: Ts, a: &crate::model::ApSample, prev: Option<&DeviceView>, known: Option<&KnownDevice>, resumed: Ts) -> Vec<Event> {
+/// An AP's comings and goings, from its inform at `ts` and what was known of it:
+/// `prev` from this run, else `known` from the database, and its last reported
+/// uptime with when it was reported (`Engine::uptimes`), against this inform's
+/// time on the same clock, `at`.
+fn lifecycle_events(ts: Ts, at: Ts, a: &crate::model::ApSample, prev: Option<&DeviceView>, known: Option<&KnownDevice>, uptime: Option<(i64, Ts)>) -> Vec<Event> {
     let mac = a.mac;
     let mut events = Vec::new();
-    // What was last known of the AP: its uptime and when it reported it, and its version.
-    let (uptime, version) = match (prev, known) {
+    // What was last known of the AP: its version.
+    let version = match (prev, known) {
         (None, None) => {
             events.push(Event::device(ts, EventKind::ApSeen, mac, json!({ "ip": a.ip, "model": a.model, "version": a.version })));
             return events;
@@ -2214,23 +2235,23 @@ fn lifecycle_events(ts: Ts, a: &crate::model::ApSample, prev: Option<&DeviceView
             if !p.online {
                 events.push(Event::device(ts, EventKind::ApOnline, mac, json!({ "offline_for": ts - p.last_seen })));
             }
-            (p.snapshot.ap.uptime.map(|u| (u, p.snapshot.ap.ts)), &p.snapshot.ap.version)
+            &p.snapshot.ap.version
         }
         (None, Some(k)) => {
             // Reported offline before a restart: its return is reported now.
             if k.offline {
                 events.push(Event::device(ts, EventKind::ApOnline, mac, json!({ "offline_for": ts - k.last_seen })));
             }
-            (k.uptime.map(|u| (u, k.last_seen)), &k.version)
+            &k.version
         }
     };
     // Only what can be proved to have changed, in this run or while apctl was
     // away: up for less than it was then plus the time since (with a minute's
-    // slack), and a version other than a known one. The time since is counted
-    // from a jump of the clock at the earliest: what the clock skipped, the AP's
-    // uptime need not have.
-    if let (Some((old, at)), Some(up)) = (uptime, a.uptime)
-        && up.saturating_add(60) < old.saturating_add(ts - at.max(resumed))
+    // slack), and a version other than a known one. The time since leaves out
+    // the steps of the wall clock, which the AP's uptime did not make, and
+    // counts the time the host was suspended, which it did.
+    if let (Some((old, then)), Some(up)) = (uptime, a.uptime)
+        && up.saturating_add(60) < old.saturating_add(at - then)
     {
         events.push(Event::device(ts, EventKind::ApRestarted, mac, json!({ "uptime": up })));
     }
@@ -3106,6 +3127,44 @@ mod tests {
         let mut h = h.restarted();
         feed(&mut h, 2000);
         assert_eq!(events(&mut h), [("ap_online", None)]);
+    }
+
+    #[test]
+    fn an_ap_that_restarted_while_the_host_was_suspended_is_reported_and_a_step_of_the_clock_is_no_restart() {
+        const DAY: Ts = 86_400;
+        let mut h = harness();
+        let clocks = Clocks::on(&mut h.engine, 10_000);
+        h.engine.handle(Input::Inform { ts: 10_000, payload: inform(AP1, 100, &[]) });
+        h.engine.handle(Input::Inform { ts: 10_000, payload: inform(AP2, 5000, &[]) });
+        events(&mut h);
+        // The host is suspended for three days at 10 s. AP1 restarted on the first day and has been up two days
+        // at the resume; AP2 ran throughout.
+        clocks.sleep(3 * DAY as u64);
+        clocks.set(10_010 + 3 * DAY, 10);
+        h.engine.handle(Input::Inform { ts: 10_010 + 3 * DAY, payload: inform(AP1, 2 * DAY, &[]) });
+        h.engine.handle(Input::Inform { ts: 10_011 + 3 * DAY, payload: inform(AP2, 5011 + 3 * DAY, &[]) });
+        assert_eq!(events(&mut h), [("ap_restarted", None)]);
+        assert_eq!(stored(&h, EventKind::ApRestarted)[0]["uptime"], 2 * DAY);
+        // So for an AP known from the database, the host suspended before its first inform of the run.
+        let mut h = h.restarted();
+        let clocks = Clocks::on(&mut h.engine, 10_020 + 3 * DAY);
+        h.engine.handle(Input::Tick(10_020 + 3 * DAY));
+        clocks.sleep(3 * DAY as u64);
+        clocks.set(10_030 + 6 * DAY, 10);
+        h.engine.handle(Input::Inform { ts: 10_030 + 6 * DAY, payload: inform(AP1, DAY, &[]) });
+        h.engine.handle(Input::Inform { ts: 10_030 + 6 * DAY, payload: inform(AP2, 5030 + 6 * DAY, &[]) });
+        assert_eq!(events(&mut h), [("ap_restarted", None)]);
+        // The clock set an hour ahead, the APs up throughout: no restart, and one that does restart after it is found.
+        let mut h = harness();
+        let clocks = Clocks::on(&mut h.engine, 10_000);
+        h.engine.handle(Input::Inform { ts: 10_000, payload: inform(AP1, 1000, &[]) });
+        events(&mut h);
+        clocks.set(10_010 + 3600, 10);
+        h.engine.handle(Input::Inform { ts: 10_010 + 3600, payload: inform(AP1, 1010, &[]) });
+        assert_eq!(events(&mut h), []);
+        clocks.set(10_100 + 3600, 100);
+        h.engine.handle(Input::Inform { ts: 10_100 + 3600, payload: inform(AP1, 20, &[]) });
+        assert_eq!(events(&mut h), [("ap_restarted", None)]);
     }
 
     #[test]
