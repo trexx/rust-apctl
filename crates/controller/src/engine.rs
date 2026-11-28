@@ -3339,6 +3339,23 @@ mod tests {
     }
 
     #[test]
+    fn an_ap_that_restarts_around_a_step_back_of_the_clock_is_reported_restarted() {
+        let mut h = harness();
+        let clocks = Clocks::on(&mut h.engine, 10_000);
+        h.engine.handle(Input::Inform { ts: 10_000, payload: inform(AP1, 1000, &[]) });
+        h.engine.handle(Input::Inform { ts: 10_000, payload: inform(AP2, 2000, &[]) });
+        events(&mut h);
+        // The clock is set two hours back at 10 s, found at a tick. AP1 restarts; AP2 runs on.
+        clocks.set(10_010 - 7200, 10);
+        h.engine.handle(Input::Tick(10_010 - 7200));
+        clocks.set(10_040 - 7200, 40);
+        h.engine.handle(Input::Inform { ts: 10_040 - 7200, payload: inform(AP1, 5, &[]) });
+        h.engine.handle(Input::Inform { ts: 10_040 - 7200, payload: inform(AP2, 2040, &[]) });
+        assert_eq!(events(&mut h), [("ap_restarted", None)]);
+        assert_eq!(stored(&h, EventKind::ApRestarted)[0]["uptime"], 5);
+    }
+
+    #[test]
     fn after_a_step_back_of_the_clock_silences_and_timeouts_are_counted_on_time() {
         use crate::adopt::{FORGET_TIMEOUT, overdue};
         let mut h = harness();
