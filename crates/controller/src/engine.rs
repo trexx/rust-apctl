@@ -1807,7 +1807,9 @@ impl Engine {
     /// clock, so none is put off by the step: the APs' and the clients' last contact (and an
     /// AP's last full inform, which a client's is compared with), the start of the run and
     /// the last jump ahead, the last pruning, an isolated AP's last report and the scans
-    /// under way. Nothing stored is rewritten.
+    /// under way. A client's first contact is moved with its last, so it is never shown
+    /// first seen after last seen (an AP's live view has no first contact). Nothing stored
+    /// is rewritten.
     ///
     /// Either way an upgrade or a forget under way gets the time back (a forget is not
     /// finished without the reset for the time the clock skipped, nor put off by a step
@@ -1852,7 +1854,7 @@ impl Engine {
                 d.last_config_push.iter_mut().for_each(|t| *t += by);
             }
             live.known_devices.values_mut().for_each(|k| k.last_seen += by);
-            live.clients.values_mut().for_each(|c| c.last_seen += by);
+            live.clients.values_mut().for_each(|c| (c.first_seen, c.last_seen) = (c.first_seen + by, c.last_seen + by));
             live.scans.values_mut().filter(|s| j.before(s.started)).for_each(|s| s.started += by);
         }
     }
@@ -3211,6 +3213,29 @@ mod tests {
         let at = |wall: Ts| crate::clock::Reading::awake(wall, std::time::Instant::now());
         assert_eq!(overdue(&mut live, at(605 + FORGET_TIMEOUT)), [ap1]);
         assert_eq!(overdue(&mut live, at(jumped - 2 + FORGET_TIMEOUT)), [ap2], "the one pressed after it times out after FORGET_TIMEOUT");
+    }
+
+    #[test]
+    fn after_a_step_back_of_the_clock_a_client_is_first_seen_no_later_than_last_seen() {
+        let mut h = harness();
+        let clocks = Clocks::on(&mut h.engine, 10_000);
+        // A client first heard at 10_000 and last at 10_050, then the clock is set two hours back.
+        for mono in [0, 50] {
+            clocks.set(10_000 + mono, mono as u64);
+            h.engine.handle(Input::Inform { ts: 10_000 + mono, payload: inform(AP1, 1000 + mono, &[(C1, "b1")]) });
+        }
+        let back = 10_060 - 7200;
+        clocks.set(back, 60);
+        h.engine.handle(Input::Tick(back));
+        let seen = |h: &Harness| {
+            let c = &h.live.read().unwrap().clients[&C1.parse().unwrap()];
+            (c.first_seen, c.last_seen)
+        };
+        assert_eq!(seen(&h), (10_000 - 7200, 10_050 - 7200), "both moved back with the clock");
+        // Its next inform moves only its last contact on.
+        clocks.set(back + 10, 70);
+        h.engine.handle(Input::Inform { ts: back + 10, payload: inform(AP1, 1070, &[(C1, "b1")]) });
+        assert_eq!(seen(&h), (10_000 - 7200, back + 10));
     }
 
     #[test]
