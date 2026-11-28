@@ -277,6 +277,12 @@ impl Active {
         })
     }
 
+    /// The address an inform from `peer` is from: X-Forwarded-For's when `peer` is a
+    /// trusted proxy (see `auth::Proxies::client_ip`), else `peer`'s own.
+    pub fn source(&self, headers: &HeaderMap, peer: IpAddr) -> IpAddr {
+        self.proxies.client_ip(headers, peer)
+    }
+
     fn persist(&self, mac: Mac, d: &Managed) {
         self.writer.exec(
             Db::Config,
@@ -722,7 +728,7 @@ pub async fn inform(
         tracing::warn!("{mac}: header and payload MACs differ");
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let caller = Caller { mac, gcm: header.flags.contains(Flags::GCM), key, peer: peer.ip(), source: active.proxies.client_ip(&headers, peer.ip()) };
+    let caller = Caller { mac, gcm: header.flags.contains(Flags::GCM), key, peer: peer.ip(), source: active.source(&headers, peer.ip()) };
     // Only an AP apctl manages is tried with a key of its own.
     if used == KeyUsed::Default {
         factory_key_inform(&active, ts, caller, payload, device_key.is_some(), permit).await

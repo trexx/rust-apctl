@@ -623,7 +623,8 @@ const INFORMS_IN_FLIGHT: usize = 256;
 const BODIES_IN_FLIGHT: usize = 32;
 
 /// How many of the [`BODIES_IN_FLIGHT`] one sender (an address, or an IPv6 /64: see
-/// `auth::sender`) has read at once: an AP sends one inform at a time, but a remote
+/// `auth::sender`; behind a trusted proxy, the address it forwards for, as
+/// `active::inform` takes it) has read at once: an AP sends one inform at a time, but a remote
 /// site's APs reach apctl through one address (NAT over a routed link), and a slow link
 /// can have several of their bodies arriving at once. So no sender can take more than
 /// half the places from the other APs; its next request is answered 503 before its body
@@ -694,9 +695,9 @@ impl PerSender {
         PerSender { reading: Default::default(), refused: Refused::new(cap, "inform bodies of one sender are being read already (one that trickles them in?)") }
     }
 
-    /// A place for one more body of `peer`'s sender; None, counted and warned of, when it has all its places.
-    fn enter(&self, peer: std::net::IpAddr) -> Option<SenderSlot> {
-        let sender = auth::sender(peer);
+    /// A place for one more body of `source`'s sender; None, counted and warned of, when it has all its places.
+    fn enter(&self, source: std::net::IpAddr) -> Option<SenderSlot> {
+        let sender = auth::sender(source);
         let mut reading = self.reading.lock().unwrap();
         let n = reading.entry(sender).or_default();
         if *n >= self.refused.cap {
@@ -740,7 +741,8 @@ fn inform_router(state: Arc<active::Active>, timeout: Duration, bodies: usize, i
     let handler = move |State(active): State<Arc<active::Active>>, peer: ConnectInfo<SocketAddr>, headers: axum::http::HeaderMap, request: Request| {
         let (reading, per_sender, in_flight) = (reading.clone(), per_sender.clone(), in_flight.clone());
         async move {
-            let Some(read) = per_sender.enter(peer.ip()).and_then(|slot| Some((slot, reading.enter()?))) else {
+            // The headers are in before the body: the sender is the AP's own address behind a trusted proxy.
+            let Some(read) = per_sender.enter(active.source(&headers, peer.ip())).and_then(|slot| Some((slot, reading.enter()?))) else {
                 return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
             };
             let body = match tokio::time::timeout(timeout, axum::body::Bytes::from_request(request, &())).await {
@@ -1188,6 +1190,62 @@ mod tests {
         // Their places are free again.
         assert_eq!(post("2001:db8::99", Body::from(vec![0u8; 64])).await.unwrap().status(), StatusCode::BAD_REQUEST);
         assert_eq!(BODIES_PER_SENDER, 16);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn behind_a_trusted_proxy_the_bodies_per_sender_are_counted_by_the_forwarded_address() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+        let dir = model::tests::TestDir::new("inform-forwarded");
+        let (store, writer) = store::Store::open(&dir).unwrap();
+        let (tx, _rx) = mpsc::channel(1);
+        let proxies = Arc::new(auth::Proxies::parse(&["192.0.2.1".to_string()]).unwrap());
+        let state = Arc::new(active::Active::new(&store, writer, Default::default(), Arc::new(KeyStore::default()), tx, apcfg::Controller::default(), proxies).unwrap());
+        let app = inform_router(state, BODY_TIMEOUT, BODIES_IN_FLIGHT, INFORMS_IN_FLIGHT);
+        let post = |peer: [u8; 4], forwarded: &str, body: Body| {
+            let peer = axum::extract::ConnectInfo(SocketAddr::from((peer, 4711)));
+            app.clone().oneshot(Request::post("/inform").extension(peer).header("x-forwarded-for", forwarded).body(body).unwrap())
+        };
+        // Through the proxy, one AP's address trickles in its sixteen bodies.
+        let mut senders = Vec::new();
+        let mut slow = Vec::new();
+        for _ in 0..BODIES_PER_SENDER {
+            let (tx, body) = trickled();
+            tx.send(Ok(vec![0u8; 64])).await.unwrap();
+            senders.push(tx);
+            slow.push(tokio::spawn(post([192, 0, 2, 1], "198.51.100.1", body)));
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(slow.iter().all(|r| !r.is_finished()));
+        // Its seventeenth is turned away unread; another AP's, through the same proxy, is read.
+        let (polled, body) = watched();
+        assert_eq!(post([192, 0, 2, 1], "198.51.100.1", body).await.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!polled.load(Ordering::Relaxed), "its body was not read");
+        let (polled, body) = watched();
+        assert_eq!(post([192, 0, 2, 1], "198.51.100.2", body).await.unwrap().status(), StatusCode::BAD_REQUEST, "read: it is no packet");
+        assert!(polled.load(Ordering::Relaxed));
+        drop(senders);
+        for r in slow {
+            assert_eq!(r.await.unwrap().unwrap().status(), StatusCode::BAD_REQUEST);
+        }
+        // From a peer that is no trusted proxy, its own address counts, whatever it forwards for.
+        let mut senders = Vec::new();
+        let mut slow = Vec::new();
+        for i in 0..BODIES_PER_SENDER {
+            let (tx, body) = trickled();
+            tx.send(Ok(vec![0u8; 64])).await.unwrap();
+            senders.push(tx);
+            slow.push(tokio::spawn(post([192, 0, 2, 7], &format!("198.51.100.{}", i + 10), body)));
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let (polled, body) = watched();
+        assert_eq!(post([192, 0, 2, 7], "198.51.100.99", body).await.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!polled.load(Ordering::Relaxed), "its body was not read");
+        drop(senders);
+        for r in slow {
+            assert_eq!(r.await.unwrap().unwrap().status(), StatusCode::BAD_REQUEST);
+        }
     }
 
     #[tokio::test]
