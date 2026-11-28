@@ -342,7 +342,8 @@ fn load_query(spec: &Spec, tier: usize, from: Ts, to: Ts) -> anyhow::Result<(Str
 type Slot = std::sync::Arc<tokio::sync::OnceCell<(std::time::Instant, std::sync::Arc<dyn std::any::Any + Send + Sync>)>>;
 
 /// What a memoised read is found by: the view, the type of what it read (so
-/// that two views of the same name cannot be handed each other's), and the query.
+/// that two views of the same name cannot be handed each other's), the query,
+/// and the chart bucket it was read in (0 for a read not bucketed).
 #[derive(PartialEq, Eq, Hash)]
 struct MemoKey {
     view: &'static str,
@@ -352,6 +353,7 @@ struct MemoKey {
     to: Option<Ts>,
     band: Option<String>,
     mac: Option<inform::Mac>,
+    bucket: Ts,
 }
 
 /// What the views last read, by view and query (when its slot was made, how
@@ -396,8 +398,23 @@ pub(crate) async fn memo_read<T: Send + Sync + 'static>(
     tier: usize,
     f: impl FnOnce(&Connection) -> anyhow::Result<T> + Send + 'static,
 ) -> Result<std::sync::Arc<T>, ApiError> {
+    memo_read_in(s, db, view, q, 0, tier, f).await
+}
+
+/// [`memo_read`] for a view that reads its series in chart buckets of `bucket` seconds: kept
+/// by the bucket too, as [`chart_bucket`] goes by the APs' intervals now, so that a read made
+/// at another width is not handed out beside series bucketed at this one.
+pub(crate) async fn memo_read_in<T: Send + Sync + 'static>(
+    s: &AppState,
+    db: Db,
+    view: &'static str,
+    q: &RangeQuery,
+    bucket: Ts,
+    tier: usize,
+    f: impl FnOnce(&Connection) -> anyhow::Result<T> + Send + 'static,
+) -> Result<std::sync::Arc<T>, ApiError> {
     let RangeQuery { range, from, to, ref band, mac } = *q;
-    let key = MemoKey { view, read: std::any::TypeId::of::<T>(), range, from, to, band: band.clone(), mac };
+    let key = MemoKey { view, read: std::any::TypeId::of::<T>(), range, from, to, band: band.clone(), mac, bucket };
     let ttl = std::time::Duration::from_secs(TIERS[tier].memo_secs);
     // The slot being read or read recently enough, else a new one.
     let slot = {
