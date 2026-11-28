@@ -711,7 +711,8 @@ fn mono_ms() -> u64 {
 }
 
 /// Queued writes past which the writer is too far behind for more syslog: the
-/// engine stores no log line while the backlog is over it (see `Engine::log`),
+/// engine stores no log line the listener received while the backlog is over it
+/// (see `Engine::log`; a capture's are kept),
 /// so the queue, which has no bound of its own, is not filled by the one input
 /// any host on the network can send without limit. Some 30 MB of log rows.
 pub const BACKLOG_LIMIT: usize = 100_000;
@@ -882,7 +883,8 @@ fn maintenance_due(start: Instant, last: Option<Instant>) -> Instant {
 /// handlers must never block on the disk, and the writer drains a second's
 /// worth of writes per commit, far more than the APs produce. Its backlog is
 /// counted instead (`Health::backlog`): past [`BACKLOG_LIMIT`] the engine
-/// queues no more syslog lines, and /healthz reports one that stays there.
+/// queues no more syslog lines from the listener, and /healthz reports one that
+/// stays there.
 ///
 /// A batch is committed once its first write is [`BATCH`] old, at 5000 writes,
 /// or for a Flush: any write is committed within about a second of being queued

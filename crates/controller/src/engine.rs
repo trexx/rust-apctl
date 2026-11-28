@@ -748,7 +748,7 @@ impl Engine {
             Input::Reply { ts, mac, payload } => self.reply(ts, mac, payload, true),
             Input::Replied { ts, mac, payload } => self.reply(ts, mac, payload, false),
             Input::SetConfigMeta { mac, meta } => self.set_config_meta(mac, meta),
-            Input::Datagram { ts, src_ip, payload, .. } => self.datagram(ts, &src_ip, &payload),
+            Input::Datagram { ts, src_ip, payload, captured } => self.datagram(ts, &src_ip, &payload, captured),
             Input::Tick(now) => self.tick(now),
             Input::DecodeError => bump(&self.counters.decode_errors),
             Input::SetAliases { ts, entries } => self.set_aliases(ts, entries, false),
@@ -1584,7 +1584,7 @@ impl Engine {
         anyhow::bail!("no syslog key for hash_id {hash_id:016x}")
     }
 
-    fn datagram(&mut self, ts: Ts, src_ip: &str, payload: &[u8]) {
+    fn datagram(&mut self, ts: Ts, src_ip: &str, payload: &[u8], captured: bool) {
         // Encrypted datagrams name their sender by hash_id; plain ones are passed through.
         let hash_id = crate::syslog::hash_id(payload);
         let (by_hash, by_ip, state) = {
@@ -1615,7 +1615,7 @@ impl Engine {
                     if l.device_mac.is_none() && l.facility.is_none() {
                         l.device_mac = by_ip;
                     }
-                    self.log(l);
+                    self.log(l, captured);
                 }
                 self.drop_lines(lines.count() as u64);
             }
@@ -1698,12 +1698,17 @@ impl Engine {
         self.lines_dropped.0 += n;
     }
 
-    fn log(&mut self, line: LogLine) {
+    /// Stores a syslog line and the events found in it; `captured` if from the capture.
+    fn log(&mut self, line: LogLine, captured: bool) {
         // The writer's queue has no bound, and syslog is the one input any host on the
         // network can send without limit. While the writer is this far behind, a line
-        // is dropped and counted, unread (no event is made of it), so that the queue
-        // stays for the metrics, events and settings, which are never dropped.
-        if self.writer.backlog() > store::BACKLOG_LIMIT {
+        // the listener received is dropped and counted, unread (no event is made of it),
+        // so that the queue stays for the metrics, events and settings, which are never
+        // dropped. A line from the capture is always kept, as its informs are: it is what
+        // the APs sent the other controller, no flood, and the capture comes at its
+        // source's pace (a replay's as fast as the engine takes it, which can keep the
+        // writer over the limit while it lasts: its lines are no less its record).
+        if !captured && self.writer.backlog() > store::BACKLOG_LIMIT {
             self.drop_lines(1);
             return;
         }
@@ -3790,17 +3795,18 @@ mod tests {
     }
 
     #[test]
-    fn log_lines_are_dropped_while_the_writer_is_far_behind_and_nothing_else_is() {
+    fn the_listeners_log_lines_are_dropped_while_the_writer_is_far_behind_and_nothing_else_is() {
         let mut h = harness();
         // A writer that takes nothing off its queue (a volume that hangs).
         let (writer, _kept) = store::capture();
         h.engine.writer = writer.clone();
         let count = |h: &Harness, c: fn(&Counters) -> &AtomicU64| c(&h.live.read().unwrap().counters).load(Ordering::Relaxed);
-        // A line that makes an event, of a client of its own each time.
-        let kick = |h: &mut Harness, ts: Ts| {
+        // A line that makes an event, of a client of its own each time, received by the listener or from the capture.
+        let datagram = |h: &mut Harness, ts: Ts, captured: bool| {
             let text = format!("<14>stamgr: kick-sta-on 6c:ac:c2:00:00:0{ts} wifi1ap1 (reason:Low RSSI rssi:19)");
-            h.engine.handle(Input::Datagram { ts, src_ip: "192.0.2.7".into(), payload: text.into_bytes(), captured: false });
+            h.engine.handle(Input::Datagram { ts, src_ip: "192.0.2.7".into(), payload: text.into_bytes(), captured });
         };
+        let kick = |h: &mut Harness, ts: Ts| datagram(h, ts, false);
         for _ in 0..store::BACKLOG_LIMIT - 2 {
             writer.exec(Db::Logs, "SELECT 1", vec![]);
         }
@@ -3813,14 +3819,17 @@ mod tests {
         kick(&mut h, 3);
         kick(&mut h, 4);
         assert_eq!((writer.backlog(), count(&h, |c| &c.logs), count(&h, |c| &c.events), count(&h, |c| &c.syslog_dropped)), (store::BACKLOG_LIMIT + 2, 2, 2, 2));
+        // A line from the capture is kept, and its event made.
+        datagram(&mut h, 7, true);
+        assert_eq!((writer.backlog(), count(&h, |c| &c.logs), count(&h, |c| &c.events), count(&h, |c| &c.syslog_dropped)), (store::BACKLOG_LIMIT + 4, 3, 3, 2));
         // Everything else is still queued: an inform's rows and events.
         h.engine.handle(Input::Inform { ts: 5, payload: inform(AP1, 1000, &[(C1, "b1")]) });
-        assert!(writer.backlog() > store::BACKLOG_LIMIT + 6, "{}", writer.backlog());
-        assert_eq!(count(&h, |c| &c.events), 4, "ap_seen and client_connected");
+        assert!(writer.backlog() > store::BACKLOG_LIMIT + 8, "{}", writer.backlog());
+        assert_eq!(count(&h, |c| &c.events), 5, "ap_seen and client_connected");
         // The writer catches up: lines are stored again.
         writer.taken(writer.backlog() - store::BACKLOG_LIMIT);
         kick(&mut h, 6);
-        assert_eq!((count(&h, |c| &c.logs), count(&h, |c| &c.syslog_dropped)), (3, 2));
+        assert_eq!((count(&h, |c| &c.logs), count(&h, |c| &c.syslog_dropped)), (4, 2));
     }
 
     #[test]
@@ -4049,12 +4058,12 @@ mod tests {
         let line = |ts| LogLine { ts, device_mac: AP1.parse().ok(), src_ip: "x".into(), facility: None, severity: None, program: None, msg: "m".into() };
         // A burst in one second is announced once, and what came after at the next tick.
         for ts in [10, 10, 10, 11] {
-            h.engine.log(line(ts));
+            h.engine.log(line(ts), false);
         }
         h.engine.handle(Input::Tick(12));
         let logs = std::iter::from_fn(|| h.rx.try_recv().ok()).filter(|m| matches!(m, LiveMsg::Log { .. })).count();
         assert_eq!(logs, 2);
-        h.engine.log(line(12));
+        h.engine.log(line(12), false);
         h.engine.handle(Input::Tick(13));
         let logs = std::iter::from_fn(|| h.rx.try_recv().ok()).filter(|m| matches!(m, LiveMsg::Log { .. })).count();
         assert_eq!(logs, 1, "nothing more to announce");
