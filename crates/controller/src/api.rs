@@ -2243,12 +2243,12 @@ pub(crate) mod tests {
             writer.exec(Db::Logs, "SELECT 1", vec![]);
         }
         // A replay, which queues writes as fast as the engine makes them, has kept the backlog over the limit for a minute.
-        clock.observe(1000, crate::clock::Boot::now(), true);
+        clock.observe(1000, crate::clock::Boot::now(), crate::shadow::Paced::Replay);
         writer.age_backlog(std::time::Duration::from_secs(61));
         assert_eq!(get(&app, "/healthz").await.status(), StatusCode::OK, "replayed");
         // It ends, and a live capture follows, the backlog still over the limit: behind once it has been so a minute since.
         clock.reset();
-        clock.observe(2000, crate::clock::Boot::now(), false);
+        clock.observe(2000, crate::clock::Boot::now(), crate::shadow::Paced::Live);
         clock.age(std::time::Duration::from_secs(59));
         assert_eq!(get(&app, "/healthz").await.status(), StatusCode::OK, "59 s after the replay");
         clock.age(std::time::Duration::from_secs(2));

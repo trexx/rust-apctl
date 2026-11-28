@@ -699,7 +699,12 @@ impl Health {
 
     /// See [`Writer::behind`]; `now` as [`mono_ms`] gives it.
     fn behind(&self, now: u64) -> bool {
-        self.backlog().over_since.is_some_and(|since| now.saturating_sub(since) >= BEHIND_AFTER.as_millis() as u64)
+        self.over_for(now, BEHIND_AFTER)
+    }
+
+    /// Whether the backlog has stayed over [`BACKLOG_LIMIT`] for `grace` at `now` ([`mono_ms`]).
+    fn over_for(&self, now: u64, grace: Duration) -> bool {
+        self.backlog().over_since.is_some_and(|since| now.saturating_sub(since) >= grace.as_millis() as u64)
     }
 }
 
@@ -711,8 +716,8 @@ fn mono_ms() -> u64 {
 }
 
 /// Queued writes past which the writer is too far behind for more syslog: the
-/// engine stores no log line the listener received while the backlog is over it
-/// (see `Engine::log`; a capture's are kept),
+/// engine stores no log line the listener received once the backlog has stayed
+/// over it for [`SHED_AFTER`] (see `Engine::log`; a capture's are kept),
 /// so the queue, which has no bound of its own, is not filled by the one input
 /// any host on the network can send without limit. Some 30 MB of log rows.
 pub const BACKLOG_LIMIT: usize = 100_000;
@@ -722,6 +727,12 @@ pub const BACKLOG_LIMIT: usize = 100_000;
 /// writer that is stuck. /healthz also waits this long after a shadow capture was
 /// replayed (`shadow::Clock::since_replay`).
 pub const BEHIND_AFTER: Duration = Duration::from_secs(60);
+
+/// How long the backlog stays over [`BACKLOG_LIMIT`] before [`Writer::shedding`] says
+/// so: a writer busy for a moment (the first maintenance after a long outage) loses
+/// no syslog line. Shorter than [`BEHIND_AFTER`], as a real flood must still be cut
+/// quickly: the queue holds all it sends meanwhile.
+pub const SHED_AFTER: Duration = Duration::from_secs(10);
 
 /// Batches lost in a row (about a second each) before [`Writer::failing`] says so:
 /// one bad batch is not yet a disk that takes nothing.
@@ -768,7 +779,8 @@ impl Writer {
     }
 
     /// The writes queued and not yet taken by the writer thread.
-    pub fn backlog(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn backlog(&self) -> usize {
         self.health.backlog().queued
     }
 
@@ -776,6 +788,12 @@ impl Writer {
     /// the writer is stuck (a volume that hangs), or far slower than what is queued.
     pub fn behind(&self) -> bool {
         self.health.behind(mono_ms())
+    }
+
+    /// True once the backlog has stayed over [`BACKLOG_LIMIT`] for [`SHED_AFTER`]: the
+    /// engine then drops the listener's syslog.
+    pub fn shedding(&self) -> bool {
+        self.health.over_for(mono_ms(), SHED_AFTER)
     }
 
     /// As the writer thread ending raises it.
@@ -883,9 +901,9 @@ fn maintenance_due(start: Instant, last: Option<Instant>) -> Instant {
 /// The channel to the writer stays unbounded: the engine and the request
 /// handlers must never block on the disk, and the writer drains a second's
 /// worth of writes per commit, far more than the APs produce. Its backlog is
-/// counted instead (`Health::backlog`): past [`BACKLOG_LIMIT`] the engine
-/// queues no more syslog lines from the listener, and /healthz reports one that
-/// stays there.
+/// counted instead (`Health::backlog`): past [`BACKLOG_LIMIT`] for [`SHED_AFTER`]
+/// the engine queues no more syslog lines from the listener, and /healthz reports
+/// one that stays there for [`BEHIND_AFTER`].
 ///
 /// A batch is committed once its first write is [`BATCH`] old, at 5000 writes,
 /// or for a Flush: any write is committed within about a second of being queued

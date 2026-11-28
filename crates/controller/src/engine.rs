@@ -1701,14 +1701,16 @@ impl Engine {
     /// Stores a syslog line and the events found in it; `captured` if from the capture.
     fn log(&mut self, line: LogLine, captured: bool) {
         // The writer's queue has no bound, and syslog is the one input any host on the
-        // network can send without limit. While the writer is this far behind, a line
-        // the listener received is dropped and counted, unread (no event is made of it),
-        // so that the queue stays for the metrics, events and settings, which are never
-        // dropped. A line from the capture is always kept, as its informs are: it is what
-        // the APs sent the other controller, no flood, and the capture comes at its
-        // source's pace (a replay's as fast as the engine takes it, which can keep the
-        // writer over the limit while it lasts: its lines are no less its record).
-        if !captured && self.writer.backlog() > store::BACKLOG_LIMIT {
+        // network can send without limit. Once the writer's backlog has stayed over
+        // `store::BACKLOG_LIMIT` for `store::SHED_AFTER` (`Writer::shedding`: a moment's
+        // maintenance loses nothing), a line the listener
+        // received is dropped and counted, unread (no event is made of it), so that the
+        // queue stays for the metrics, events and settings, which are never dropped. A
+        // line from the capture is always kept, as its informs are: it is what the APs
+        // sent the other controller, no flood, and the capture comes at its source's pace
+        // (a replay's as fast as the engine takes it, which can keep the writer over the
+        // limit while it lasts: its lines are no less its record).
+        if !captured && self.writer.shedding() {
             self.drop_lines(1);
             return;
         }
@@ -1876,7 +1878,7 @@ impl Engine {
         // At most once a minute by the monotonic clock (a replay ticks in its own time), however many were dropped.
         let (dropped, said) = &mut self.lines_dropped;
         if *dropped > 0 && said.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(60)) {
-            tracing::warn!("dropped {dropped} syslog line(s): past the {SYSLOG_LINES_MAX} taken from one datagram, or while the database writer was over {} writes behind", store::BACKLOG_LIMIT);
+            tracing::warn!("dropped {dropped} syslog line(s): past the {SYSLOG_LINES_MAX} taken from one datagram, or while the database writer had been over {} writes behind for {} s", store::BACKLOG_LIMIT, store::SHED_AFTER.as_secs());
             (*dropped, *said) = (0, Some(std::time::Instant::now()));
         }
         for e in self.logevents.tick(now) {
@@ -2285,7 +2287,11 @@ const ASSOC_SLACK: std::time::Duration = std::time::Duration::from_secs(10);
 /// - one within the slack of the view's cannot be told from it (a client that left and
 ///   came back within seconds): it is left out while the view's AP still lists the
 ///   client, so the view does not flip between the two, and taken as a roam once that
-///   AP's latest full inform no longer listed it, or the AP is offline;
+///   AP's latest full inform no longer listed it, or the AP is offline. So a real roam
+///   within the slack of the view's start is taken at the old AP's next full inform that
+///   no longer lists the client, up to one inform interval late (the live view, the
+///   client's page and the speed limit stay on the old AP until then): two starts that
+///   close cannot be told apart, and taking either would flip the view at every listing;
 /// - one that started over the slack after the view's is a roam.
 ///
 /// Without both uptimes (as a view restored from the database), nothing is left out.
@@ -3412,7 +3418,7 @@ mod tests {
         // second later; the restarted one's first inform is the AP's next.
         for k in 0..=30 {
             let ts = start + 10 * k;
-            clock.observe(ts, crate::clock::Boot::now(), false);
+            clock.observe(ts, crate::clock::Boot::now(), crate::shadow::Paced::Live);
             h.engine.handle(Input::Inform { ts, payload: inform(AP1, 1000 + 10 * k, &[(C1, "b1")]) });
             tick(&mut h, 5);
             if k == 10 {
@@ -3863,7 +3869,7 @@ mod tests {
     }
 
     #[test]
-    fn the_listeners_log_lines_are_dropped_while_the_writer_is_far_behind_and_nothing_else_is() {
+    fn the_listeners_log_lines_are_dropped_once_the_writer_has_stayed_far_behind_and_nothing_else_is() {
         let mut h = harness();
         // A writer that takes nothing off its queue (a volume that hangs).
         let (writer, _kept) = store::capture();
@@ -3883,21 +3889,26 @@ mod tests {
         assert_eq!((writer.backlog(), count(&h, |c| &c.logs), count(&h, |c| &c.events), count(&h, |c| &c.syslog_dropped)), (store::BACKLOG_LIMIT, 1, 1, 0));
         kick(&mut h, 2);
         assert_eq!((writer.backlog(), count(&h, |c| &c.logs), count(&h, |c| &c.events), count(&h, |c| &c.syslog_dropped)), (store::BACKLOG_LIMIT + 2, 2, 2, 0));
-        // Over it: the line is dropped unread, so no event is made of it either.
+        // Over it for 5 s (a writer busy for a moment): the line is kept.
+        writer.age_backlog(std::time::Duration::from_secs(5));
         kick(&mut h, 3);
+        assert_eq!((writer.backlog(), count(&h, |c| &c.logs), count(&h, |c| &c.events), count(&h, |c| &c.syslog_dropped)), (store::BACKLOG_LIMIT + 4, 3, 3, 0));
+        // Over it for 11 s: the line is dropped unread, so no event is made of it either.
+        writer.age_backlog(std::time::Duration::from_secs(6));
         kick(&mut h, 4);
-        assert_eq!((writer.backlog(), count(&h, |c| &c.logs), count(&h, |c| &c.events), count(&h, |c| &c.syslog_dropped)), (store::BACKLOG_LIMIT + 2, 2, 2, 2));
+        kick(&mut h, 5);
+        assert_eq!((writer.backlog(), count(&h, |c| &c.logs), count(&h, |c| &c.events), count(&h, |c| &c.syslog_dropped)), (store::BACKLOG_LIMIT + 4, 3, 3, 2));
         // A line from the capture is kept, and its event made.
         datagram(&mut h, 7, true);
-        assert_eq!((writer.backlog(), count(&h, |c| &c.logs), count(&h, |c| &c.events), count(&h, |c| &c.syslog_dropped)), (store::BACKLOG_LIMIT + 4, 3, 3, 2));
+        assert_eq!((writer.backlog(), count(&h, |c| &c.logs), count(&h, |c| &c.events), count(&h, |c| &c.syslog_dropped)), (store::BACKLOG_LIMIT + 6, 4, 4, 2));
         // Everything else is still queued: an inform's rows and events.
-        h.engine.handle(Input::Inform { ts: 5, payload: inform(AP1, 1000, &[(C1, "b1")]) });
-        assert!(writer.backlog() > store::BACKLOG_LIMIT + 8, "{}", writer.backlog());
-        assert_eq!(count(&h, |c| &c.events), 5, "ap_seen and client_connected");
+        h.engine.handle(Input::Inform { ts: 8, payload: inform(AP1, 1000, &[(C1, "b1")]) });
+        assert!(writer.backlog() > store::BACKLOG_LIMIT + 10, "{}", writer.backlog());
+        assert_eq!(count(&h, |c| &c.events), 6, "ap_seen and client_connected");
         // The writer catches up: lines are stored again.
         writer.taken(writer.backlog() - store::BACKLOG_LIMIT);
-        kick(&mut h, 6);
-        assert_eq!((count(&h, |c| &c.logs), count(&h, |c| &c.syslog_dropped)), (4, 2));
+        kick(&mut h, 9);
+        assert_eq!((count(&h, |c| &c.logs), count(&h, |c| &c.syslog_dropped)), (5, 2));
     }
 
     #[test]
