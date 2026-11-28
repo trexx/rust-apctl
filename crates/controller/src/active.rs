@@ -772,7 +772,7 @@ async fn factory_key_inform(active: &Arc<Active>, ts: Ts, caller: Caller, payloa
     let inform = crate::adopt::pending_inform(&payload);
     drop(payload);
     let data = json!({ "model": inform["model"], "ip": inform["ip"], "known": known });
-    let new = crate::adopt::note_pending(&mut active.live.write().unwrap(), inform, known, ts, caller.source);
+    let new = crate::adopt::note_pending(&mut active.live.write().unwrap(), inform, known, ts, std::time::Instant::now(), caller.source);
     if new {
         tracing::info!("{mac}: {} informing from {}", if known { "reset AP (adoption required)" } else { "AP waiting for adoption" }, caller.peer);
         let _ = active.engine.send(Input::Note(Event::device(ts, EventKind::ApPending, mac, data))).await;

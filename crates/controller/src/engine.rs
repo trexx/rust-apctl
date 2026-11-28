@@ -1811,16 +1811,15 @@ impl Engine {
     ///
     /// Either way an upgrade or a forget under way gets the time back (a forget is not
     /// finished without the reset for the time the clock skipped, nor put off by a step
-    /// back), and so does a pending AP's silence (it is neither dropped and listed as new
-    /// at its next inform, nor kept for the step). An adoption goes by the monotonic clock
-    /// (`Adopting::started`), and the clients' association starts by the one that counts a
-    /// suspend (`ClientView::assoc_start`): nothing to move.
+    /// back). An adoption and a pending AP's silence go by the monotonic clock
+    /// (`Adopting::started`, `Pending::heard`), and the clients' association starts by the
+    /// one that counts a suspend (`ClientView::assoc_start`): nothing to move.
     ///
     /// Only what was set before the jump is moved. The jump is found at the input after it
     /// (in shadow mode, at the first after the capture shows it: see `read_clock`), so a forget
-    /// pressed, a pending AP's inform, an upgrade command sent or a scan begun in
-    /// between (by the API, the inform handler and Channel AI, on the wall clock) already has
-    /// a time after it, which `Jump::before` tells. What the engine sets (the live view's
+    /// pressed, an upgrade command sent or a scan begun in between (by the API, the inform
+    /// handler and Channel AI, on the wall clock) already has a time after it, which
+    /// `Jump::before` tells. What the engine sets (the live view's
     /// devices and clients, its own times, the upgrade's deadline but for the one its command
     /// sets) it sets only after it reads the clocks: all of that predates the jump. The
     /// reading is noted in `Adoption::jump_handled`, which the forget loop waits for after it
@@ -1846,7 +1845,6 @@ impl Engine {
         let a = &mut live.adoption;
         a.jump_handled = j.wall;
         a.forgetting.values_mut().filter(|t| j.before(**t)).for_each(|t| *t += by);
-        a.pending.values_mut().filter(|p| j.before(p.last_seen)).for_each(|p| p.last_seen += by);
         if by < 0 {
             for d in live.devices.values_mut() {
                 d.last_seen += by;
@@ -3171,7 +3169,7 @@ mod tests {
         h.engine.handle(Input::Tick(5));
         let (aps, source) = (["02:00:00:00:00:07", "02:00:00:00:00:08", "02:00:00:00:00:09"], "192.0.2.1".parse().unwrap());
         for ap in aps {
-            assert!(note_pending(&mut h.live.write().unwrap(), json!({ "mac": ap, "model": "U6M" }), false, 5, source));
+            assert!(note_pending(&mut h.live.write().unwrap(), json!({ "mac": ap, "model": "U6M" }), false, 5, std::time::Instant::now(), source));
         }
         // Fifteen minutes on in five seconds, found at the next tick.
         let jumped = 10 + 900;
@@ -3182,32 +3180,25 @@ mod tests {
         assert!(overdue(&mut live, crate::clock::Reading::awake(jumped + 10, std::time::Instant::now())).is_empty());
         assert_eq!(live.adoption.pending.len(), 3);
         for ap in aps {
-            assert!(!note_pending(&mut live, json!({ "mac": ap, "model": "U6M" }), false, jumped + 20, source), "{ap}");
+            assert!(!note_pending(&mut live, json!({ "mac": ap, "model": "U6M" }), false, jumped + 20, std::time::Instant::now(), source), "{ap}");
         }
     }
 
     #[test]
     fn what_is_set_after_a_jump_before_the_engine_finds_it_keeps_its_time() {
-        use crate::adopt::{FORGET_TIMEOUT, note_pending, overdue};
+        use crate::adopt::{FORGET_TIMEOUT, overdue};
         let mut h = harness();
         let clocks = Clocks::on(&mut h.engine, 0);
         let (ap1, ap2): (Mac, Mac) = (AP1.parse().unwrap(), AP2.parse().unwrap());
-        let (early, late, source): (Mac, Mac, std::net::IpAddr) = ("02:00:00:00:00:07".parse().unwrap(), "02:00:00:00:00:08".parse().unwrap(), "192.0.2.1".parse().unwrap());
-        let pending = |mac: Mac| json!({ "mac": mac.to_string(), "model": "U6M" });
         h.engine.handle(Input::Tick(5));
-        {
-            let mut live = h.live.write().unwrap();
-            live.adoption.forgetting.insert(ap1, 5);
-            note_pending(&mut live, pending(early), false, 5, source);
-        }
-        // Ten minutes on in ten seconds; before the engine's next input a forget is pressed,
-        // a new AP informs and an upgrade is sent, all at times after the jump.
+        h.live.write().unwrap().adoption.forgetting.insert(ap1, 5);
+        // Ten minutes on in ten seconds; before the engine's next input a forget is pressed
+        // and an upgrade is sent, both at times after the jump.
         let jumped = 10 + 600;
         clocks.set(jumped, 10);
         {
             let mut live = h.live.write().unwrap();
             live.adoption.forgetting.insert(ap2, jumped - 2);
-            note_pending(&mut live, pending(late), false, jumped - 1, source);
             live.firmware.current = Some(crate::firmware::Job {
                 mac: ap2, name: None, from: None, target: "6.8.2".into(), url: String::new(), md5: None, sha256: None,
                 state: crate::firmware::JobState::Sent, sent_at: Some(jumped - 1), expires: Some(jumped - 1 + 450),
@@ -3216,7 +3207,6 @@ mod tests {
         h.engine.handle(Input::Tick(jumped));
         let mut live = h.live.write().unwrap();
         assert_eq!((live.adoption.forgetting[&ap1], live.adoption.forgetting[&ap2]), (605, jumped - 2), "only the forget pressed before it has the time back");
-        assert_eq!((live.adoption.pending[&early].last_seen, live.adoption.pending[&late].last_seen), (605, jumped - 1));
         assert_eq!(live.firmware.current.as_ref().and_then(|j| j.expires), Some(jumped - 1 + 450), "the upgrade sent after it keeps its deadline");
         let at = |wall: Ts| crate::clock::Reading::awake(wall, std::time::Instant::now());
         assert_eq!(overdue(&mut live, at(605 + FORGET_TIMEOUT)), [ap1]);
@@ -3225,7 +3215,7 @@ mod tests {
 
     #[test]
     fn after_a_step_back_of_the_clock_silences_and_timeouts_are_counted_on_time() {
-        use crate::adopt::{FORGET_TIMEOUT, note_pending, overdue};
+        use crate::adopt::{FORGET_TIMEOUT, overdue};
         let mut h = harness();
         let clocks = Clocks::on(&mut h.engine, 10_000);
         const BACK: Ts = -7200;
@@ -3235,8 +3225,8 @@ mod tests {
             10_000 + mono + step
         };
         let mac = |m: &str| m.parse::<Mac>().unwrap();
-        let (before, after, pending) = (mac("02:00:00:00:00:03"), mac("02:00:00:00:00:04"), mac("02:00:00:00:00:07"));
-        // AP1 and AP2 inform every 10 s, AP2 with the client; a forget, a pending AP and an upgrade at 50.
+        let (before, after) = (mac("02:00:00:00:00:03"), mac("02:00:00:00:00:04"));
+        // AP1 and AP2 inform every 10 s, AP2 with the client; a forget and an upgrade at 50.
         for mono in (0..100).step_by(10) {
             let ts = at(mono, 0);
             h.engine.handle(Input::Inform { ts, payload: inform(AP1, 1000 + mono, &[]) });
@@ -3244,7 +3234,6 @@ mod tests {
             if mono == 50 {
                 let mut live = h.live.write().unwrap();
                 live.adoption.forgetting.insert(before, ts);
-                note_pending(&mut live, json!({ "mac": pending.to_string(), "model": "U6M" }), false, ts, "192.0.2.1".parse().unwrap());
                 live.firmware.current = Some(crate::firmware::Job {
                     mac: mac(AP2), name: None, from: None, target: "6.8.2".into(), url: String::new(), md5: None, sha256: None,
                     state: crate::firmware::JobState::Sent, sent_at: Some(ts), expires: Some(ts + 450),
@@ -3260,7 +3249,6 @@ mod tests {
             let mut live = h.live.write().unwrap();
             let moved = 10_050 + BACK;
             assert_eq!((live.adoption.forgetting[&before], live.adoption.forgetting[&after]), (moved, back), "only the forget pressed before it is moved");
-            assert_eq!(live.adoption.pending[&pending].last_seen, moved);
             assert_eq!(live.firmware.current.as_ref().and_then(|j| j.expires), Some(moved + 450));
             let read = |wall: Ts| crate::clock::Reading::awake(wall, std::time::Instant::now());
             assert_eq!(overdue(&mut live, read(moved + FORGET_TIMEOUT - 1)), [], "nothing early");
@@ -3475,14 +3463,14 @@ mod tests {
         let mut h = harness();
         let clocks = Clocks::on(&mut h.engine, 5);
         let ap1: Mac = AP1.parse().unwrap();
+        // The loop's own clocks: the wall clock as the engine's, the monotonic one from its start.
+        let base = std::time::Instant::now();
         h.engine.handle(Input::Tick(5));
         {
             let mut live = h.live.write().unwrap();
             live.adoption.forgetting.insert(ap1, 5);
-            note_pending(&mut live, json!({ "mac": "02:00:00:00:00:07", "model": "U6M" }), false, 5, "192.0.2.1".parse().unwrap());
+            note_pending(&mut live, json!({ "mac": "02:00:00:00:00:07", "model": "U6M" }), false, 5, base, "192.0.2.1".parse().unwrap());
         }
-        // The loop's own clocks: the wall clock as the engine's, the monotonic one from its start.
-        let base = std::time::Instant::now();
         let at = |wall: Ts, mono: u64| Reading::awake(wall, base + std::time::Duration::from_secs(mono));
         let mut rounds = Rounds::new(at(5, 0));
         let round = |h: &Harness, rounds: &mut Rounds, read: Reading| {
