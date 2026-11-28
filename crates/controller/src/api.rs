@@ -77,6 +77,8 @@ pub struct AppStateInner {
     pub keys: Arc<wire::keys::KeyStore>,
     /// What the insights views read lately (see `series::memo_read`).
     pub memo: crate::series::Memo,
+    /// The engine's clock (see [`crate::shadow::Clock`]): /healthz asks it whether a capture is replayed.
+    pub clock: Arc<crate::shadow::Clock>,
     /// What the threat checks keep between runs, shared with `threats::watch`.
     pub threats: Arc<crate::threats::ThreatState>,
     /// Ends the process the way a SIGTERM does (e.g. after a restore is staged).
@@ -438,7 +440,8 @@ async fn status(State(s): State<AppState>) -> ApiResult {
 
 /// For Kubernetes probes. Fails once nothing can be stored or processed any more,
 /// while every write batch is rolled back (e.g. a file system remounted read-only),
-/// and while the writer's backlog stays over its limit (`Writer::behind`).
+/// and while the writer's backlog stays over its limit (`Writer::behind`), but for
+/// as long as a shadow capture is replayed and `BEHIND_AFTER` after.
 async fn healthz(State(s): State<AppState>) -> Response {
     if s.writer.stopped() {
         return (StatusCode::SERVICE_UNAVAILABLE, "database writer stopped").into_response();
@@ -446,8 +449,10 @@ async fn healthz(State(s): State<AppState>) -> Response {
     if s.writer.failing() {
         return (StatusCode::SERVICE_UNAVAILABLE, "database writes failing").into_response();
     }
-    // Neither stopped nor failing, but not getting through its queue: a volume that hangs.
-    if s.writer.behind() {
+    // Neither stopped nor failing, but not getting through its queue: a volume that hangs. Not
+    // while a capture is replayed, which queues writes as fast as the engine makes them, and
+    // not until the writer has been over the limit that long since.
+    if s.writer.behind() && s.clock.since_replay().is_none_or(|d| d >= crate::store::BEHIND_AFTER) {
         return (StatusCode::SERVICE_UNAVAILABLE, "database writer behind").into_response();
     }
     // The engine thread drops its end of the queue however it ends, a panic
@@ -1385,7 +1390,7 @@ pub(crate) mod tests {
         let state = AppState::new(AppStateInner {
             backups: crate::backup::Backups::new(dir.to_path_buf(), None),
             store, vendors: Default::default(), renderer: crate::dryrun::apcfg_renderer(crate::EMULATE_VERSION.into()), auth, engine, live: Default::default(), tx, started: 0, source: "none".into(),
-            active: false, writer, inform_url: None, syslog_listen: None, keys: Default::default(), memo: Default::default(), threats: Default::default(),
+            active: false, writer, inform_url: None, syslog_listen: None, keys: Default::default(), memo: Default::default(), clock: Default::default(), threats: Default::default(),
             exit: Default::default(),
         });
         (state, engine_rx, dir)
@@ -2225,6 +2230,31 @@ pub(crate) mod tests {
         // Back at the limit: it gets through its queue again.
         writer.taken(1);
         assert_eq!(get(&app, "/healthz").await.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn healthz_finds_the_writer_behind_only_a_minute_after_a_capture_was_replayed() {
+        let (mut s, _engine, _dir) = state();
+        let (writer, _kept) = store::capture();
+        s.get_mut().writer = writer.clone();
+        let clock = s.clock.clone();
+        let app = router(s);
+        for _ in 0..=store::BACKLOG_LIMIT {
+            writer.exec(Db::Logs, "SELECT 1", vec![]);
+        }
+        // A replay, which queues writes as fast as the engine makes them, has kept the backlog over the limit for a minute.
+        clock.observe(1000, crate::clock::Boot::now(), true);
+        writer.age_backlog(std::time::Duration::from_secs(61));
+        assert_eq!(get(&app, "/healthz").await.status(), StatusCode::OK, "replayed");
+        // It ends, and a live capture follows, the backlog still over the limit: behind once it has been so a minute since.
+        clock.reset();
+        clock.observe(2000, crate::clock::Boot::now(), false);
+        clock.age(std::time::Duration::from_secs(59));
+        assert_eq!(get(&app, "/healthz").await.status(), StatusCode::OK, "59 s after the replay");
+        clock.age(std::time::Duration::from_secs(2));
+        let res = get(&app, "/healthz").await;
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(axum::body::to_bytes(res.into_body(), 1 << 10).await.unwrap(), "database writer behind");
     }
 
     #[tokio::test]

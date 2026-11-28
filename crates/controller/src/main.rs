@@ -322,7 +322,7 @@ async fn serve(args: ServeArgs) -> Result<u8> {
     // Alert-worthy events reach the alert watcher on a channel of their own.
     let (alert_sink, alert_events) = alerts::channel();
     engine.set_alerts(alert_sink);
-    let alert_clock = clock.clone();
+    let (alert_clock, api_clock) = (clock.clone(), clock.clone());
     // The engine tells a jump of the wall clock itself, at each input (see `Engine::read_clock`).
     engine.set_clock(clock.clone());
     let tick_tx = in_tx.clone();
@@ -371,7 +371,7 @@ async fn serve(args: ServeArgs) -> Result<u8> {
     firmware::schedule(writer.clone());
     let state = api::AppState::new(api::AppStateInner {
         backups, active, writer: writer.clone(), store, vendors, renderer, auth, engine: in_tx.clone(), live, tx: api::live_json(&live_tx), started: clock::now_ts(),
-        source: source_desc, inform_url, syslog_listen: syslog_listen.map(|a| a.port()), keys, memo: Default::default(), threats: threat_state,
+        source: source_desc, inform_url, syslog_listen: syslog_listen.map(|a| a.port()), keys, memo: Default::default(), clock: api_clock, threats: threat_state,
         exit: Default::default(),
     });
     channelai::schedule(state.clone());

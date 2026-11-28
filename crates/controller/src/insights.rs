@@ -84,7 +84,7 @@ enum Parts {
 /// own airtime), so one AP's airtime is for API callers only.
 pub async fn activity(State(s): State<AppState>, Query(q): Query<RangeQuery>, Query(p): Query<ActivityParts>) -> Result<Json<Value>, ApiError> {
     let (from, to, tier) = window(&q);
-    let bucket = chart_bucket(&s, q.mac, from, to, tier).await?;
+    let bucket = chart_bucket(&s, &q.read_by(true), from, to, tier).await?;
     let one_band = q.band.clone().filter(|b| b != "all");
     let ap = q.mac.map(|m| m.to_string());
     let band = one_band.clone();
@@ -107,8 +107,9 @@ pub async fn activity(State(s): State<AppState>, Query(q): Query<RangeQuery>, Qu
         return Ok(Json(json!({ "activity": vaps, "airtime": null })));
     }
     // Airtime from the radios: per bucket, each figure averaged by SQLite over the
-    // radios' samples that have it (a bucket where none has it is null, not 0).
-    let airtime = memo_read(&s, Db::Metrics, "airtime", &q, tier, move |c| {
+    // radios' samples that have it (a bucket where none has it is null, not 0); kept
+    // by the bucket, so that it is never wider or narrower than the activity's.
+    let airtime = crate::series::memo_read_in(&s, Db::Metrics, "airtime", &q, bucket, tier, move |c| {
         let mut params = vec![Sql::Integer(from), Sql::Integer(to), Sql::Integer(bucket)];
         let mut only = String::new();
         if let Some(b) = one_band {
@@ -623,10 +624,11 @@ pub async fn retries(State(s): State<AppState>, Query(q): Query<RangeQuery>) -> 
 /// traffic (as many as its table shows). `tx` is what the APs delivered to clients, `rx` what clients sent.
 pub async fn multicast(State(s): State<AppState>, Query(q): Query<RangeQuery>) -> Result<Json<Value>, ApiError> {
     let (from, to, tier) = window(&q);
-    let bucket = chart_bucket(&s, q.mac, from, to, tier).await?;
+    let bucket = chart_bucket(&s, &q.read_by(true), from, to, tier).await?;
     let ap = q.mac.map(|m| m.to_string());
     let of = ap.clone();
-    let got = memo_read(&s, Db::Metrics, "multicast", &q.read_by(true), tier, move |c| {
+    // Kept by the bucket too, as the series are bucketed in the read.
+    let got = crate::series::memo_read_in(&s, Db::Metrics, "multicast", &q.read_by(true), bucket, tier, move |c| {
         let step = TIERS[tier].step;
         // From a little before the window: what each sample covers starts before it.
         let rows = mcast_rows(c, tier, of.as_deref(), from - if step > 0 { step } else { MCAST_GAP }, to)?;
@@ -774,7 +776,7 @@ fn wlan_settings(state: Option<&Value>, essid: &str) -> Value {
 /// traffic, TX retries, multicast share, client signal and a time series.
 pub async fn wlans(State(s): State<AppState>, Query(q): Query<RangeQuery>) -> Result<Json<Value>, ApiError> {
     let (from, to, tier) = window(&q);
-    let bucket = chart_bucket(&s, None, from, to, tier).await?;
+    let bucket = chart_bucket(&s, &q.read_by(false), from, to, tier).await?;
     // The history, summed up per network.
     let per = with_site_vaps(&s, &q, move |vaps| wlan_history(vaps, from, bucket)).await?;
     // Now: per network, the APs and bands broadcasting it (online APs: one gone
@@ -1647,7 +1649,8 @@ mod tests {
             let s = AppState::new(crate::api::AppStateInner {
                 backups: crate::backup::Backups::new(t.dir.to_path_buf(), None),
                 store: t.store.clone(), vendors: Default::default(), renderer: crate::dryrun::apcfg_renderer("10.6.106".into()), auth, engine, live, tx, started: 0, source: "none".into(),
-                active: false, writer: t.writer.clone(), inform_url: None, syslog_listen: None, keys: Default::default(), memo: Default::default(), threats: Default::default(),
+                active: false, writer: t.writer.clone(), inform_url: None, syslog_listen: None, keys: Default::default(), memo: Default::default(), clock: Default::default(),
+                threats: Default::default(),
                 exit: Default::default(),
             });
             (s, base, t)
@@ -1821,9 +1824,9 @@ mod tests {
             let six = |shift| move || Query(RangeQuery { range: None, from: Some(base + 3600 - 6 * 3600 + shift), to: Some(base + 3600), band: None, mac: None });
             let fives = times(&s, six(0)).await;
             assert!(fives.len() > 20 && fives.iter().all(|t| t % 300 == 0), "{fives:?}");
-            // One reports every 90 s (a site of many APs): a point every two minutes. Another window, as the first is remembered.
+            // One reports every 90 s (a site of many APs): a point every two minutes, also for the window asked just now,
+            // whose reads are kept: those bucketed in the read (airtime, multicast) are kept by the bucket.
             s.live.write().unwrap().devices.get_mut(&A2.parse().unwrap()).unwrap().interval = 90;
-            let q = || Query(RangeQuery { range: None, from: Some(base + 1), to: Some(base + 3600), band: None, mac: None });
             let two = times(&s, q).await;
             assert!(two.len() > 20 && two.iter().all(|t| t % 120 == 0), "{two:?}");
             assert_eq!(times(&s, six(1)).await, fives);

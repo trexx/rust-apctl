@@ -69,9 +69,17 @@ const REPLAY_TICK_SECS: i64 = 5;
 /// informing time out. A replay is told by its pace, not by how far it is
 /// behind the wall clock: a capture on another host's clock can be any way off
 /// it, and a step of the host's clock moves the wall clock alone.
+///
+/// When a capture ends, time runs on from its latest inform by the boot clock,
+/// no longer a replay, until the next capture's first inform: the wall clock's
+/// only before the first inform ever. So a live capture that is restarted keeps
+/// the engine's time, however far its clock is from the host's; after a replay
+/// (a FIFO's file, a command that replays before it goes live) time runs on from
+/// where the replay got to, as after a stalled one, and the next capture's first
+/// inform takes it on to that capture's time.
 #[derive(Debug, Default)]
 pub struct Clock {
-    /// The latest inform noted; none before the first, and once the capture has ended.
+    /// The latest inform noted; none before the first.
     seen: Mutex<Option<Seen>>,
 }
 
@@ -84,6 +92,18 @@ struct Seen {
     at: Boot,
     /// Whether the capture was replayed then.
     replay: bool,
+    /// Whether the capture has ended since (see [`Clock::reset`]).
+    ended: bool,
+    /// When the latest inform of a replay was noted, of this capture or one before.
+    replayed: Option<Boot>,
+}
+
+impl Seen {
+    /// Whether a replay ticks in its own time at `now`: one that has not ended, nor gone
+    /// `REPLAY_LAG_SECS` without an inform.
+    fn replaying(&self, now: Boot) -> bool {
+        self.replay && !self.ended && now.since(self.at).as_secs() <= REPLAY_LAG_SECS as u64
+    }
 }
 
 impl Clock {
@@ -95,26 +115,57 @@ impl Clock {
     /// while a replay ticks in its own time.
     pub fn now(&self) -> Option<Ts> {
         let Some(s) = *self.seen() else { return Some(crate::clock::now_ts()) };
-        let since = Ts::try_from(Boot::now().since(s.at).as_secs()).unwrap_or(Ts::MAX);
-        (!s.replay || since > REPLAY_LAG_SECS).then_some(s.ts.saturating_add(since))
+        let now = Boot::now();
+        (!s.replaying(now)).then(|| s.ts.saturating_add(Ts::try_from(now.since(s.at).as_secs()).unwrap_or(Ts::MAX)))
     }
 
     /// Whether an event made at `ts` is news, not history: no more than
     /// `REPLAY_LAG_SECS` older than the engine's time (the wall clock's while a
-    /// replay ticks in its own). Decided by the event's own time, as it reaches
-    /// a reader after the capture's reader has moved on (up to the engine's
-    /// queue ahead): a replay's tail is history after the clock is reset too.
+    /// replay ticks in its own, and once one has ended). Decided by the event's
+    /// own time, as it reaches a reader after the capture's reader has moved on
+    /// (up to the engine's queue ahead): a replay's tail is history after the
+    /// capture has ended too.
     pub fn is_news(&self, ts: Ts) -> bool {
-        ts >= self.now().unwrap_or_else(crate::clock::now_ts) - REPLAY_LAG_SECS
+        let ended_replay = self.seen().is_some_and(|s| s.replay && s.ended);
+        let now = if ended_replay { None } else { self.now() };
+        ts >= now.unwrap_or_else(crate::clock::now_ts) - REPLAY_LAG_SECS
+    }
+
+    /// How long ago a capture was last replayed: none if none was, 0 while one ticks
+    /// in its own time, else since its latest inform was noted. A replay queues the
+    /// engine's writes as fast as it makes them, so /healthz counts the writer as
+    /// behind only once this too is over `store::BEHIND_AFTER`.
+    pub fn since_replay(&self) -> Option<Duration> {
+        let s = (*self.seen())?;
+        let now = Boot::now();
+        if s.replaying(now) {
+            return Some(Duration::ZERO);
+        }
+        s.replayed.map(|at| now.since(at))
     }
 
     /// Notes an inform's capture time, read at `at`, and whether the capture is being replayed.
-    fn observe(&self, ts: Ts, at: Boot, replay: bool) {
-        *self.seen() = Some(Seen { ts, at, replay });
+    pub(crate) fn observe(&self, ts: Ts, at: Boot, replay: bool) {
+        let mut seen = self.seen();
+        let replayed = if replay { Some(at) } else { seen.and_then(|s| s.replayed) };
+        *seen = Some(Seen { ts, at, replay, ended: false, replayed });
     }
 
-    fn reset(&self) {
-        *self.seen() = None;
+    /// The capture has ended: the engine's time runs on from its latest inform, a
+    /// replay no more (see [`Clock`]).
+    pub(crate) fn reset(&self) {
+        if let Some(s) = self.seen().as_mut() {
+            s.ended = true;
+        }
+    }
+
+    /// Makes what the clock noted `by` older, as if that much time had passed since.
+    #[cfg(test)]
+    pub(crate) fn age(&self, by: Duration) {
+        if let Some(s) = self.seen().as_mut() {
+            s.at = s.at - by;
+            s.replayed = s.replayed.map(|at| at - by);
+        }
     }
 }
 
@@ -329,8 +380,36 @@ mod tests {
             clock.observe(now + off, Boot::now(), false);
             assert!(clock.now().is_some_and(|t| (now + off..now + off + 2).contains(&t)), "{off}");
         }
+    }
+
+    #[test]
+    fn a_capture_that_ends_leaves_the_engines_time_running_on_from_its_latest_inform() {
+        let now = crate::clock::now_ts();
+        let around = |clock: &Clock, t: Ts| clock.now().is_some_and(|n| (t..t + 2).contains(&n));
+        // Before the first inform ever, the wall clock's, also once a capture without one has ended.
+        let clock = Clock::default();
         clock.reset();
-        assert!(clock.now().is_some_and(|t| (now..now + 2).contains(&t)), "ended: the wall clock");
+        assert!(around(&clock, now), "{:?}", clock.now());
+        // A live capture on another host's clock, five minutes behind, ends: a second later its time has run on by a
+        // second, not to the wall clock's, and the restarted capture's first inform goes on from there.
+        clock.observe(now - 300, Boot::now(), false);
+        clock.reset();
+        clock.age(Duration::from_secs(1));
+        assert!(around(&clock, now - 299), "{:?}", clock.now());
+        clock.observe(now - 298, Boot::now(), false);
+        assert!(around(&clock, now - 298), "{:?}", clock.now());
+        // A replay of a day ago (a FIFO's file) that ends is one no more: time runs on from where it got to, its tail
+        // still history, until a live capture's first inform takes the engine's time to its own.
+        let clock = Clock::default();
+        clock.observe(now - 86400, Boot::now(), true);
+        assert_eq!(clock.now(), None);
+        clock.reset();
+        clock.age(Duration::from_secs(5));
+        assert!(around(&clock, now - 86395), "{:?}", clock.now());
+        assert!(!clock.is_news(now - 86400) && clock.is_news(now));
+        clock.observe(now - 2, Boot::now(), false);
+        assert!(around(&clock, now - 2), "{:?}", clock.now());
+        assert!(clock.is_news(now - 2) && !clock.is_news(now - 86400));
     }
 
     #[test]
