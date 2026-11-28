@@ -578,8 +578,8 @@ pub struct Engine {
     /// whether more came in that second (see `log`).
     logs_announced: HashMap<Option<Mac>, (Ts, bool)>,
     /// The syslog lines the engine dropped since it last said so in its own log (see
-    /// `drop_lines`), and when that was.
-    lines_dropped: (u64, Ts),
+    /// `drop_lines`), and when that was, by the monotonic clock.
+    lines_dropped: (u64, Option<std::time::Instant>),
     /// Where alert-worthy events go: the alert watcher's own channel.
     alerts: Option<crate::alerts::Sink>,
     /// The time of this run's first tick (the capture's time in shadow mode).
@@ -623,7 +623,7 @@ impl Engine {
         Engine {
             writer, keys, renderer: None, live, counters, tx, radios: HashMap::new(), mcast_prev: HashMap::new(), bss_prev: HashMap::new(),
             logevents: Default::default(), isolated: HashMap::new(), last_prune: 0, written: Default::default(), syslog_unknown: HashMap::new(),
-            syslog_ciphers: Default::default(), logs_announced: HashMap::new(), lines_dropped: (0, 0), alerts: None, first_tick: None,
+            syslog_ciphers: Default::default(), logs_announced: HashMap::new(), lines_dropped: (0, None), alerts: None, first_tick: None,
             resumed: Ts::MIN, clock: Box::new(|| {
                 let read = crate::clock::Reading::now();
                 (read, Some(read.wall))
@@ -1873,11 +1873,11 @@ impl Engine {
             now - *at < 60
         });
         self.bss_prev.retain(|_, (ts, _)| *ts > stale);
-        // At most once a minute, however many were dropped.
+        // At most once a minute by the monotonic clock (a replay ticks in its own time), however many were dropped.
         let (dropped, said) = &mut self.lines_dropped;
-        if *dropped > 0 && (now - *said).abs() >= 60 {
+        if *dropped > 0 && said.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(60)) {
             tracing::warn!("dropped {dropped} syslog line(s): past the {SYSLOG_LINES_MAX} taken from one datagram, or while the database writer was over {} writes behind", store::BACKLOG_LIMIT);
-            (*dropped, *said) = (0, now);
+            (*dropped, *said) = (0, Some(std::time::Instant::now()));
         }
         for e in self.logevents.tick(now) {
             self.emit(e);
@@ -3792,6 +3792,26 @@ mod tests {
         flushed(&h.writer);
         let stored: (i64, String) = h.store.read(Db::Logs, |c| Ok(c.query_row("SELECT COUNT(*), MAX(msg) FROM logs WHERE ts = 2", [], |r| Ok((r.get(0)?, r.get(1)?)))?)).unwrap();
         assert_eq!(stored, (SYSLOG_LINES_MAX as i64, "line 9".into()));
+    }
+
+    #[test]
+    fn the_dropped_lines_are_logged_at_most_once_a_minute_of_the_monotonic_clock_however_fast_the_ticks_time_runs() {
+        let mut h = harness();
+        let lines = (0..SYSLOG_LINES_MAX + 1).map(|i| format!("<14>hostapd: line {i}\n")).collect::<String>().into_bytes();
+        let send = |h: &mut Harness, ts: Ts| h.engine.handle(Input::Datagram { ts, src_ip: "192.0.2.7".into(), payload: lines.clone(), captured: true });
+        send(&mut h, 1);
+        h.engine.handle(Input::Tick(5));
+        assert_eq!(h.engine.lines_dropped.0, 0, "said at the first tick");
+        // A replay ticks every 5 s of its time, here an hour apart: not said again within the minute.
+        for ts in [3600, 7200, 10_800] {
+            send(&mut h, ts);
+            h.engine.handle(Input::Tick(ts + 5));
+        }
+        assert_eq!(h.engine.lines_dropped.0, 3);
+        // A minute on: said.
+        h.engine.lines_dropped.1 = Some(std::time::Instant::now() - std::time::Duration::from_secs(61));
+        h.engine.handle(Input::Tick(10_810));
+        assert_eq!(h.engine.lines_dropped.0, 0);
     }
 
     #[test]
