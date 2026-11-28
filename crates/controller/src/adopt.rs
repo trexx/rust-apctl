@@ -119,11 +119,40 @@ pub struct Adoption {
     pub forgetting: HashMap<Mac, Ts>,
     /// APs whose adoption's record edit is under way (see [`Claim`]).
     pub starting: HashSet<Mac>,
-    /// The wall clock's reading at which the engine last moved the forgets' times with a jump
-    /// of it, either way (`Engine::clock_jumped`); 0 if it never did.
-    /// The forget loop waits for it after a jump ahead (see [`Rounds`]), and the alert
-    /// watcher's status checks after a jump either way (`alerts::ApWatch::judges`).
-    pub jump_handled: Ts,
+    /// The jumps of the wall clock the engine has handled (`Engine::clock_jumped`). The forget
+    /// loop waits for it after a jump ahead (see [`Rounds`]), and the alert watcher's status
+    /// checks after a jump either way (`alerts::ApWatch::judges`).
+    pub jumps_handled: JumpsHandled,
+}
+
+/// How many jumps of the wall clock, either way, the engine has moved the times with
+/// (`Engine::clock_jumped`), and the clocks as it read them at the last.
+#[derive(Default, Debug, Clone, Copy)]
+pub struct JumpsHandled {
+    pub count: u64,
+    pub last: Option<clock::Reading>,
+}
+
+impl JumpsHandled {
+    /// The engine handled a jump at the clocks read at `read`.
+    pub fn note(&mut self, read: Option<clock::Reading>) {
+        (self.count, self.last) = (self.count + 1, read);
+    }
+
+    /// The wall clock's reading at the last (0 if the engine never handled one).
+    pub fn wall(&self) -> Ts {
+        self.last.map_or(0, |r| r.wall)
+    }
+
+    /// Whether the engine has handled a jump since it had handled `count`, at a reading on the
+    /// clock as `found` read it: no jump between the two, whichever came first ([`clock::jump`]).
+    /// Then a jump found at `found` is handled, by itself or with others in one. A jump before
+    /// it that the engine handled late (while busy) it handled on the clock as it was before
+    /// this one, whichever way either went, so that is never taken for it.
+    pub fn since(&self, count: u64, found: clock::Reading) -> bool {
+        let same = |r: clock::Reading| if r.at <= found.at { clock::jump(r, found) } else { clock::jump(found, r) }.is_none();
+        self.count > count && self.last.is_some_and(same)
+    }
 }
 
 /// An adoption's record edit under way: while it is held, another adoption
@@ -479,7 +508,7 @@ pub fn spawn(s: AppState) {
             let read = clock::Reading::now();
             let overdue = {
                 let mut live = s.live.write().unwrap();
-                if rounds.judge(read, live.adoption.jump_handled) { overdue(&mut live, read) } else { Vec::new() }
+                if rounds.judge(read, live.adoption.jumps_handled.wall()) { overdue(&mut live, read) } else { Vec::new() }
             };
             for mac in overdue {
                 complete_forget(&s.engine, &s.live, mac, false).await;
@@ -495,9 +524,11 @@ const JUMP_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 /// The forget loop's rounds. After a jump ahead of the wall clock that a round finds
 /// ([`clock::jump`]), the forgets are not judged until the engine has given them the time
 /// back (`Engine::clock_jumped`, which it does at its next input, within a tick or as long
-/// as it is busy): until [`Adoption::jump_handled`] is later than the latest the clock can
-/// have read before this jump. After [`JUMP_WAIT`] the loop judges anyway, and says so. A
-/// step back is not waited for: until the engine moves their times back, the forgets look
+/// as it is busy): until the wall clock's reading at the engine's last ([`JumpsHandled::wall`])
+/// is later than the latest the clock can have read before this jump. A jump the engine
+/// handled before this one (an earlier one, handled late, either way) it handled at a reading
+/// before this jump, which never is. After [`JUMP_WAIT`] the loop judges anyway, and says so.
+/// A step back is not waited for: until the engine moves their times back, the forgets look
 /// newer than they are, so none is judged early. (The pending APs and the adoptions go by
 /// the monotonic clock: a round drops them on time either way.)
 pub(crate) struct Rounds {
@@ -511,7 +542,7 @@ impl Rounds {
         Rounds { last: read, waiting: None }
     }
 
-    /// Whether the round at `read` judges, with `handled` the engine's [`Adoption::jump_handled`].
+    /// Whether the round at `read` judges, with `handled` the engine's [`JumpsHandled::wall`].
     pub(crate) fn judge(&mut self, read: clock::Reading, handled: Ts) -> bool {
         if let Some(j) = clock::jump(std::mem::replace(&mut self.last, read), read).filter(|j| j.by > 0) {
             self.waiting = Some((read.wall - j.by, read.at));
@@ -1147,5 +1178,20 @@ mod tests {
         assert!(rounds.judge(at(1050, 150), 5), "and on, without waiting again");
         // A step back is not waited for: the times it leaves only look newer than they are.
         assert!(rounds.judge(at(1060 - 3600, 160), 1050), "set an hour back");
+    }
+
+    #[test]
+    fn the_forget_loop_does_not_take_the_engines_late_handling_of_an_earlier_jump_for_a_later_one() {
+        let base = std::time::Instant::now();
+        let at = |wall: Ts, mono: u64| clock::Reading::awake(wall, base + std::time::Duration::from_secs(mono));
+        // An earlier jump either way, handled by the engine 5 s after the round that finds it and 2 s before fifteen
+        // minutes are skipped; the engine, busy, handles that one 8 s after the round that finds it.
+        for first in [900, -3600] {
+            let mut rounds = Rounds::new(at(0, 0));
+            assert!(rounds.judge(at(10, 10), 0));
+            assert_eq!(rounds.judge(at(20 + first, 20), 0), first < 0, "{first}: a step back is not waited for");
+            assert!(!rounds.judge(at(30 + first + 900, 30), 25 + first), "{first}: the earlier one's handling does not count");
+            assert!(rounds.judge(at(40 + first + 900, 40), 38 + first + 900), "{first}");
+        }
     }
 }

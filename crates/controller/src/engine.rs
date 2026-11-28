@@ -1823,9 +1823,9 @@ impl Engine {
     /// handler and Channel AI, on the wall clock) already has a time after it, which
     /// `Jump::before` tells. What the engine sets (the live view's
     /// devices and clients, its own times, the upgrade's deadline but for the one its command
-    /// sets) it sets only after it reads the clocks: all of that predates the jump. The
-    /// reading is noted in `Adoption::jump_handled`, which the forget loop waits for after it
-    /// finds a jump ahead itself.
+    /// sets) it sets only after it reads the clocks: all of that predates the jump. The jump
+    /// is counted, with the reading, in `Adoption::jumps_handled`, which the forget loop and
+    /// the alert watcher wait for after they find a jump themselves.
     fn clock_jumped(&mut self, now: Ts, j: crate::clock::Jump) {
         let by = j.by;
         if by > 0 {
@@ -1845,7 +1845,7 @@ impl Engine {
             job.expires.iter_mut().for_each(|e| *e += by);
         }
         let a = &mut live.adoption;
-        a.jump_handled = j.wall;
+        a.jumps_handled.note(self.last_read);
         a.forgetting.values_mut().filter(|t| j.before(**t)).for_each(|t| *t += by);
         if by < 0 {
             for d in live.devices.values_mut() {
@@ -3500,7 +3500,7 @@ mod tests {
         let mut rounds = Rounds::new(at(5, 0));
         let round = |h: &Harness, rounds: &mut Rounds, read: Reading| {
             let mut live = h.live.write().unwrap();
-            let handled = live.adoption.jump_handled;
+            let handled = live.adoption.jumps_handled.wall();
             rounds.judge(read, handled).then(|| overdue(&mut live, read))
         };
         assert_eq!(round(&h, &mut rounds, at(15, 10)), Some(vec![]));
