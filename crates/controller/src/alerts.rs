@@ -1770,6 +1770,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn in_shadow_mode_a_month_old_file_brings_no_ap_down_now_back_online() {
+        let (mut w, mut rx, _dir) = watcher();
+        let ap: Mac = "02:00:00:00:00:01".parse().unwrap();
+        // The AP has been silent for an hour, and is reported offline.
+        let now = clock::now_ts();
+        w.aps.started = now - 7200;
+        w.live.write().unwrap().known_devices.insert(ap, crate::engine::KnownDevice { last_seen: now - 3600, ..Default::default() });
+        checks(&mut w, now - 3300, now);
+        assert_eq!(told(&mut rx), [("raised", "ap_offline")]);
+        // A file of a month ago is read into the engine: its first informs, before its pace is measured, as the capture
+        // reader notes them, with the status checked at the engine's time between them, as `spawn` does.
+        let engine_clock = crate::shadow::Clock::default();
+        for i in 0..11 {
+            engine_clock.observe(now - 30 * 86_400 + 2 * i, clock::Boot::now(), crate::shadow::Paced::Unmeasured);
+            let handled = w.jump_mark();
+            w.status(engine_clock.now(), handled, clock::Reading::now());
+        }
+        assert!(told(&mut rx).is_empty(), "no back online on a time a month ago");
+        assert!(w.book.open.contains_key(&(Key::ApOffline, Entity::Ap(ap))) && w.aps.down.contains_key(&ap));
+    }
+
+    #[tokio::test]
     async fn after_a_step_back_of_the_clock_no_ap_is_judged_until_the_engine_has_moved_its_last_contact() {
         let (mut w, mut rx, _dir) = watcher();
         let ap: Mac = "02:00:00:00:00:01".parse().unwrap();

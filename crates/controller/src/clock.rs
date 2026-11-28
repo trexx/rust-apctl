@@ -117,6 +117,12 @@ impl Jump {
     pub fn queued_before(&self, t: Ts, wall: Ts) -> bool {
         if self.by > 0 { t < self.wall - self.measured - 1 } else { t > wall.max(self.wall) + 1 }
     }
+
+    /// The part of the jump that is a step of the wall clock, either way: the jump less the time
+    /// the host was suspended, which passed for everything outside it (an AP's uptime ran on).
+    pub fn step(&self) -> Ts {
+        self.by.saturating_sub(Ts::try_from(self.slept.as_secs()).unwrap_or(Ts::MAX))
+    }
 }
 
 /// How far the wall clock jumped between two readings: the time it moved less the time
@@ -333,6 +339,10 @@ mod tests {
         assert_eq!((ahead.slept, back.slept), (std::time::Duration::ZERO, std::time::Duration::ZERO), "steps of the wall clock");
         let woke = Reading { boot: at(0, 10).boot + std::time::Duration::from_secs(3600), ..at(4610, 10) };
         assert_eq!(jump(at(1000, 0), woke).map(|j| (j.by, j.slept)), Some((3600, std::time::Duration::from_secs(3600))));
+        // The step of the wall clock in it: all of a step, none of a suspend, and what a suspend's resume set it by.
+        assert_eq!((ahead.step(), back.step(), jump(at(1000, 0), woke).unwrap().step()), (600, -7200, 0));
+        let woke_set_back = Reading { wall: 4610 - 1800, ..woke };
+        assert_eq!(jump(at(1000, 0), woke_set_back).map(|j| (j.by, j.step())), Some((1800, -1800)));
     }
 
     #[test]

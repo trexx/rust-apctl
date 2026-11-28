@@ -941,16 +941,26 @@ fn settings_only(m: &Manifest) -> bool {
 /// replaces, each with whether it is taken whole (the backup's rows emptied first):
 /// its history and the network threats reported, taken whole; the two that a backup
 /// without history holds only in part (the clients with a name, the alerts still
-/// open), the APs seen and what apctl knows of each AP it manages, where the replaced
-/// database's rows win.
+/// open), the APs seen, what apctl knows of each AP it manages and the config last
+/// pushed to each AP (`device_config`), where the replaced database's rows win.
+///
+/// The rest of config.db is the backup's, as the settings it holds:
+/// - `controller_state`: the settings themselves;
+/// - `client_aliases`: the clients' names and notes;
+/// - `network_acks`: the networks acknowledged, with their notes;
+/// - `backup_settings`: the backup schedule and how many to keep;
+/// - `sessions`: none, as no backup carries one, so a restore ends every session;
+/// - `firmware_releases` and `firmware_check`: the release feed as last fetched, which
+///   is no setting but is fetched again a minute after the start that applies the
+///   restore, so the backup's copy stands only until then.
 fn kept_tables() -> impl Iterator<Item = (&'static str, bool)> {
-    store::CONFIG_HISTORY.iter().map(|h| (h.table, true)).chain([("network_threats", true), ("clients", false), ("alerts", false), ("devices", false), ("managed_devices", false)])
+    store::CONFIG_HISTORY.iter().map(|h| (h.table, true)).chain([("network_threats", true), ("clients", false), ("alerts", false), ("devices", false), ("managed_devices", false), ("device_config", false)])
 }
 
 /// Copies into a settings-only backup's staged config.db what the config.db it
 /// replaces (`live`) holds besides the settings: the history tables' rows, the
-/// network threats reported, the clients, the alerts, the APs seen and the managed
-/// APs' records (`managed_devices`). The restore
+/// network threats reported, the clients, the alerts, the APs seen, the managed
+/// APs' records (`managed_devices`) and the configs last pushed (`device_config`). The restore
 /// then puts the settings back (a client's name among them, in `client_aliases`, and
 /// the acknowledged networks, in `network_acks`) and keeps the event log, the
 /// connection history, the neighbours, the threats, the clients, the APs and the
@@ -962,7 +972,9 @@ fn kept_tables() -> impl Iterator<Item = (&'static str, bool)> {
 /// managed AP's record, which holds only what apctl learnt of the AP (no key, no
 /// setting): the config version and digest it runs, so that the restored settings are
 /// pushed if they differ from what it runs, and its AES-GCM pin, so that an AP that has
-/// used AES-GCM since the backup is still refused CBC under its key. An AP
+/// used AES-GCM since the backup is still refused CBC under its key. So is the config
+/// last pushed to each AP (masked), which is what the AP runs: the next push's diff
+/// (`config_applied`) and the dry run compare against it. An AP
 /// `live` alone has (seen since) stays listed, as one whose record left the settings
 /// another way does, until it is forgotten; one the backup alone has (forgotten since,
 /// its record and key back with the backup's settings) keeps the backup's row, so it
@@ -1904,12 +1916,12 @@ mod tests {
     }
 
     /// A data directory as [`data`] makes it, with settings and a row in every history table,
-    /// an AP, two network threats and an acknowledged network; a settings-only backup of it;
-    /// then a day's changes: new settings, more history, the named client renamed by its AP and
-    /// seen again (and its name cleared) and a new one, the open alert resolved and then raised
-    /// again (a new id, the same key and entity), and another raised, the AP upgraded (and so
-    /// restarted) and another seen, one threat forgotten and another reported, and the
-    /// acknowledgement replaced. The backup is staged and marked to be restored.
+    /// an AP (managed, with a config pushed), two network threats and an acknowledged network;
+    /// a settings-only backup of it; then a day's changes: new settings, more history, the named
+    /// client renamed by its AP and seen again (and its name cleared) and a new one, the open alert
+    /// resolved and then raised again (a new id, the same key and entity), and another raised, the
+    /// AP upgraded (and so restarted) and pushed a new config, another seen and pushed to, one
+    /// threat forgotten and another reported, and the acknowledgement replaced. The backup is staged and marked to be restored.
     fn settings_only_restore(name: &str) -> (TestDir, Backups, String) {
         let src = data(name);
         let c = Connection::open(src.join("config.db")).unwrap();
@@ -1921,6 +1933,7 @@ mod tests {
              INSERT INTO dryrun_results (ts, mac, matches, comparison) VALUES (10, 'ap', 1, '{}');
              INSERT INTO devices (mac, hostname, version, first_seen, last_seen, uptime) VALUES ('02:00:00:00:00:01', 'Hall', '6.6.55', 5, 10, 1000);
              INSERT INTO managed_devices (mac, cfgversion, content, gcm, updated) VALUES ('02:00:00:00:00:01', 'aaaaaaaaaaaaaaaa', NULL, 0, 5);
+             INSERT INTO device_config (mac, ts, cfgversion, mgmt_cfg, system_cfg) VALUES ('02:00:00:00:00:01', 5, 'aaaaaaaaaaaaaaaa', 'mgmt=backed up', 'system=backed up');
              INSERT INTO network_threats (kind, bssid, first_reported) VALUES ('evil_twin', 'n1', 5), ('rogue_ap', 'n0', 5);
              INSERT INTO network_acks (kind, bssid, note, ts) VALUES ('rogue_ap', 'n1', 'ours', 5);",
         )
@@ -1942,6 +1955,8 @@ mod tests {
              INSERT INTO devices (mac, hostname, version, first_seen, last_seen, uptime) VALUES ('02:00:00:00:00:02', 'Attic', '6.7.10', 20, 20, 100);
              UPDATE managed_devices SET cfgversion = 'bbbbbbbbbbbbbbbb', gcm = 1, updated = 20 WHERE mac = '02:00:00:00:00:01';
              INSERT INTO managed_devices (mac, cfgversion, content, gcm, updated) VALUES ('02:00:00:00:00:02', '', NULL, 1, 20);
+             UPDATE device_config SET ts = 20, cfgversion = 'bbbbbbbbbbbbbbbb', mgmt_cfg = 'mgmt=pushed since', system_cfg = 'system=pushed since' WHERE mac = '02:00:00:00:00:01';
+             INSERT INTO device_config (mac, ts, cfgversion, mgmt_cfg, system_cfg) VALUES ('02:00:00:00:00:02', 20, 'cccccccccccccccc', 'mgmt=attic', 'system=attic');
              DELETE FROM network_threats WHERE bssid = 'n0';
              INSERT INTO network_threats (kind, bssid, first_reported) VALUES ('rogue_ap', 'n2', 20);
              DELETE FROM network_acks;
@@ -1974,10 +1989,10 @@ mod tests {
         let before = kept(&config);
         assert_eq!(
             before.iter().map(|(t, rows)| (*t, rows.len())).collect::<Vec<_>>(),
-            [("events", 3), ("connections", 2), ("neighbors", 2), ("spectrum", 1), ("dryrun_results", 1), ("network_threats", 2), ("clients", 4), ("alerts", 5), ("devices", 2), ("managed_devices", 2)]
+            [("events", 3), ("connections", 2), ("neighbors", 2), ("spectrum", 1), ("dryrun_results", 1), ("network_threats", 2), ("clients", 4), ("alerts", 5), ("devices", 2), ("managed_devices", 2), ("device_config", 2)]
         );
         let staged = kept(&b.staging().join(&id).join("config.db"));
-        assert_eq!(staged.iter().map(|(_, rows)| rows.len()).collect::<Vec<_>>(), [0, 0, 0, 0, 0, 2, 1, 1, 1, 1], "the backup: no history, its threats, the named client, the open alert and its AP, managed");
+        assert_eq!(staged.iter().map(|(_, rows)| rows.len()).collect::<Vec<_>>(), [0, 0, 0, 0, 0, 2, 1, 1, 1, 1, 1], "the backup: no history, its threats, the named client, the open alert and its AP, managed and pushed to");
         apply_pending(&b);
         assert_eq!(marked(&b), (false, false));
         assert!(!b.staging().join(&id).exists(), "the staged files are removed");
@@ -2062,6 +2077,22 @@ mod tests {
         let peer = axum::extract::ConnectInfo(std::net::SocketAddr::from(([192, 0, 2, 1], 4711)));
         let response = crate::active::inform(axum::extract::State(active), peer, Default::default(), packet.into()).await;
         assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn a_config_pushed_since_the_backup_is_still_the_stored_push_after_a_settings_only_restore() {
+        let (src, b, id) = settings_only_restore("keep-pushes");
+        let staged = Connection::open(b.staging().join(&id).join("config.db")).unwrap();
+        assert_eq!(staged.query_row("SELECT cfgversion FROM device_config", [], |r| r.get::<_, String>(0)).unwrap(), "aaaaaaaaaaaaaaaa", "the backup holds the push before");
+        drop(staged);
+        apply_pending(&b);
+        assert_eq!(marked(&b), (false, false));
+        // What each AP was last pushed, as the next push's diff and the dry run read it: the replaced database's.
+        let config = Connection::open(src.join("config.db")).unwrap();
+        let (hall, attic): (inform::Mac, inform::Mac) = ("02:00:00:00:00:01".parse().unwrap(), "02:00:00:00:00:02".parse().unwrap());
+        let (push, at) = store::stored_push_at(&config, &hall).unwrap().unwrap();
+        assert_eq!((push.cfgversion.as_deref(), push.mgmt_cfg.as_str(), push.system_cfg.as_str(), at), (Some("bbbbbbbbbbbbbbbb"), "mgmt=pushed since", "system=pushed since", Some(20)));
+        assert_eq!(store::stored_pushes(&config, None).unwrap()[&attic].cfgversion.as_deref(), Some("cccccccccccccccc"));
     }
 
     #[test]
