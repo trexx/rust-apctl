@@ -252,7 +252,7 @@ macro_rules! counters {
 }
 
 // `syslog_dropped`: datagrams not taken (the engine's queue was full), and lines of
-// taken ones not stored (past `SYSLOG_LINES_MAX`, or with the writer behind: see `Engine::log`).
+// taken ones not stored (past `SYSLOG_LINES_MAX`, or with the writer behind: see `Engine::datagram`).
 counters!(informs, notifications, log_errors, replies, config_pushes, decode_errors, logs, events, syslog_dropped);
 
 fn bump(counter: &AtomicU64) {
@@ -1599,6 +1599,23 @@ impl Engine {
         };
         match result {
             Ok((mac, text)) => {
+                // Netconsole and multi-line messages can carry several lines; those
+                // past `SYSLOG_LINES_MAX` are counted as dropped.
+                let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+                // The writer's queue has no bound, and syslog is the one input any host on the
+                // network can send without limit. Once the writer's backlog has stayed over
+                // `store::BACKLOG_LIMIT` for `store::SHED_AFTER` (`Writer::shedding`, asked once
+                // per datagram: a moment's maintenance loses nothing), the lines of a datagram
+                // the listener received are dropped and counted, unread (no event is made of
+                // them), so that the queue stays for the metrics, events and settings, which are
+                // never dropped. A datagram from the capture is always kept, as its informs are:
+                // it is what the APs sent the other controller, no flood, and the capture comes
+                // at its source's pace (a replay's as fast as the engine takes it, which can keep
+                // the writer over the limit while it lasts: its lines are no less its record).
+                if !captured && self.writer.shedding() {
+                    self.drop_lines(lines.count() as u64);
+                    return;
+                }
                 // A plain datagram's source address can be forged. It names the
                 // AP only if the AP has no syslog key (apctl's APs encrypt their
                 // syslog), except for netconsole's lines: the kernel's, plain and
@@ -1607,15 +1624,12 @@ impl Engine {
                     self.syslog_ciphers.refresh(state.as_ref(), &self.keys);
                     self.syslog_ciphers.get(&m).is_some()
                 });
-                // Netconsole and multi-line messages can carry several lines; those
-                // past `SYSLOG_LINES_MAX` are counted as dropped.
-                let mut lines = text.lines().filter(|l| !l.trim().is_empty());
                 for line in lines.by_ref().take(SYSLOG_LINES_MAX) {
                     let mut l = crate::syslog::parse(ts, src_ip, mac.or(by_ip.filter(|_| !keyed)), line);
                     if l.device_mac.is_none() && l.facility.is_none() {
                         l.device_mac = by_ip;
                     }
-                    self.log(l, captured);
+                    self.log(l);
                 }
                 self.drop_lines(lines.count() as u64);
             }
@@ -1698,22 +1712,8 @@ impl Engine {
         self.lines_dropped.0 += n;
     }
 
-    /// Stores a syslog line and the events found in it; `captured` if from the capture.
-    fn log(&mut self, line: LogLine, captured: bool) {
-        // The writer's queue has no bound, and syslog is the one input any host on the
-        // network can send without limit. Once the writer's backlog has stayed over
-        // `store::BACKLOG_LIMIT` for `store::SHED_AFTER` (`Writer::shedding`: a moment's
-        // maintenance loses nothing), a line the listener
-        // received is dropped and counted, unread (no event is made of it), so that the
-        // queue stays for the metrics, events and settings, which are never dropped. A
-        // line from the capture is always kept, as its informs are: it is what the APs
-        // sent the other controller, no flood, and the capture comes at its source's pace
-        // (a replay's as fast as the engine takes it, which can keep the writer over the
-        // limit while it lasts: its lines are no less its record).
-        if !captured && self.writer.shedding() {
-            self.drop_lines(1);
-            return;
-        }
+    /// Stores a syslog line and the events found in it (unless shed: see `datagram`).
+    fn log(&mut self, line: LogLine) {
         for e in self.logevents.feed(&line) {
             self.emit(e);
         }
@@ -3933,9 +3933,13 @@ mod tests {
         kick(&mut h, 4);
         kick(&mut h, 5);
         assert_eq!((writer.backlog(), count(&h, |c| &c.logs), count(&h, |c| &c.events), count(&h, |c| &c.syslog_dropped)), (store::BACKLOG_LIMIT + 4, 3, 3, 2));
+        // A datagram of several lines is dropped whole, each line counted.
+        let lines = "<14>stamgr: one\n\n<14>stamgr: two\n<14>stamgr: three";
+        h.engine.handle(Input::Datagram { ts: 6, src_ip: "192.0.2.7".into(), payload: lines.into(), captured: false });
+        assert_eq!((writer.backlog(), count(&h, |c| &c.logs), count(&h, |c| &c.events), count(&h, |c| &c.syslog_dropped)), (store::BACKLOG_LIMIT + 4, 3, 3, 5));
         // A line from the capture is kept, and its event made.
         datagram(&mut h, 7, true);
-        assert_eq!((writer.backlog(), count(&h, |c| &c.logs), count(&h, |c| &c.events), count(&h, |c| &c.syslog_dropped)), (store::BACKLOG_LIMIT + 6, 4, 4, 2));
+        assert_eq!((writer.backlog(), count(&h, |c| &c.logs), count(&h, |c| &c.events), count(&h, |c| &c.syslog_dropped)), (store::BACKLOG_LIMIT + 6, 4, 4, 5));
         // Everything else is still queued: an inform's rows and events.
         h.engine.handle(Input::Inform { ts: 8, payload: inform(AP1, 1000, &[(C1, "b1")]) });
         assert!(writer.backlog() > store::BACKLOG_LIMIT + 10, "{}", writer.backlog());
@@ -3943,7 +3947,7 @@ mod tests {
         // The writer catches up: lines are stored again.
         writer.taken(writer.backlog() - store::BACKLOG_LIMIT);
         kick(&mut h, 9);
-        assert_eq!((count(&h, |c| &c.logs), count(&h, |c| &c.syslog_dropped)), (5, 2));
+        assert_eq!((count(&h, |c| &c.logs), count(&h, |c| &c.syslog_dropped)), (5, 5));
     }
 
     #[test]
@@ -4172,12 +4176,12 @@ mod tests {
         let line = |ts| LogLine { ts, device_mac: AP1.parse().ok(), src_ip: "x".into(), facility: None, severity: None, program: None, msg: "m".into() };
         // A burst in one second is announced once, and what came after at the next tick.
         for ts in [10, 10, 10, 11] {
-            h.engine.log(line(ts), false);
+            h.engine.log(line(ts));
         }
         h.engine.handle(Input::Tick(12));
         let logs = std::iter::from_fn(|| h.rx.try_recv().ok()).filter(|m| matches!(m, LiveMsg::Log { .. })).count();
         assert_eq!(logs, 2);
-        h.engine.log(line(12), false);
+        h.engine.log(line(12));
         h.engine.handle(Input::Tick(13));
         let logs = std::iter::from_fn(|| h.rx.try_recv().ok()).filter(|m| matches!(m, LiveMsg::Log { .. })).count();
         assert_eq!(logs, 1, "nothing more to announce");

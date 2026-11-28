@@ -760,7 +760,7 @@ fn mono_ms() -> u64 {
 
 /// Queued writes past which the writer is too far behind for more syslog: the
 /// engine stores no log line the listener received once the backlog has stayed
-/// over it for [`SHED_AFTER`] (see `Engine::log`; a capture's are kept),
+/// over it for [`SHED_AFTER`] (see `Engine::datagram`; a capture's are kept),
 /// so the queue, which has no bound of its own, is not filled by the one input
 /// any host on the network can send without limit. Some 30 MB of log rows.
 pub const BACKLOG_LIMIT: usize = 100_000;
