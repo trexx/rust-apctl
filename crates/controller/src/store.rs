@@ -779,7 +779,8 @@ impl Writer {
     }
 
     /// The writes queued and not yet taken by the writer thread.
-    pub fn backlog(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn backlog(&self) -> usize {
         self.health.backlog().queued
     }
 
