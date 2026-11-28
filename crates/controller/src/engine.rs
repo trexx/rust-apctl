@@ -2760,6 +2760,41 @@ mod tests {
     }
 
     #[test]
+    fn an_inform_sets_its_aps_last_full_inform_and_its_clients_last_seen_from_one_time() {
+        let mut h = harness();
+        let clocks = Clocks::on(&mut h.engine, 10_000);
+        // (AP1's last full inform, the client's last seen, whether `left_out` takes AP1 to list it still)
+        let times = |h: &Harness| {
+            let live = h.live.read().unwrap();
+            let (d, v) = (&live.devices[&AP1.parse().unwrap()], &live.clients[&C1.parse().unwrap()]);
+            (d.last_full_inform, v.last_seen, d.last_full_inform <= v.last_seen)
+        };
+        let feed = |h: &mut Harness, wall: Ts, mono: u64, payload: Value| {
+            clocks.set(wall, mono);
+            h.engine.handle(Input::Inform { ts: wall, payload });
+        };
+        // A full inform listing the client: both at its time.
+        feed(&mut h, 10_000, 0, inform(AP1, 1000, &[(C1, "b1")]));
+        assert_eq!(times(&h), (10_000, 10_000, true));
+        // Received a moment later and handled after a later one was read: still its own time, for both.
+        clocks.set(10_032, 32);
+        h.engine.handle(Input::Inform { ts: 10_030, payload: inform(AP1, 1030, &[(C1, "b1")]) });
+        assert_eq!(times(&h), (10_030, 10_030, true));
+        // An inform without a VAP table moves neither.
+        feed(&mut h, 10_040, 40, json!({ "mac": AP1, "uptime": 1040 }));
+        assert_eq!(times(&h), (10_030, 10_030, true));
+        // A step back of the clock, found at a tick, moves both alike.
+        clocks.set(10_050 - 3600, 50);
+        h.engine.handle(Input::Tick(10_050 - 3600));
+        let (moved, ..) = times(&h);
+        assert!(moved < 10_030 - 3000, "{moved}");
+        assert_eq!(times(&h), (moved, moved, true));
+        // A full inform that no longer lists the client: AP1 does not list it still.
+        feed(&mut h, 10_060 - 3600, 60, inform(AP1, 1060, &[]));
+        assert_eq!(times(&h), (10_060 - 3600, moved, false));
+    }
+
+    #[test]
     fn a_client_that_joins_another_ap_after_the_clock_steps_back_is_on_it_at_once() {
         let mut h = harness();
         h.live.write().unwrap().state = Some(Arc::new(json!({
