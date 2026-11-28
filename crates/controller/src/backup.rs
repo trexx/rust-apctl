@@ -782,8 +782,9 @@ fn valid_id(id: &str) -> bool {
 /// in place (and out of the pre-restore backup), and what the config.db it
 /// replaces holds besides the settings is kept too: its history (events,
 /// connections, neighbours, scans, dry runs), the network threats it reported, its
-/// clients and APs as last seen and its alerts (those resolved since the backup and
-/// those raised since) are copied into the staged file first (see [`keep_history`]).
+/// clients and APs as last seen, what it knows of each AP's config and encryption,
+/// and its alerts (those resolved since the backup and those raised since) are copied
+/// into the staged file first (see [`keep_history`]).
 ///
 /// A restore that fails before any file has left staging is logged and set
 /// aside (`pending.failed`, shown on the backups page) and apctl starts with
@@ -940,14 +941,16 @@ fn settings_only(m: &Manifest) -> bool {
 /// replaces, each with whether it is taken whole (the backup's rows emptied first):
 /// its history and the network threats reported, taken whole; the two that a backup
 /// without history holds only in part (the clients with a name, the alerts still
-/// open), and the APs seen, where the replaced database's rows win.
+/// open), the APs seen and what apctl knows of each AP it manages, where the replaced
+/// database's rows win.
 fn kept_tables() -> impl Iterator<Item = (&'static str, bool)> {
-    store::CONFIG_HISTORY.iter().map(|h| (h.table, true)).chain([("network_threats", true), ("clients", false), ("alerts", false), ("devices", false)])
+    store::CONFIG_HISTORY.iter().map(|h| (h.table, true)).chain([("network_threats", true), ("clients", false), ("alerts", false), ("devices", false), ("managed_devices", false)])
 }
 
 /// Copies into a settings-only backup's staged config.db what the config.db it
 /// replaces (`live`) holds besides the settings: the history tables' rows, the
-/// network threats reported, the clients, the alerts and the APs seen. The restore
+/// network threats reported, the clients, the alerts, the APs seen and the managed
+/// APs' records (`managed_devices`). The restore
 /// then puts the settings back (a client's name among them, in `client_aliases`, and
 /// the acknowledged networks, in `network_acks`) and keeps the event log, the
 /// connection history, the neighbours, the threats, the clients, the APs and the
@@ -955,7 +958,11 @@ fn kept_tables() -> impl Iterator<Item = (&'static str, bool)> {
 /// `live` has it, since all three record what was seen, not what was set: a named
 /// client as last seen, an AP's version, uptime, last contact and whether it was
 /// reported offline as last seen (so its next inform is no firmware change or restart
-/// against the backup's), an alert open when the backup was made as it ended. An AP
+/// against the backup's), an alert open when the backup was made as it ended. So is a
+/// managed AP's record, which holds only what apctl learnt of the AP (no key, no
+/// setting): the config version and digest it runs, so that the restored settings are
+/// pushed if they differ from what it runs, and its AES-GCM pin, so that an AP that has
+/// used AES-GCM since the backup is still refused CBC under its key. An AP
 /// `live` alone has (seen since) stays listed, as one whose record left the settings
 /// another way does, until it is forgotten; one the backup alone has (forgotten since,
 /// its record and key back with the backup's settings) keeps the backup's row, so it
@@ -1913,6 +1920,7 @@ mod tests {
              INSERT INTO spectrum (ap_mac, radio, channel, ts) VALUES ('ap', 'na', 36, 10);
              INSERT INTO dryrun_results (ts, mac, matches, comparison) VALUES (10, 'ap', 1, '{}');
              INSERT INTO devices (mac, hostname, version, first_seen, last_seen, uptime) VALUES ('02:00:00:00:00:01', 'Hall', '6.6.55', 5, 10, 1000);
+             INSERT INTO managed_devices (mac, cfgversion, content, gcm, updated) VALUES ('02:00:00:00:00:01', 'aaaaaaaaaaaaaaaa', NULL, 0, 5);
              INSERT INTO network_threats (kind, bssid, first_reported) VALUES ('evil_twin', 'n1', 5), ('rogue_ap', 'n0', 5);
              INSERT INTO network_acks (kind, bssid, note, ts) VALUES ('rogue_ap', 'n1', 'ours', 5);",
         )
@@ -1932,6 +1940,8 @@ mod tests {
                  ('again', 30, 'k1', 'c', 'warning', 'e', 't', 'm', 'g');
              UPDATE devices SET version = '6.7.10', uptime = 300, last_seen = 20 WHERE mac = '02:00:00:00:00:01';
              INSERT INTO devices (mac, hostname, version, first_seen, last_seen, uptime) VALUES ('02:00:00:00:00:02', 'Attic', '6.7.10', 20, 20, 100);
+             UPDATE managed_devices SET cfgversion = 'bbbbbbbbbbbbbbbb', gcm = 1, updated = 20 WHERE mac = '02:00:00:00:00:01';
+             INSERT INTO managed_devices (mac, cfgversion, content, gcm, updated) VALUES ('02:00:00:00:00:02', '', NULL, 1, 20);
              DELETE FROM network_threats WHERE bssid = 'n0';
              INSERT INTO network_threats (kind, bssid, first_reported) VALUES ('rogue_ap', 'n2', 20);
              DELETE FROM network_acks;
@@ -1964,10 +1974,10 @@ mod tests {
         let before = kept(&config);
         assert_eq!(
             before.iter().map(|(t, rows)| (*t, rows.len())).collect::<Vec<_>>(),
-            [("events", 3), ("connections", 2), ("neighbors", 2), ("spectrum", 1), ("dryrun_results", 1), ("network_threats", 2), ("clients", 4), ("alerts", 5), ("devices", 2)]
+            [("events", 3), ("connections", 2), ("neighbors", 2), ("spectrum", 1), ("dryrun_results", 1), ("network_threats", 2), ("clients", 4), ("alerts", 5), ("devices", 2), ("managed_devices", 2)]
         );
         let staged = kept(&b.staging().join(&id).join("config.db"));
-        assert_eq!(staged.iter().map(|(_, rows)| rows.len()).collect::<Vec<_>>(), [0, 0, 0, 0, 0, 2, 1, 1, 1], "the backup: no history, its threats, the named client, the open alert and its AP");
+        assert_eq!(staged.iter().map(|(_, rows)| rows.len()).collect::<Vec<_>>(), [0, 0, 0, 0, 0, 2, 1, 1, 1, 1], "the backup: no history, its threats, the named client, the open alert and its AP, managed");
         apply_pending(&b);
         assert_eq!(marked(&b), (false, false));
         assert!(!b.staging().join(&id).exists(), "the staged files are removed");
@@ -2027,6 +2037,31 @@ mod tests {
             }
         }
         assert_eq!(events, Vec::<&str>::new());
+    }
+
+    #[tokio::test]
+    async fn an_ap_on_aes_gcm_since_the_backup_is_still_refused_cbc_after_a_settings_only_restore() {
+        const AP: &str = "02:00:00:00:00:01";
+        let (src, b, id) = settings_only_restore("keep-gcm");
+        // The backup holds the AP as it was then, before it used AES-GCM.
+        assert_eq!(count(&b.staging().join(&id).join("config.db"), "SELECT gcm FROM managed_devices"), 0);
+        apply_pending(&b);
+        assert_eq!(marked(&b), (false, false));
+        let config = src.join("config.db");
+        let text = |sql: &str| Connection::open(&config).unwrap().query_row(sql, [], |r| r.get::<_, String>(0)).unwrap();
+        // Both records as the replaced database had them: the version each runs, and the pin.
+        let managed = "SELECT group_concat(mac || ',' || cfgversion || ',' || gcm, ' ') FROM (SELECT * FROM managed_devices ORDER BY mac)";
+        assert_eq!(text(managed), "02:00:00:00:00:01,bbbbbbbbbbbbbbbb,1 02:00:00:00:00:02,,1");
+        // A CBC inform under the AP's own key is refused.
+        let (store, writer) = store::Store::open(&src).unwrap();
+        let mut keys = wire::keys::KeyStore::default();
+        keys.insert(AP, &"42".repeat(16)).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel(10);
+        let active = Arc::new(crate::active::Active::new(&store, writer, Default::default(), Arc::new(keys), tx, apcfg::Controller::default(), Default::default()).unwrap());
+        let packet = inform::seal(AP.parse().unwrap(), inform::Flags::ENCRYPTED, [7; 16], &[0x42; 16], json!({ "mac": AP, "uptime": 100 }).to_string().as_bytes());
+        let peer = axum::extract::ConnectInfo(std::net::SocketAddr::from(([192, 0, 2, 1], 4711)));
+        let response = crate::active::inform(axum::extract::State(active), peer, Default::default(), packet.into()).await;
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
     }
 
     #[test]

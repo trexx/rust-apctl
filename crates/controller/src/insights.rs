@@ -281,7 +281,9 @@ fn client_rises_sql(suffix: &str) -> String {
 /// whichever AP each was on. Raw, a client's counters are per association with one
 /// AP (`store::Table::raw_per`), so a step is taken from its last sample on the same
 /// AP: one that starts again on a move counts nothing, and an AP that still lists a
-/// client gone to another counts only what it saw itself. So is a step to a sample
+/// client gone to another counts only what it saw itself; a client back on an AP after
+/// time on another counts nothing for the step to its new association there
+/// (`store::same_association`). So is a step to a sample
 /// rolled up before the tier's totals began (`store::totals_since`), which holds the
 /// last value of whichever AP listed the client last. That last sample is looked
 /// for among those read (from `look_behind` before the window), and for a client (or,
@@ -291,17 +293,18 @@ fn client_rises_sql(suffix: &str) -> String {
 pub(crate) fn client_rises(c: &Connection, tier: usize, from: Ts, to: Ts) -> anyhow::Result<ClientRises> {
     /// A sample's time and counters.
     type Sample = (Ts, [Option<f64>; 4]);
-    /// A client's latest sample; and per AP it was on, its latest sample there and its sums so far.
+    /// A client's latest sample and the AP it was on (its place in `on`); and per AP it was on, its latest sample there and its sums so far.
     #[derive(Default)]
     struct Client {
         last: Option<Sample>,
+        last_on: Option<usize>,
         on: Vec<(String, Option<Sample>, [f64; 4])>,
     }
     let per_ap_until = store::totals_since(c, &store::CLIENT, tier)?;
     let mut clients: HashMap<String, Client> = HashMap::new();
     let mut stmt = c.prepare_cached(&client_rises_sql(TIERS[tier].suffix))?;
-    // The statements for a client's earlier sample, on the same AP and on any, and where `CLIENT_COLS` are among its counters.
-    let (mut before, mut any_before) = (None, None);
+    // The statements for a client's earlier sample, on the same AP and on any, and for its AP; and where `CLIENT_COLS` are among its counters.
+    let (mut before, mut any_before, mut last_of) = (None, None, None);
     let at = CLIENT_COLS.map(|col| store::CLIENT.counters.iter().position(|c| *c == col).expect("a counter of client_stats"));
     // From a sample before the window, so the first step in it is known.
     let mut rows = stmt.query([from - look_behind(tier), to])?;
@@ -346,13 +349,30 @@ pub(crate) fn client_rises(c: &Connection, tier: usize, from: Ts, to: Ts) -> any
             cl.last = rusqlite::OptionalExtension::optional(stmt.query_row(rusqlite::params![ts, mac], sample))?;
         }
         let before = if per_ap { on.1 } else { cl.last };
-        if let Some((_, prev)) = before.filter(|(pt, _)| ts >= from && interval(*pt, ts).is_some()) {
-            for ((sum, p), v) in on.2.iter_mut().zip(prev).zip(now) {
-                *sum += p.zip(v).map_or(0.0, |(p, v)| increase(p, v));
+        if let Some((pt, prev)) = before.filter(|(pt, _)| ts >= from && interval(*pt, ts).is_some()) {
+            // On the raw tier, of another AP since: as the client's sample before this one was (read, or else looked up).
+            let moved = || -> anyhow::Result<bool> {
+                Ok(match cl.last_on {
+                    Some(j) => j != i,
+                    None => {
+                        let stmt = match &mut last_of {
+                            Some(stmt) => stmt,
+                            None => last_of.insert(c.prepare_cached(&store::CLIENT.last_of_sql(&table()))?),
+                        };
+                        let last: Option<Option<String>> = rusqlite::OptionalExtension::optional(stmt.query_row(rusqlite::params![ts, mac], |r| r.get(0)))?;
+                        last.is_some_and(|l| l.as_deref() != ap_mac)
+                    }
+                })
+            };
+            if tier != 0 || store::same_association(pt, ts, moved)? {
+                for ((sum, p), v) in on.2.iter_mut().zip(prev).zip(now) {
+                    *sum += p.zip(v).map_or(0.0, |(p, v)| increase(p, v));
+                }
             }
         }
         on.1 = Some((ts, now));
         cl.last = Some((ts, now));
+        cl.last_on = Some(i);
     }
     Ok(clients.into_iter().map(|(mac, cl)| (mac, cl.on.into_iter().map(|(ap, _, sums)| (ap, sums)).collect())).collect())
 }
