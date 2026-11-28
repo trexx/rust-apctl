@@ -2287,7 +2287,11 @@ const ASSOC_SLACK: std::time::Duration = std::time::Duration::from_secs(10);
 /// - one within the slack of the view's cannot be told from it (a client that left and
 ///   came back within seconds): it is left out while the view's AP still lists the
 ///   client, so the view does not flip between the two, and taken as a roam once that
-///   AP's latest full inform no longer listed it, or the AP is offline;
+///   AP's latest full inform no longer listed it, or the AP is offline. So a real roam
+///   within the slack of the view's start is taken at the old AP's next full inform that
+///   no longer lists the client, up to one inform interval late (the live view, the
+///   client's page and the speed limit stay on the old AP until then): two starts that
+///   close cannot be told apart, and taking either would flip the view at every listing;
 /// - one that started over the slack after the view's is a roam.
 ///
 /// Without both uptimes (as a view restored from the database), nothing is left out.
