@@ -62,10 +62,30 @@ pub struct Table {
     /// A text column the raw counters are kept per, if any: a client's count its
     /// association with one AP, and an AP that still lists a client gone to another
     /// reports its own counts beside the new AP's, so a raw step is taken only from
-    /// the series' last row with the same value of it ([`Table::before_sql`]). A
-    /// roll-up's running total is one per series, and stepped through row by row
-    /// from where the totals began ([`totals_since`]).
+    /// the series' last row with the same value of it ([`Table::before_sql`]), and
+    /// only from one of the same association ([`same_association`]). A roll-up's
+    /// running total is one per series, and stepped through row by row from where the
+    /// totals began ([`totals_since`]).
     pub raw_per: Option<&'static str>,
+}
+
+/// How long a series' raw rows of one `raw_per` (a client's on one AP) may stop while
+/// another's (another AP's) go on, and the next still be of the same association. Well
+/// over an AP's inform interval (`active::MAX_INFORM_INTERVAL`, 90 s), so that an AP
+/// that lists its client between another AP's listings of it (which still lists it
+/// after a roam) is stepped through as it reports, a missed inform or two included.
+pub(crate) const AWAY_SECS: Ts = 300;
+
+/// Whether a raw step of a series to its row at `ts`, from its last row of the same
+/// `raw_per` at `pts`, is taken: not when they are over [`AWAY_SECS`] apart and a row
+/// of another value came between them (`moved`, asked only then: whether the series'
+/// row before `ts` is of another value). The client left that AP for another, and the row at `ts` is of a
+/// new association with it, whose counters started again (no uptime is stored to tell
+/// it by): the step counts nothing, as one across a counter that started again does
+/// (`series::increase`). A client that left and came back within that time is stepped
+/// from its old count, which counts no more than the new association's own.
+pub(crate) fn same_association(pts: Ts, ts: Ts, moved: impl FnOnce() -> Result<bool>) -> Result<bool> {
+    Ok(ts - pts <= AWAY_SECS || !moved()?)
 }
 
 impl Table {
@@ -177,7 +197,9 @@ impl Table {
     /// `series::interval`). So a counter that starts again inside a bucket costs
     /// the roll-ups what it costs the raw tier, one report's interval, where the
     /// bucket's last value alone would lose the whole bucket; and an AP that still
-    /// lists a client gone to another adds only what it counted itself.
+    /// lists a client gone to another adds only what it counted itself, and a client
+    /// back on an AP after time on another counts nothing for the step to its new
+    /// association ([`same_association`]).
     /// A counter that never went down gets the bucket's last value either way, but
     /// for a bucket whose last row lacks it. One that no row of the bucket has stays
     /// unknown, as on the raw tier; where the series' previous roll-up row lacks it,
@@ -193,6 +215,7 @@ impl Table {
         // A row's time and counters, from column `at` on.
         let read = |r: &rusqlite::Row, at: usize| -> rusqlite::Result<(Ts, Vec<Option<f64>>)> { Ok((r.get(at)?, (0..n).map(|i| r.get(at + 1 + i)).collect::<rusqlite::Result<_>>()?)) };
         let [before_src, before_dst, update, rows, last_known] = self.totals_sql(src, dst);
+        let last_of = self.last_of_sql(src);
         let (mut before_src, mut before_dst, mut update) = (c.prepare_cached(&before_src)?, c.prepare_cached(&before_dst)?, c.prepare_cached(&update)?);
         /// A raw row of the bucket: its keys, `raw_per`, time and counters.
         type Row = (Vec<String>, Option<String>, Ts, Vec<Option<f64>>);
@@ -213,6 +236,8 @@ impl Table {
             // Per value of `raw_per` (one for a table without), its last row: before the bucket for its first in it.
             let mut prev: Vec<(&Option<String>, Option<Before>)> = Vec::new();
             let mut risen = vec![0.0; n];
+            // The `raw_per` of the series' row before this one in the bucket.
+            let mut latest: Option<&Option<String>> = None;
             for (_, per, ts, values) in series {
                 let i = match prev.iter().position(|(p, _)| *p == per) {
                     Some(i) => i,
@@ -223,12 +248,22 @@ impl Table {
                         prev.len() - 1
                     }
                 };
-                if let Some((_, before)) = prev[i].1.as_ref().filter(|(pts, _)| crate::series::interval(*pts, *ts).is_some()) {
-                    for ((sum, p), v) in risen.iter_mut().zip(before.iter()).zip(values) {
-                        *sum += p.zip(*v).map_or(0.0, |(p, v)| crate::series::increase(p, v));
+                if let Some((pts, before)) = prev[i].1.as_ref().filter(|(pts, _)| crate::series::interval(*pts, *ts).is_some()) {
+                    // Of another value since: for the bucket's first row, as the series' row before the bucket is.
+                    let moved = || -> Result<bool> {
+                        Ok(match latest {
+                            Some(l) => l != per,
+                            None => c.prepare_cached(&last_of)?.query_row(params_from_iter(at()), |r| r.get::<_, Option<String>>(0)).optional()?.is_some_and(|l| l != *per),
+                        })
+                    };
+                    if self.raw_per.is_none() || same_association(*pts, *ts, moved)? {
+                        for ((sum, p), v) in risen.iter_mut().zip(before.iter()).zip(values) {
+                            *sum += p.zip(*v).map_or(0.0, |(p, v)| crate::series::increase(p, v));
+                        }
                     }
                 }
                 prev[i].1 = Some((*ts, values.as_slice().into()));
+                latest = Some(per);
             }
             // A counter no row of the bucket has stays unknown. One the previous roll-up row
             // lacks goes on from its last value before that, if any (a rare read, so only then).
@@ -284,6 +319,14 @@ impl Table {
     /// bound): what a step is taken from past [`totals_since`].
     pub(crate) fn any_before_sql(&self, table: &str) -> String {
         self.row_before_sql(table, None)
+    }
+
+    /// The `raw_per` (NULL without one) of a series' last row before `?1`, no more than
+    /// two hours before (as [`Table::before_sql`]); the keys from `?2`. Whether a row of
+    /// another value came after the series' last row of one ([`same_association`]).
+    pub(crate) fn last_of_sql(&self, table: &str) -> String {
+        let terms: Vec<String> = self.keys.iter().enumerate().map(|(i, k)| format!("{k} = ?{}", i + 2)).collect();
+        format!("SELECT {} FROM {table} WHERE {} AND ts < ?1 AND ts >= ?1 - 7200 ORDER BY ts DESC LIMIT 1", self.raw_per.unwrap_or("NULL"), terms.join(" AND "))
     }
 
     fn row_before_sql(&self, table: &str, per: Option<&str>) -> String {
@@ -1376,7 +1419,8 @@ pub fn tier_for(from: Ts, to: Ts, now: Ts) -> usize {
 
 /// A series of `table`'s numbers, or of those at the places `only` lists (see
 /// `Table::numbers_named`): its counters as rates, each over a step between rows
-/// as `total_counters` takes them (of the same `raw_per` where [`totals_since`] says).
+/// as `total_counters` takes them (of the same `raw_per` where [`totals_since`] says,
+/// and on the raw tier of the same association: [`same_association`]).
 pub fn series(conn: &Connection, table: &'static Table, keys: &[String], only: Option<&[usize]>, from: Ts, to: Ts, tier: usize) -> Result<Series> {
     use rusqlite::OptionalExtension;
     let name = TIERS[tier].name;
@@ -1425,13 +1469,21 @@ pub fn series(conn: &Connection, table: &'static Table, keys: &[String], only: O
         if ts >= from {
             ts_out.push(ts);
             let prev = if keyed { own } else { latest }.map(|i| &last[i]);
+            // A raw row of a new association with the AP (the client was on another meanwhile) steps as from a counter that started again.
+            let restarted = match prev {
+                Some((_, pts, _)) if tier == 0 && table.raw_per.is_some() => !same_association(*pts, ts, || Ok(latest.is_some_and(|l| last[l].0 != per)))?,
+                _ => false,
+            };
             for ((j, column), place) in columns.iter_mut().enumerate().zip(&places) {
                 let v = if *place < n_gauges {
                     vals[j]
                 } else {
                     // Rate from the previous row, by the views' rules: nothing for a
-                    // counter that went down, and no rate across a gap.
-                    prev.and_then(|(_, pts, prev)| Some(crate::series::increase(prev[j]?, vals[j]?) / crate::series::interval(*pts, ts)?))
+                    // counter that went down or of a new association, and no rate across a gap.
+                    prev.and_then(|(_, pts, prev)| {
+                        let risen = crate::series::increase(prev[j]?, vals[j]?);
+                        Some(if restarted { 0.0 } else { risen } / crate::series::interval(*pts, ts)?)
+                    })
                 };
                 column.push(v);
             }
@@ -1694,15 +1746,36 @@ mod tests {
     }
 
     /// What each client's byte counters rose by in each hour of the run, as the views
-    /// add a tier's samples up (`deltas`); without the steps `but` names (client, time).
+    /// add a tier's samples up (`deltas`); without the steps `but` names (client, time),
+    /// nor on the raw tier those to a new association ([`new_associations`]).
     /// The fixtures' counters are never missing, so a step from or to a sample without one panics.
     fn risen(conns: &Conns, tier: usize, but: impl Fn(&str, Ts) -> bool) -> BTreeMap<(String, Ts), [f64; 2]> {
-        per_client(risen_of(&client_samples(conns, tier), false, |key, ts| but(client_of(key), ts)))
+        let new = if tier == 0 { new_associations(conns) } else { Default::default() };
+        per_client(risen_of(&client_samples(conns, tier), false, |key, ts| but(client_of(key), ts) || new.contains(&(client_of(key).to_string(), ts))))
     }
 
     /// The same, of clients whose counters are missing at times: such a step counts nothing, as in the views.
     fn risen_with_gaps(conns: &Conns, tier: usize, but: impl Fn(&str, Ts) -> bool) -> BTreeMap<(String, Ts), [f64; 2]> {
-        per_client(risen_of(&client_samples(conns, tier), true, |key, ts| but(client_of(key), ts)))
+        let new = if tier == 0 { new_associations(conns) } else { Default::default() };
+        per_client(risen_of(&client_samples(conns, tier), true, |key, ts| but(client_of(key), ts) || new.contains(&(client_of(key).to_string(), ts))))
+    }
+
+    /// The raw rows (client, time) that are a client's first of a new association with
+    /// its AP: over [`AWAY_SECS`] after its last row there, with a row on another AP between.
+    fn new_associations(conns: &Conns) -> std::collections::BTreeSet<(String, Ts)> {
+        let m = &conns[Db::Metrics as usize];
+        let mut stmt = m.prepare("SELECT mac, ts, ap_mac FROM client_stats ORDER BY mac, ts").unwrap();
+        let rows: Vec<(String, Ts, Option<String>)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        let mut out = std::collections::BTreeSet::new();
+        for client in rows.chunk_by(|a, b| a.0 == b.0) {
+            for (k, (mac, ts, ap)) in client.iter().enumerate() {
+                let on_ap = client[..k].iter().rev().find(|(_, _, a)| a == ap);
+                if on_ap.is_some_and(|(_, pts, _)| ts - pts > AWAY_SECS && client[k - 1].2 != *ap) {
+                    out.insert((mac.clone(), *ts));
+                }
+            }
+        }
+        out
     }
 
     /// The client of a key of [`client_samples`].
@@ -1819,8 +1892,9 @@ mod tests {
         maintain(&mut conns, 300);
         let m = &conns[Db::Metrics as usize];
         // From the second hour on, `ap1` saw its count rise from its last before to its last;
-        // `ap2` 500 a report (20 in the first listing, 119 in the second) and, from the first
-        // listing's last count to the second's first, under two hours later, 90 000.
+        // `ap2` 500 a report (20 in the first listing, 119 in the second), and nothing from the
+        // first listing's last count to the second's first, 73 minutes later with `ap1`'s between:
+        // a new association, whose count started again.
         let ap1: f64 = m
             .query_row(
                 "SELECT MAX(tx_bytes) - (SELECT tx_bytes FROM client_stats WHERE mac = 'twice' AND ap_mac = 'ap1' AND ts < ?1 ORDER BY ts DESC LIMIT 1) FROM client_stats WHERE mac = 'twice' AND ap_mac = 'ap1'",
@@ -1828,7 +1902,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        let ap2 = 500.0 * (20 + 119) as f64 + 90_000.0;
+        let ap2 = 500.0 * (20 + 119) as f64;
         let (from, to) = (RUN.0 + 3600, RUN.0 + RUN.1);
         let on = |rises: &crate::insights::ClientRises, ap: &str| rises["twice"].iter().filter(|(a, _)| a == ap).map(|(_, sums)| sums[0]).sum::<f64>();
         let raw = crate::insights::client_rises(m, 0, from, to).unwrap();
@@ -1850,6 +1924,38 @@ mod tests {
         let rates = &chart.fields["tx_bytes"];
         assert_eq!((rates[0], rates[2]), (Some(500.0 / 30.0), Some(500.0 / 30.0)));
         assert!([rates[1], rates[3]].iter().all(|r| r.is_some_and(|r| r > 20_000.0 / 30.0 && r < 50_000.0 / 30.0)), "{rates:?}");
+    }
+
+    #[test]
+    fn a_client_back_on_an_ap_after_another_takes_no_step_from_its_last_association_there() {
+        // 1 MB on `ap1` by 600, then on `ap2` until 1500, then nowhere, then back on `ap1` at 1800 with 30 MB.
+        let mut rows = Vec::new();
+        for (ap, times, from, by) in [("ap1", 0..=600, 0.0, 50_000.0), ("ap2", 630..=1500, 10_000.0, 10_000.0), ("ap1", 1800..=2400, 30_000_000.0, 20_000.0)] {
+            let start = *times.start();
+            for t in times.step_by(30) {
+                let tx = from + by * ((t - start) / 30) as f64;
+                rows.push(client_row("back", RUN.0 + t, ap, -50.0, [tx, tx / 2.0]));
+            }
+        }
+        let (_dir, mut conns) = with_rows("totals-new-association", rows);
+        maintenance(&mut conns, RUN.0 + RUN.1 + ROLLUP_GRACE_SECS, false);
+        let m = &conns[Db::Metrics as usize];
+        let on = |rises: &crate::insights::ClientRises, ap: &str| rises["back"].iter().filter(|(a, _)| a == ap).map(|(_, sums)| sums[0]).sum::<f64>();
+        // Raw: no 29 MB step from 600 to 1800, whether the sample before it was read (from 0) or looked up (from 1800).
+        let raw = crate::insights::client_rises(m, 0, RUN.0, RUN.0 + 2700).unwrap();
+        assert_eq!((on(&raw, "ap1"), on(&raw, "ap2")), (20.0 * 50_000.0 + 20.0 * 20_000.0, 29.0 * 10_000.0));
+        let back = crate::insights::client_rises(m, 0, RUN.0 + 1800, RUN.0 + 2700).unwrap();
+        assert_eq!(on(&back, "ap1"), 20.0 * 20_000.0);
+        // The five-minute totals count what the raw tier does (the bucket of 1800 starting with the new association).
+        let (from, to) = (RUN.0 + 300, RUN.0 + 2700);
+        let sum = |tier| crate::insights::client_rises(m, tier, from, to).unwrap()["back"].iter().map(|(_, sums)| sums[0]).sum::<f64>();
+        assert_eq!(sum(1), sum(0));
+        assert_eq!(sum(0), 11.0 * 50_000.0 + 29.0 * 10_000.0 + 20.0 * 20_000.0);
+        // The chart: the new association's first row has a rate of 0, as after a counter that started again.
+        let chart = series(m, &CLIENT, &["back".into()], Some(&CLIENT.numbers_named("tx_bytes").unwrap()), RUN.0 + 1790, RUN.0 + 1890, 0).unwrap();
+        assert_eq!(chart.ts, [1800, 1830, 1860, 1890].map(|t| RUN.0 + t));
+        assert_eq!(chart.fields["tx_bytes"], [Some(0.0), Some(20_000.0 / 30.0), Some(20_000.0 / 30.0), Some(20_000.0 / 30.0)]);
+        assert_eq!(AWAY_SECS, 300);
     }
 
     #[test]
@@ -2050,6 +2156,7 @@ mod tests {
             let keys = keys.join(" AND ");
             let [before_src, before_dst, update, rows, last_known] = t.totals_sql(&src, &dst);
             assert_eq!(plan(&before_src), format!("SEARCH {src} USING PRIMARY KEY ({keys} AND ts>? AND ts<?)"));
+            assert_eq!(plan(&t.last_of_sql(&src)), format!("SEARCH {src} USING PRIMARY KEY ({keys} AND ts>? AND ts<?)"));
             assert_eq!(plan(&before_dst), format!("SEARCH {dst} USING PRIMARY KEY ({keys} AND ts<?)"));
             assert_eq!(plan(&update), format!("SEARCH {dst} USING PRIMARY KEY ({keys} AND ts=?)"));
             assert_eq!(plan(&rows), format!("SEARCH {src} USING INDEX {src}_ts (ts>? AND ts<?)"));
