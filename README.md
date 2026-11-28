@@ -121,6 +121,13 @@ mounted at `/capture` in both containers, `FIFO=/capture/pcap` and
 `FILTER='tcp port 8080 or udp port 5514'` (informs and syslog) on the sidecar, and
 `--shadow /capture/pcap` on apctl. `apctl serve --help` lists every option.
 
+In shadow mode the capture's packet timestamps drive apctl's time, so a capture taken on
+another machine (a `--shadow-cmd` running tcpdump over SSH, say) needs that machine's clock
+on UTC and steady: NTP-synced, not a system clock kept in local time, which steps at the
+daylight-saving changes. A step of that clock is taken as time passing (ahead, the APs not
+heard from since look silent until their next inform; back, nothing times out for the length
+of the step). The sidecar above runs on apctl's node, on its clock.
+
 Without `--users-file` (`APCTL_USERS_FILE`), apctl is read-only and needs no login: anyone
 who can reach port 8090 sees everything except the Wi-Fi passphrases, the SNMP community
 and backup downloads, and can neither change anything nor open an AP terminal.

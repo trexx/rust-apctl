@@ -45,9 +45,9 @@ const MAX_PENDING: usize = 100;
 /// informs with the factory key, under any MAC.
 const MAX_PENDING_PER_SOURCE: usize = 4;
 /// A pending AP not heard from for this long is no longer listed.
-const PENDING_TIMEOUT: Ts = 600;
+const PENDING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 /// A pending AP not heard from for this long may give its place to a new one.
-const PENDING_QUIET: Ts = 120;
+const PENDING_QUIET: std::time::Duration = std::time::Duration::from_secs(120);
 /// The longest string kept of a pending AP's inform (its model, hostname...).
 const MAX_PENDING_TEXT: usize = 64;
 
@@ -57,8 +57,12 @@ pub struct Pending {
     pub mac: Mac,
     /// apctl had this AP before: it was reset (or lost its key).
     pub known: bool,
+    /// When it was first heard from, by the wall clock (as listed).
     pub first_seen: Ts,
-    pub last_seen: Ts,
+    /// When it was last heard from, by the monotonic clock, which its silence is measured by
+    /// ([`PENDING_QUIET`], [`PENDING_TIMEOUT`]), as an adoption's time is: a jump of the wall
+    /// clock (the host suspended, the clock set) neither drops it nor keeps it longer.
+    pub heard: std::time::Instant,
     /// Where its informs come from (see `auth::sender`).
     pub source: IpAddr,
     /// Its last inform (as `pending_inform` keeps it), to build its record
@@ -80,6 +84,16 @@ struct PendingView<'a> {
 }
 
 impl Pending {
+    /// How long it has not been heard from at `at`.
+    fn quiet(&self, at: std::time::Instant) -> std::time::Duration {
+        at.saturating_duration_since(self.heard)
+    }
+
+    /// Whether it is still listed at `at`: heard from within [`PENDING_TIMEOUT`].
+    fn current(&self, at: std::time::Instant) -> bool {
+        self.quiet(at) < PENDING_TIMEOUT
+    }
+
     fn view(&self) -> PendingView<'_> {
         let s = |k: &str| self.payload[k].as_str();
         PendingView {
@@ -105,8 +119,8 @@ pub struct Adoption {
     pub forgetting: HashMap<Mac, Ts>,
     /// APs whose adoption's record edit is under way (see [`Claim`]).
     pub starting: HashSet<Mac>,
-    /// The wall clock's reading at which the engine last moved the forgets' and the pending
-    /// APs' times with a jump of it, either way (`Engine::clock_jumped`); 0 if it never did.
+    /// The wall clock's reading at which the engine last moved the forgets' times with a jump
+    /// of it, either way (`Engine::clock_jumped`); 0 if it never did.
     /// The forget loop waits for it after a jump ahead (see [`Rounds`]), and the alert
     /// watcher's status checks after a jump either way (`alerts::ApWatch::judges`).
     pub jump_handled: Ts,
@@ -231,20 +245,21 @@ pub fn pending_inform(payload: &Value) -> Value {
 }
 
 /// Records an inform from an AP waiting for adoption (see `pending_inform`),
-/// sent from `source`; true the first time it is listed. When its source's
+/// sent from `source` and heard at `now` by the wall clock and at `at` by the
+/// monotonic one; true the first time it is listed. When its source's
 /// allowance or the list is full, a new AP makes room only by dropping one that
 /// has gone quiet (not heard from for [`PENDING_QUIET`]), the one heard from
 /// longest ago: of its source's, else of all; or, in a full list, one of a source
 /// that holds more than its share (see `fair_share`). Otherwise it stays unlisted
 /// (false: nothing to tell of) until a listed one is adopted or goes quiet, so
 /// APs behind one address do not push each other out with every inform.
-pub fn note_pending(live: &mut Live, payload: Value, known: bool, now: Ts, source: IpAddr) -> bool {
+pub fn note_pending(live: &mut Live, payload: Value, known: bool, now: Ts, at: std::time::Instant, source: IpAddr) -> bool {
     let Some(mac) = payload["mac"].as_str().and_then(|m| m.parse::<Mac>().ok()) else { return false };
     let source = crate::auth::sender(source);
     let pending = &mut live.adoption.pending;
     let new = !pending.contains_key(&mac);
     if new {
-        let quiet = |of_source: bool| pending.values().filter(|p| !of_source || p.source == source).min_by_key(|p| p.last_seen).filter(|p| now - p.last_seen >= PENDING_QUIET).map(|p| p.mac);
+        let quiet = |of_source: bool| pending.values().filter(|p| !of_source || p.source == source).min_by_key(|p| p.heard).filter(|p| p.quiet(at) >= PENDING_QUIET).map(|p| p.mac);
         let full = if pending.values().filter(|p| p.source == source).count() >= MAX_PENDING_PER_SOURCE {
             Some(quiet(true))
         } else if pending.len() >= MAX_PENDING {
@@ -259,7 +274,7 @@ pub fn note_pending(live: &mut Live, payload: Value, known: bool, now: Ts, sourc
         }
     }
     let first_seen = pending.get(&mac).map_or(now, |p| p.first_seen);
-    pending.insert(mac, Pending { mac, known, first_seen, last_seen: now, source, payload: Arc::new(payload) });
+    pending.insert(mac, Pending { mac, known, first_seen, heard: at, source, payload: Arc::new(payload) });
     new
 }
 
@@ -274,19 +289,19 @@ fn fair_share(pending: &BTreeMap<Mac, Pending>, source: IpAddr) -> Option<Mac> {
     for p in pending.values() {
         let (n, stalest) = held.entry(p.source).or_insert((0, p));
         *n += 1;
-        if p.last_seen < stalest.last_seen {
+        if p.heard < stalest.heard {
             *stalest = p;
         }
     }
     let own = held.get(&source).map_or(0, |(n, _)| *n);
-    let (most, stalest) = held.into_values().max_by_key(|(n, p)| (*n, std::cmp::Reverse(p.last_seen)))?;
+    let (most, stalest) = held.into_values().max_by_key(|(n, p)| (*n, std::cmp::Reverse(p.heard)))?;
     (own + 2 <= most).then_some(stalest.mac)
 }
 
 /// Forgets pending APs not heard from for a while, and adoptions that timed
-/// out. Forgets that timed out are finished by [`spawn`].
+/// out, both by the monotonic clock. Forgets that timed out are finished by [`spawn`].
 pub fn expire(live: &mut Live, now: clock::Reading) {
-    live.adoption.pending.retain(|_, p| now.wall - p.last_seen < PENDING_TIMEOUT);
+    live.adoption.pending.retain(|_, p| p.current(now.at));
     live.adoption.adopting.retain(|_, a| a.current(now.at));
 }
 
@@ -478,13 +493,13 @@ pub fn spawn(s: AppState) {
 const JUMP_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// The forget loop's rounds. After a jump ahead of the wall clock that a round finds
-/// ([`clock::jump`]), the forgets and the pending APs are not judged until the engine
-/// has given them the time back (`Engine::clock_jumped`, which it does at its next input,
-/// within a tick or as long as it is busy): until [`Adoption::jump_handled`] is later
-/// than the latest the clock can have read before this jump. After [`JUMP_WAIT`] the
-/// loop judges anyway, and says so. A step back is not waited for: until the engine
-/// moves their times back, the forgets and the pending APs look newer than they are, so
-/// none is judged early.
+/// ([`clock::jump`]), the forgets are not judged until the engine has given them the time
+/// back (`Engine::clock_jumped`, which it does at its next input, within a tick or as long
+/// as it is busy): until [`Adoption::jump_handled`] is later than the latest the clock can
+/// have read before this jump. After [`JUMP_WAIT`] the loop judges anyway, and says so. A
+/// step back is not waited for: until the engine moves their times back, the forgets look
+/// newer than they are, so none is judged early. (The pending APs and the adoptions go by
+/// the monotonic clock: a round drops them on time either way.)
 pub(crate) struct Rounds {
     last: clock::Reading,
     /// The jump waited for: the latest the wall clock read before it, and when it was found.
@@ -506,7 +521,7 @@ impl Rounds {
         if handled > before + 1 {
             self.waiting = None;
         } else if read.at.saturating_duration_since(found) >= JUMP_WAIT {
-            tracing::warn!("the engine has not handled the clock's jump in {} s: the forgets and the pending APs are judged by their times as they are", JUMP_WAIT.as_secs());
+            tracing::warn!("the engine has not handled the clock's jump in {} s: the forgets are judged by their times as they are", JUMP_WAIT.as_secs());
             self.waiting = None;
         }
         self.waiting.is_none()
@@ -551,15 +566,14 @@ pub(crate) async fn complete_forget(engine: &tokio::sync::mpsc::Sender<Input>, l
 pub async fn pending(State(s): State<AppState>) -> Json<Value> {
     // Before taking the lock below: it reads the settings too.
     let ssh = crate::ssh::available(&s);
-    let now = clock::now_ts();
     // What `expire` would drop is left out (it runs every ten seconds), and
     // the lists are serialised after the lock is released.
     // `forgetting`: how many APs are being forgotten (the page polls faster meanwhile).
     let (pending, adopting, forgetting) = {
         let live = s.live.read().unwrap();
         let a = &live.adoption;
-        let pending: Vec<Pending> = a.pending.values().filter(|p| now - p.last_seen < PENDING_TIMEOUT).cloned().collect();
         let at = std::time::Instant::now();
+        let pending: Vec<Pending> = a.pending.values().filter(|p| p.current(at)).cloned().collect();
         let adopting: Vec<(Mac, Ts)> = a.adopting.iter().filter(|(_, a)| a.current(at)).map(|(m, a)| (*m, a.since)).collect();
         (pending, adopting, a.forgetting.len())
     };
@@ -963,10 +977,10 @@ mod tests {
         let mut big = inform();
         big["sys_stats"] = json!({ "loadavg_1": "0.1" });
         big["radio_table"][0]["scan_table"] = json!([{ "bssid": "x" }]);
-        assert!(note_pending(&mut live, pending_inform(&big), false, 100, SRC));
-        assert!(!note_pending(&mut live, pending_inform(&big), false, 110, SRC), "only new the first time");
+        assert!(note(&mut live, pending_inform(&big), 100, SRC));
+        assert!(!note(&mut live, pending_inform(&big), 110, SRC), "only new the first time");
         let p = &live.adoption.pending[&"02:00:00:00:00:09".parse().unwrap()];
-        assert_eq!((p.first_seen, p.last_seen, p.payload["model"].as_str()), (100, 110, Some("U6M")));
+        assert_eq!((p.first_seen, p.heard, p.payload["model"].as_str()), (100, mono(110), Some("U6M")));
         // Listed with what the adoption page shows of it.
         let v = serde_json::to_value(p.view()).unwrap();
         assert_eq!(v.as_object().unwrap().keys().collect::<Vec<_>>(), ["first_seen", "hostname", "ip", "known", "mac", "model", "model_display", "version"]);
@@ -981,11 +995,54 @@ mod tests {
             }
         }
         assert_eq!(a, b);
-        expire(&mut live, clock::Reading::awake(110 + 600, std::time::Instant::now()));
+        expire(&mut live, clock::Reading::awake(110 + 599, mono(110 + 599)));
+        assert_eq!(live.adoption.pending.len(), 1);
+        expire(&mut live, clock::Reading::awake(110 + 600, mono(110 + 600)));
         assert!(live.adoption.pending.is_empty());
     }
 
     const SRC: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 9));
+
+    /// The monotonic clock `t` seconds after the tests' first reading of it.
+    fn mono(t: Ts) -> std::time::Instant {
+        static BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        *BASE.get_or_init(std::time::Instant::now) + std::time::Duration::from_secs(t as u64)
+    }
+
+    /// An inform of a pending AP apctl never had, heard at `t` by the wall clock and by [`mono`].
+    fn note(live: &mut Live, payload: Value, t: Ts, source: IpAddr) -> bool {
+        note_pending(live, payload, false, t, mono(t), source)
+    }
+
+    #[tokio::test]
+    async fn a_jump_of_the_wall_clock_frees_no_pending_place_and_hides_none() {
+        let (s, _engine, _dir) = crate::api::tests::state();
+        let ap = |n: u8| {
+            let mut p = inform();
+            p["mac"] = json!(format!("02:00:00:00:00:{n:02x}"));
+            pending_inform(&p)
+        };
+        // Four listed from one source ten seconds ago, then the wall clock jumps ten minutes ahead
+        // (the host suspended, or the clock set): no time passed for them by the monotonic clock.
+        let (heard, now) = (std::time::Instant::now().checked_sub(std::time::Duration::from_secs(10)).unwrap(), clock::now_ts());
+        let before = now - 600 - 10;
+        {
+            let mut live = s.live.write().unwrap();
+            for n in 0..4 {
+                assert!(note_pending(&mut live, ap(n), false, before, heard, SRC));
+            }
+            // Before the engine's next input a fifth AP of the source informs: it takes no place, so none is pushed out and announced again.
+            assert!(!note_pending(&mut live, ap(4), false, now, std::time::Instant::now(), SRC));
+            for n in 0..4 {
+                assert!(!note_pending(&mut live, ap(n), false, now, std::time::Instant::now(), SRC), "{n}");
+            }
+            assert_eq!(live.adoption.pending.values().map(|p| p.first_seen).collect::<Vec<_>>(), [before; 4], "listed since before the jump");
+        }
+        // The page lists all four.
+        let Json(v) = pending(State(s)).await;
+        let listed: Vec<&str> = v["pending"].as_array().unwrap().iter().map(|p| p["mac"].as_str().unwrap()).collect();
+        assert_eq!(listed, ["02:00:00:00:00:00", "02:00:00:00:00:01", "02:00:00:00:00:02", "02:00:00:00:00:03"]);
+    }
 
     #[test]
     fn only_short_values_of_a_pending_inform_are_kept() {
@@ -1012,30 +1069,30 @@ mod tests {
         let listed = |live: &Live| live.adoption.pending.keys().map(Mac::to_string).collect::<Vec<_>>();
         // Each address of a /64 counts as the same sender: its first few are listed, the rest wait unlisted.
         for n in 0..10 {
-            assert_eq!(note_pending(&mut live, ap(n), false, n as Ts, v6(n as u16)), n < 4, "{n}");
+            assert_eq!(note(&mut live, ap(n), n as Ts, v6(n as u16)), n < 4, "{n}");
         }
         assert_eq!(listed(&live), ["02:00:00:00:00:00", "02:00:00:00:00:01", "02:00:00:00:00:02", "02:00:00:00:00:03"]);
         // Six APs informing in turn every 10 s from one address: the same four stay listed, nothing is new.
         for t in (10..300).step_by(10) {
             for n in 0..6 {
-                assert!(!note_pending(&mut live, ap(n), false, t + n as Ts, v6(n as u16)));
+                assert!(!note(&mut live, ap(n), t + n as Ts, v6(n as u16)));
             }
         }
         assert_eq!(listed(&live), ["02:00:00:00:00:00", "02:00:00:00:00:01", "02:00:00:00:00:02", "02:00:00:00:00:03"]);
         assert_eq!(live.adoption.pending[&"02:00:00:00:00:00".parse().unwrap()].first_seen, 0, "listed since its first inform");
         // One adopted (or gone quiet for two minutes): the next to inform takes its place.
         live.adoption.pending.remove(&"02:00:00:00:00:00".parse().unwrap());
-        assert!(note_pending(&mut live, ap(4), false, 300, v6(4)));
-        assert!(!note_pending(&mut live, ap(5), false, 301, v6(5)));
-        assert!(note_pending(&mut live, ap(5), false, 291 + PENDING_QUIET, v6(5)), "the quietest has not informed since 291");
+        assert!(note(&mut live, ap(4), 300, v6(4)));
+        assert!(!note(&mut live, ap(5), 301, v6(5)));
+        assert!(note(&mut live, ap(5), 291 + PENDING_QUIET.as_secs() as Ts, v6(5)), "the quietest has not informed since 291");
         assert!(!live.adoption.pending.contains_key(&"02:00:00:00:00:01".parse().unwrap()));
         // A full list makes room only by dropping one gone quiet, the one heard from longest ago.
         let mut live = Live::default();
         for n in 0..MAX_PENDING {
-            note_pending(&mut live, ap(n), false, 1000 + n as Ts, IpAddr::V4(std::net::Ipv4Addr::from(n as u32)));
+            note(&mut live, ap(n), 1000 + n as Ts, IpAddr::V4(std::net::Ipv4Addr::from(n as u32)));
         }
-        assert!(!note_pending(&mut live, ap(MAX_PENDING), false, 1000 + MAX_PENDING as Ts, SRC), "every one listed is still heard from");
-        assert!(note_pending(&mut live, ap(MAX_PENDING), false, 5000, SRC));
+        assert!(!note(&mut live, ap(MAX_PENDING), 1000 + MAX_PENDING as Ts, SRC), "every one listed is still heard from");
+        assert!(note(&mut live, ap(MAX_PENDING), 5000, SRC));
         assert_eq!(live.adoption.pending.len(), MAX_PENDING);
         assert!(!live.adoption.pending.contains_key(&"02:00:00:00:00:00".parse().unwrap()));
     }
@@ -1051,29 +1108,29 @@ mod tests {
         let from = |s: usize| IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, s as u8));
         let held = |live: &Live, s: usize| live.adoption.pending.values().filter(|p| p.source == from(s)).count();
         // 25 sources list four made-up APs each, and keep them heard from: each informs every 60 s.
-        let fakes = |live: &mut Live, t: Ts| (0..100).filter(|&n| note_pending(live, ap(n), false, t + (n / 2) as Ts, from(n / 4))).count();
+        let fakes = |live: &mut Live, t: Ts| (0..100).filter(|&n| note(live, ap(n), t + (n / 2) as Ts, from(n / 4))).count();
         assert_eq!(fakes(&mut live, 0), 100);
         assert_eq!(fakes(&mut live, 60), 0);
         // A real AP from a 26th source is listed, in the place of the entry heard from longest ago of a source with four.
         let real = 1000;
-        assert!(note_pending(&mut live, ap(real), false, 100, from(25)));
+        assert!(note(&mut live, ap(real), 100, from(25)));
         assert_eq!((live.adoption.pending.len(), held(&live, 0)), (MAX_PENDING, 3), "the place of 02:00:00:00:00:00, heard from at 60");
         // The AP it dropped, informing again, takes no place back, nor does any other: no churn.
         for t in (120..1200).step_by(60) {
             assert_eq!(fakes(&mut live, t), 0, "at {t}");
-            assert!(!note_pending(&mut live, ap(real), false, t + 30, from(25)));
+            assert!(!note(&mut live, ap(real), t + 30, from(25)));
         }
         assert!(live.adoption.pending.contains_key(&ap(real)["mac"].as_str().unwrap().parse().unwrap()));
         // A flood from one source takes places only until it holds within one of the most, never one of the real AP's.
-        let flooded = (2000..2050).filter(|&n| note_pending(&mut live, ap(n), false, 1200, from(26))).count();
+        let flooded = (2000..2050).filter(|&n| note(&mut live, ap(n), 1200, from(26))).count();
         assert_eq!((flooded, held(&live, 26), held(&live, 25)), (3, 3, 1));
         assert!((0..25).all(|s| held(&live, s) >= 3), "each fake source keeps at least three");
         // In a list of a hundred sources with one each, a new source takes none.
         let mut live = Live::default();
         for n in 0..MAX_PENDING {
-            note_pending(&mut live, ap(n), false, 1000 + n as Ts, from(n));
+            note(&mut live, ap(n), 1000 + n as Ts, from(n));
         }
-        assert_eq!((3000..3020).filter(|&n| note_pending(&mut live, ap(n), false, 1100, SRC)).count(), 0);
+        assert_eq!((3000..3020).filter(|&n| note(&mut live, ap(n), 1100, SRC)).count(), 0);
     }
 
     #[test]
