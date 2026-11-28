@@ -1728,6 +1728,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn in_shadow_mode_a_live_capture_on_another_clock_that_is_restarted_raises_no_alert() {
+        let (mut w, mut rx, _dir) = watcher();
+        let ap: Mac = "02:00:00:00:00:01".parse().unwrap();
+        // The shadow clock as the capture reader keeps it, on a capture taken on another host, five minutes behind the
+        // wall clock when it ends (the test's time runs by aging the clock); the status checked every 30 s at its
+        // time, as `spawn` does.
+        let engine_clock = crate::shadow::Clock::default();
+        let start = clock::now_ts() - 300 - 305;
+        w.aps.started = start;
+        let check = |w: &mut Watcher, after: u64| {
+            engine_clock.age(Duration::from_secs(after));
+            let handled = w.jump_mark();
+            w.status(engine_clock.now(), handled, clock::Reading::now());
+        };
+        // The AP informs every 60 s. The capture ends 5 s after its inform at 300 and is restarted a second later; the
+        // restarted one's first inform is the AP's next.
+        for k in 0..=10 {
+            let ts = start + 60 * k;
+            engine_clock.observe(ts, clock::Boot::now(), false);
+            w.live.write().unwrap().known_devices.insert(ap, crate::engine::KnownDevice { last_seen: ts, ..Default::default() });
+            if k == 5 {
+                check(&mut w, 5);
+                engine_clock.reset();
+                check(&mut w, 1);
+                check(&mut w, 24);
+            } else {
+                check(&mut w, 30);
+            }
+            check(&mut w, 30);
+        }
+        assert!(told(&mut rx).is_empty() && w.book.open.is_empty() && w.aps.down.is_empty());
+    }
+
+    #[tokio::test]
     async fn after_a_step_back_of_the_clock_no_ap_is_judged_until_the_engine_has_moved_its_last_contact() {
         let (mut w, mut rx, _dir) = watcher();
         let ap: Mac = "02:00:00:00:00:01".parse().unwrap();

@@ -3381,6 +3381,41 @@ mod tests {
     }
 
     #[test]
+    fn in_shadow_mode_a_live_capture_on_another_clock_that_is_restarted_keeps_the_engines_time() {
+        use std::time::Duration;
+        // The shadow clock as the capture reader keeps it, on a capture taken on another host, five minutes behind the
+        // wall clock when it ends (the test's time runs by aging the clock); the engine ticked every 5 s at its time,
+        // as the ticks in main are.
+        let clock = Arc::new(crate::shadow::Clock::default());
+        let mut h = harness();
+        h.engine.set_clock(clock.clone());
+        let start = crate::clock::now_ts() - 300 - 105;
+        let tick = |h: &mut Harness, after: u64| {
+            clock.age(Duration::from_secs(after));
+            h.engine.handle(Input::Tick(clock.now().unwrap()));
+        };
+        let mut seen = Vec::new();
+        // AP1 informs every 10 s with its client. The capture ends 5 s after the inform at 100 and is restarted a
+        // second later; the restarted one's first inform is the AP's next.
+        for k in 0..=30 {
+            let ts = start + 10 * k;
+            clock.observe(ts, crate::clock::Boot::now(), false);
+            h.engine.handle(Input::Inform { ts, payload: inform(AP1, 1000 + 10 * k, &[(C1, "b1")]) });
+            tick(&mut h, 5);
+            if k == 10 {
+                clock.reset();
+                tick(&mut h, 1);
+                tick(&mut h, 4);
+            } else {
+                tick(&mut h, 5);
+            }
+            seen.extend(events(&mut h).into_iter().map(|(kind, _)| (k, kind)));
+        }
+        assert_eq!(seen, [(0, "ap_seen"), (0, "client_connected")], "no tick found the AP or its client silent");
+        assert!(h.live.read().unwrap().devices[&AP1.parse::<Mac>().unwrap()].online);
+    }
+
+    #[test]
     fn in_shadow_mode_after_a_step_back_only_the_inputs_on_the_captures_clock_queued_across_it_are_moved() {
         const BACK: Ts = -3600;
         const C2: &str = "02:00:00:00:01:02";
