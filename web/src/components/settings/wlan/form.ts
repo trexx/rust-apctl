@@ -5,8 +5,19 @@ import type { Fields, Option, SettingsForm } from "../form";
 export type Protection = WlanSettings["protection"];
 export type PmfMode = NonNullable<WlanFields["pmf_mode"]>;
 
-/** An SSID's fields as the form holds them (all of them: those it doesn't edit ride along unchanged). */
-export type WlanForm = WlanFields;
+/**
+ * An SSID's fields as the form holds them (all of them: those it doesn't edit
+ * ride along unchanged), and `bandOff`, the editor's own (never sent): what
+ * `withBand` turned off, with the values it had, to put back.
+ */
+export type WlanForm = WlanFields & {
+  bandOff?: Partial<
+    Pick<
+      WlanFields,
+      "no2ghz_oui" | "iot_channel_lock" | "iot_dtim_lock" | "dtim_ng"
+    >
+  >;
+};
 
 /**
  * The form's fields for an SSID, or a new one's when `w` is null: with the
@@ -88,9 +99,10 @@ const dualBand = (bands: string[]) =>
  * Band `b` added or removed, with what needs the bands going off with them
  * (the server refuses them otherwise): band steering unless the bands are
  * 2.4 and 5 GHz, the IoT locks without 2.4 GHz. Only a switch that is on is
- * turned off, so an unset one stays unset and out of the patch. When the
- * bands they need come back, the switches the editor opened with on are put
- * back on, so unticking and re-ticking a band changes nothing.
+ * turned off, so an unset one stays unset and out of the patch. What it turns
+ * off it notes in `bandOff`, and puts back when the bands it needs come back:
+ * so unticking and re-ticking a band changes nothing, and a switch the user
+ * turned off stays off.
  */
 export function withBand(
   x: WlanForm,
@@ -100,19 +112,39 @@ export function withBand(
 ): WlanForm {
   const was = x.wlan_bands ?? [];
   const bands = toggled(was, b, on);
+  const off = { ...x.bandOff };
   let next: WlanForm = { ...x, wlan_bands: bands };
   if (!dualBand(bands)) {
-    if (x.no2ghz_oui === true) next.no2ghz_oui = false;
-  } else if (!dualBand(was) && original.no2ghz_oui === true)
+    if (x.no2ghz_oui === true) {
+      next.no2ghz_oui = false;
+      off.no2ghz_oui = true;
+    }
+  } else if (off.no2ghz_oui) {
     next.no2ghz_oui = true;
-  if (!bands.includes("2g")) {
-    if (x.iot_channel_lock === true) next.iot_channel_lock = false;
-    if (x.iot_dtim_lock === true) next = withDtimLock(next, false, original);
-  } else if (!was.includes("2g")) {
-    if (original.iot_channel_lock === true) next.iot_channel_lock = true;
-    if (original.iot_dtim_lock === true)
-      next = { ...next, iot_dtim_lock: true, dtim_ng: original.dtim_ng };
+    delete off.no2ghz_oui;
   }
+  if (!bands.includes("2g")) {
+    if (x.iot_channel_lock === true) {
+      next.iot_channel_lock = false;
+      off.iot_channel_lock = true;
+    }
+    if (x.iot_dtim_lock === true) {
+      next = withDtimLock(next, false, original);
+      off.iot_dtim_lock = true;
+      off.dtim_ng = x.dtim_ng;
+    }
+  } else {
+    if (off.iot_channel_lock) {
+      next.iot_channel_lock = true;
+      delete off.iot_channel_lock;
+    }
+    if (off.iot_dtim_lock) {
+      next = { ...next, iot_dtim_lock: true, dtim_ng: off.dtim_ng };
+      delete off.iot_dtim_lock;
+      delete off.dtim_ng;
+    }
+  }
+  next.bandOff = Object.keys(off).length ? off : undefined;
   return next;
 }
 
@@ -131,10 +163,10 @@ export function hiddenFields(f: WlanForm): (keyof WlanForm)[] {
 
 /**
  * What saving the form sends: a stored SSID's `changes`, or the whole form of
- * a new one (`changes` null). A hidden field (`hiddenFields`) sends nothing
- * typed in it: a stored SSID's keeps what it has, and a new one's is created
- * with a new SSID's value (`wlanForm(null)`), so a filter turned on later
- * still starts at "allow".
+ * a new one (`changes` null), without the editor's own `bandOff`. A hidden
+ * field (`hiddenFields`) sends nothing typed in it: a stored SSID's keeps what
+ * it has, and a new one's is created with a new SSID's value
+ * (`wlanForm(null)`), so a filter turned on later still starts at "allow".
  */
 export function wlanPatch(form: WlanForm, changes: Fields | null): Fields {
   const patch: Fields = changes ?? { ...form };
@@ -143,6 +175,7 @@ export function wlanPatch(form: WlanForm, changes: Fields | null): Fields {
     if (k in fresh) patch[k] = fresh[k];
     else delete patch[k];
   }
+  delete patch.bandOff;
   return patch;
 }
 

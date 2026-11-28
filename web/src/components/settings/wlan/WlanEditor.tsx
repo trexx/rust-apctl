@@ -52,6 +52,8 @@ export function WlanEditor({
    * Force Wi-Fi 4 clears what it can't be combined with, as the official UI
    * does. WPA3 and WPA2/WPA3 become WPA2; Open and WPA2 stay, and a security
    * the editor doesn't offer is left to the server, which settles it on save.
+   * It sets the bands itself: what `withBand` turned off is no longer its to
+   * put back.
    */
   const setIot = (on: boolean) =>
     setForm((x) =>
@@ -75,6 +77,7 @@ export function WlanEditor({
           advertise_device_name_in_beacon: false,
           dns_assistance_mode: "off",
           roaming_assistant_na_enabled: false,
+          bandOff: undefined,
         }),
       }),
     );
