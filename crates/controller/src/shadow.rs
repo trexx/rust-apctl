@@ -59,6 +59,12 @@ const REPLAY_TICK_SECS: i64 = 5;
 /// host's clock, never if it is on another's (`ssh router tcpdump ...`; see
 /// [`crate::clock::Jumps`]).
 ///
+/// So a capture taken on another machine needs that machine's clock on UTC and
+/// steady (NTP-synced; not a system clock kept in local time, which steps at the
+/// daylight-saving changes): a step of that clock is taken as time passing (ahead,
+/// the APs not heard from since look silent until their next inform; back, nothing
+/// times out for the length of the step).
+///
 /// A live capture can lag (tcpdump buffering, a slow pipe): the ticks are in
 /// its time, or an AP would look gone between two of its informs. A capture
 /// whose time runs faster than the boot clock (see [`Pace`]) is a replay (a
