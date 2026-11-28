@@ -506,10 +506,7 @@ pub fn spawn(s: AppState) {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(10)).await;
             let read = clock::Reading::now();
-            let overdue = {
-                let mut live = s.live.write().unwrap();
-                if rounds.judge(read, live.adoption.jumps_handled.wall()) { overdue(&mut live, read) } else { Vec::new() }
-            };
+            let overdue = rounds.run(&mut s.live.write().unwrap(), read);
             for mac in overdue {
                 complete_forget(&s.engine, &s.live, mac, false).await;
             }
@@ -529,8 +526,9 @@ const JUMP_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 /// handled before this one (an earlier one, handled late, either way) it handled at a reading
 /// before this jump, which never is. After [`JUMP_WAIT`] the loop judges anyway, and says so.
 /// A step back is not waited for: until the engine moves their times back, the forgets look
-/// newer than they are, so none is judged early. (The pending APs and the adoptions go by
-/// the monotonic clock: a round drops them on time either way.)
+/// newer than they are, so none is judged early. The pending APs and the adoptions go by
+/// the monotonic clock, so a jump cannot fool them: every round drops those timed out,
+/// waiting or not ([`Rounds::run`]).
 pub(crate) struct Rounds {
     last: clock::Reading,
     /// The jump waited for: the latest the wall clock read before it, and when it was found.
@@ -556,6 +554,17 @@ impl Rounds {
             self.waiting = None;
         }
         self.waiting.is_none()
+    }
+
+    /// The round at `read`: drops the pending APs and adoptions timed out ([`expire`]), and, if
+    /// it judges ([`Rounds::judge`]), takes the forgets overdue out of `forgetting` ([`overdue`]).
+    pub(crate) fn run(&mut self, live: &mut Live, read: clock::Reading) -> Vec<Mac> {
+        if self.judge(read, live.adoption.jumps_handled.wall()) {
+            overdue(live, read)
+        } else {
+            expire(live, read);
+            Vec::new()
+        }
     }
 }
 
@@ -1193,5 +1202,24 @@ mod tests {
             assert!(!rounds.judge(at(30 + first + 900, 30), 25 + first), "{first}: the earlier one's handling does not count");
             assert!(rounds.judge(at(40 + first + 900, 40), 38 + first + 900), "{first}");
         }
+    }
+
+    #[test]
+    fn while_the_forget_loop_waits_after_a_jump_it_still_drops_the_pending_aps_and_adoptions_timed_out() {
+        // The wall clock as the monotonic one ([`mono`]) until a jump of fifteen minutes ahead, which the engine has not handled.
+        let at = |wall: Ts, t: Ts| clock::Reading::awake(wall, mono(t));
+        let (adopted, forgot): (Mac, Mac) = ("02:00:00:00:00:0a".parse().unwrap(), "02:00:00:00:00:0b".parse().unwrap());
+        let mut live = Live::default();
+        assert!(note(&mut live, pending_inform(&inform()), 0, SRC));
+        live.adoption.adopting.insert(adopted, Adopting { since: 300, started: mono(300), kept_key: false });
+        live.adoption.forgetting.insert(forgot, 585);
+        let mut rounds = Rounds::new(at(580, 580));
+        assert_eq!(rounds.run(&mut live, at(590, 590)), []);
+        assert_eq!((live.adoption.pending.len(), live.adoption.adopting.len(), live.adoption.forgetting.len()), (1, 1, 1), "none timed out yet");
+        // The next round, the pending AP 600 s and the adoption 300 s on by the monotonic clock.
+        assert_eq!(rounds.run(&mut live, at(600 + 900, 600)), [], "the forget, overdue by the wall clock, waits for the engine");
+        assert!(live.adoption.pending.is_empty(), "PENDING_TIMEOUT is up");
+        assert!(live.adoption.adopting.is_empty(), "ADOPT_TIMEOUT is up");
+        assert_eq!(live.adoption.forgetting.get(&forgot), Some(&585));
     }
 }
