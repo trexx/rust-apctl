@@ -3412,7 +3412,7 @@ mod tests {
         // second later; the restarted one's first inform is the AP's next.
         for k in 0..=30 {
             let ts = start + 10 * k;
-            clock.observe(ts, crate::clock::Boot::now(), false);
+            clock.observe(ts, crate::clock::Boot::now(), crate::shadow::Paced::Live);
             h.engine.handle(Input::Inform { ts, payload: inform(AP1, 1000 + 10 * k, &[(C1, "b1")]) });
             tick(&mut h, 5);
             if k == 10 {

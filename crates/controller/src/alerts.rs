@@ -1754,7 +1754,7 @@ mod tests {
         // restarted one's first inform is the AP's next.
         for k in 0..=10 {
             let ts = start + 60 * k;
-            engine_clock.observe(ts, clock::Boot::now(), false);
+            engine_clock.observe(ts, clock::Boot::now(), crate::shadow::Paced::Live);
             w.live.write().unwrap().known_devices.insert(ap, crate::engine::KnownDevice { last_seen: ts, ..Default::default() });
             if k == 5 {
                 check(&mut w, 5);

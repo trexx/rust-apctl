@@ -41,10 +41,12 @@ impl std::fmt::Display for Source {
 }
 
 /// A replay that has sent no inform for this long has stalled (see [`Clock`]), and an
-/// event this far behind the engine's time is history (`Clock::is_news`).
+/// event this far behind the engine's time (the wall clock's before a capture's pace is
+/// measured) is history (`Clock::is_news`).
 const REPLAY_LAG_SECS: i64 = 120;
 /// A capture whose time ran more than `PACE_FACTOR` times as fast as the boot clock over
-/// the last `PACE_WINDOW` (or more) is a replay (see [`Pace`]).
+/// the last `PACE_WINDOW` (or more) is a replay (see [`Pace`]); one is live once it has run
+/// no faster over a full `PACE_WINDOW`.
 const PACE_FACTOR: i64 = 2;
 const PACE_WINDOW: Duration = Duration::from_secs(10);
 /// The informs a pace is measured from are kept at most one per this much of the boot clock.
@@ -76,6 +78,12 @@ const REPLAY_TICK_SECS: i64 = 5;
 /// behind the wall clock: a capture on another host's clock can be any way off
 /// it, and a step of the host's clock moves the wall clock alone.
 ///
+/// Until its pace is measured over a full `PACE_WINDOW` (a file is told a replay
+/// within its first informs, a live feed is told live after `PACE_WINDOW`), a
+/// capture's events are history, as a replay's, unless they are within
+/// `REPLAY_LAG_SECS` of the wall clock (`Clock::is_news`): a capture far behind the
+/// wall clock could be either. Its time is the engine's meanwhile all the same.
+///
 /// When a capture ends, time runs on from its latest inform by the boot clock,
 /// no longer a replay, until the next capture's first inform: the wall clock's
 /// only before the first inform ever. So a live capture that is restarted keeps
@@ -96,8 +104,8 @@ struct Seen {
     ts: Ts,
     /// When it was noted.
     at: Boot,
-    /// Whether the capture was replayed then.
-    replay: bool,
+    /// What the capture's pace said of it then.
+    paced: Paced,
     /// Whether the capture has ended since (see [`Clock::reset`]).
     ended: bool,
     /// When the latest inform of a replay was noted, of this capture or one before.
@@ -108,7 +116,7 @@ impl Seen {
     /// Whether a replay ticks in its own time at `now`: one that has not ended, nor gone
     /// `REPLAY_LAG_SECS` without an inform.
     fn replaying(&self, now: Boot) -> bool {
-        self.replay && !self.ended && now.since(self.at).as_secs() <= REPLAY_LAG_SECS as u64
+        self.paced == Paced::Replay && !self.ended && now.since(self.at).as_secs() <= REPLAY_LAG_SECS as u64
     }
 }
 
@@ -127,13 +135,14 @@ impl Clock {
 
     /// Whether an event made at `ts` is news, not history: no more than
     /// `REPLAY_LAG_SECS` older than the engine's time (the wall clock's while a
-    /// replay ticks in its own, and once one has ended). Decided by the event's
-    /// own time, as it reaches a reader after the capture's reader has moved on
-    /// (up to the engine's queue ahead): a replay's tail is history after the
-    /// capture has ended too.
+    /// replay ticks in its own, once one has ended, and while the pace of the
+    /// latest inform's capture is not yet measured: see [`Clock`]). Decided
+    /// by the event's own time, as it reaches a reader after the capture's
+    /// reader has moved on (up to the engine's queue ahead): a replay's tail is
+    /// history after the capture has ended too.
     pub fn is_news(&self, ts: Ts) -> bool {
-        let ended_replay = self.seen().is_some_and(|s| s.replay && s.ended);
-        let now = if ended_replay { None } else { self.now() };
+        let by_wall = self.seen().is_some_and(|s| s.paced == Paced::Unmeasured || (s.paced == Paced::Replay && s.ended));
+        let now = if by_wall { None } else { self.now() };
         ts >= now.unwrap_or_else(crate::clock::now_ts) - REPLAY_LAG_SECS
     }
 
@@ -150,11 +159,11 @@ impl Clock {
         s.replayed.map(|at| now.since(at))
     }
 
-    /// Notes an inform's capture time, read at `at`, and whether the capture is being replayed.
-    pub(crate) fn observe(&self, ts: Ts, at: Boot, replay: bool) {
+    /// Notes an inform's capture time, read at `at`, and what the capture's pace says of it.
+    pub(crate) fn observe(&self, ts: Ts, at: Boot, paced: Paced) {
         let mut seen = self.seen();
-        let replayed = if replay { Some(at) } else { seen.and_then(|s| s.replayed) };
-        *seen = Some(Seen { ts, at, replay, ended: false, replayed });
+        let replayed = if paced == Paced::Replay { Some(at) } else { seen.and_then(|s| s.replayed) };
+        *seen = Some(Seen { ts, at, paced, ended: false, replayed });
     }
 
     /// The capture has ended: the engine's time runs on from its latest inform, a
@@ -182,11 +191,21 @@ impl Clock {
 /// feed is not, also when it delivers at once what it buffered over a stall, as that is
 /// measured from its last inform before the stall; one whose time jumps (the capture
 /// host's clock stepped ahead) is for no longer than `PACE_WINDOW` and a `PACE_STEP`.
+/// One that is no replay is live once its first inform was read `PACE_WINDOW` before.
 #[derive(Debug, Default)]
 struct Pace {
     /// The informs measured from, oldest first: the first noted, then the latest read in each
     /// `PACE_STEP` since (the time it opened with), down to the latest read `PACE_WINDOW` ago.
     marks: VecDeque<Mark>,
+}
+
+/// What a capture's pace says of it at an inform (see [`Pace`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Paced {
+    /// Not yet measured over a full `PACE_WINDOW`, and no faster than a live feed so far.
+    Unmeasured,
+    Live,
+    Replay,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -197,8 +216,8 @@ struct Mark {
 }
 
 impl Pace {
-    /// Notes an inform of capture time `ts` read at `at`; true if the capture runs too fast for a live one.
-    fn replay(&mut self, ts: Ts, at: Boot) -> bool {
+    /// Notes an inform of capture time `ts` read at `at`: a replay if the capture runs too fast for a live one.
+    fn note(&mut self, ts: Ts, at: Boot) -> Paced {
         while self.marks.get(1).is_some_and(|m| at.since(m.read) >= PACE_WINDOW) {
             self.marks.pop_front();
         }
@@ -206,12 +225,18 @@ impl Pace {
             let span = Ts::try_from(at.since(m.read).max(PACE_WINDOW).as_secs()).unwrap_or(Ts::MAX);
             ts.saturating_sub(m.ts) > span.saturating_mul(PACE_FACTOR)
         });
+        // Once true, so for good: the front is dropped only for a mark read at least `PACE_WINDOW` before.
+        let measured = self.marks.front().is_some_and(|m| at.since(m.read) >= PACE_WINDOW);
         let first = self.marks.len() == 1;
         match self.marks.back_mut() {
             Some(m) if !first && at.since(m.opened) < PACE_STEP => (m.ts, m.read) = (ts, at),
             _ => self.marks.push_back(Mark { ts, read: at, opened: at }),
         }
-        fast
+        match (fast, measured) {
+            (true, _) => Paced::Replay,
+            (false, true) => Paced::Live,
+            (false, false) => Paced::Unmeasured,
+        }
     }
 }
 
@@ -326,9 +351,9 @@ fn run_once<R: Read + Send>(
         let input = match ev {
             InformEvent::Inform { ts, decoded: Ok(decoded), .. } => {
                 let (ts, at) = (ts / 1_000_000, Boot::now());
-                let replay = pace.replay(ts, at);
-                clock.observe(ts, at, replay);
-                if replay && ts >= last_tick + REPLAY_TICK_SECS {
+                let paced = pace.note(ts, at);
+                clock.observe(ts, at, paced);
+                if paced == Paced::Replay && ts >= last_tick + REPLAY_TICK_SECS {
                     last_tick = ts;
                     tick = Some(Input::Tick(ts));
                 }
@@ -371,10 +396,10 @@ mod tests {
         let now = crate::clock::now_ts();
         assert!(clock.now().is_some_and(|t| (now..now + 2).contains(&t)), "no capture yet: the wall clock");
         // A live capture 90 s behind: ticks in its time, or every AP would look offline.
-        clock.observe(now - 90, Boot::now(), false);
+        clock.observe(now - 90, Boot::now(), Paced::Live);
         assert!(clock.now().is_some_and(|t| (now - 90..now - 88).contains(&t)));
         // A replay sends its own ticks.
-        clock.observe(now - 3600, Boot::now(), true);
+        clock.observe(now - 3600, Boot::now(), Paced::Replay);
         assert_eq!(clock.now(), None);
         // One that has sent nothing for a while has stalled: its time runs on from where it got to.
         let stalled = REPLAY_LAG_SECS + 10;
@@ -383,7 +408,7 @@ mod tests {
         // A capture ahead of the wall clock (the host's clock set back, not the capture's), or an hour behind it at a
         // live pace (the host's clock set ahead, not the capture's): its time.
         for off in [600, -3600] {
-            clock.observe(now + off, Boot::now(), false);
+            clock.observe(now + off, Boot::now(), Paced::Live);
             assert!(clock.now().is_some_and(|t| (now + off..now + off + 2).contains(&t)), "{off}");
         }
     }
@@ -398,22 +423,22 @@ mod tests {
         assert!(around(&clock, now), "{:?}", clock.now());
         // A live capture on another host's clock, five minutes behind, ends: a second later its time has run on by a
         // second, not to the wall clock's, and the restarted capture's first inform goes on from there.
-        clock.observe(now - 300, Boot::now(), false);
+        clock.observe(now - 300, Boot::now(), Paced::Live);
         clock.reset();
         clock.age(Duration::from_secs(1));
         assert!(around(&clock, now - 299), "{:?}", clock.now());
-        clock.observe(now - 298, Boot::now(), false);
+        clock.observe(now - 298, Boot::now(), Paced::Live);
         assert!(around(&clock, now - 298), "{:?}", clock.now());
         // A replay of a day ago (a FIFO's file) that ends is one no more: time runs on from where it got to, its tail
         // still history, until a live capture's first inform takes the engine's time to its own.
         let clock = Clock::default();
-        clock.observe(now - 86400, Boot::now(), true);
+        clock.observe(now - 86400, Boot::now(), Paced::Replay);
         assert_eq!(clock.now(), None);
         clock.reset();
         clock.age(Duration::from_secs(5));
         assert!(around(&clock, now - 86395), "{:?}", clock.now());
         assert!(!clock.is_news(now - 86400) && clock.is_news(now));
-        clock.observe(now - 2, Boot::now(), false);
+        clock.observe(now - 2, Boot::now(), Paced::Live);
         assert!(around(&clock, now - 2), "{:?}", clock.now());
         assert!(clock.is_news(now - 2) && !clock.is_news(now - 86400));
     }
@@ -422,30 +447,67 @@ mod tests {
     fn a_capture_is_a_replay_while_its_time_runs_faster_than_the_boot_clock() {
         let base = Boot::now();
         let at = |ms: u64| base + Duration::from_millis(ms);
-        // A file: an inform every 2 s of capture time, read 1 ms apart. Told by the 12th (in 11 ms), and so to its end.
+        // A file: an inform every 2 s of capture time, read 1 ms apart. Told by the 12th (in 11 ms), and so to its end;
+        // unmeasured before.
         let mut pace = Pace::default();
-        let told: Vec<bool> = (0..5000).map(|i| pace.replay(1_000_000 + 2 * i, at(i as u64))).collect();
-        assert_eq!(told.iter().position(|r| *r), Some(11));
-        assert!(told[11..].iter().all(|r| *r));
+        let told: Vec<Paced> = (0..5000).map(|i| pace.note(1_000_000 + 2 * i, at(i as u64))).collect();
+        assert!(told[..11].iter().all(|p| *p == Paced::Unmeasured), "{:?}", &told[..11]);
+        assert!(told[11..].iter().all(|p| *p == Paced::Replay));
         assert!(pace.marks.len() <= 7, "{}", pace.marks.len());
         // A live feed, an inform every 2 s and read up to 1.5 s late, that stalls for 30 s and then delivers what it
-        // buffered meanwhile at once, and goes on: never.
+        // buffered meanwhile at once, and goes on: never; unmeasured for its first PACE_WINDOW, live from then on.
         let mut pace = Pace::default();
-        let live = |pace: &mut Pace, ts: Ts, ms: u64| pace.replay(ts, at(ms + (ts as u64 * 7919) % 1500));
+        let live = |pace: &mut Pace, ts: Ts, ms: u64| pace.note(ts, at(ms + (ts as u64 * 7919) % 1500));
         for ts in (0..60).step_by(2) {
-            assert!(!live(&mut pace, ts, ts as u64 * 1000), "{ts}");
+            assert_eq!(live(&mut pace, ts, ts as u64 * 1000), if ts < 10 { Paced::Unmeasured } else { Paced::Live }, "{ts}");
         }
         for (i, ts) in (60..90).step_by(2).enumerate() {
-            assert!(!pace.replay(ts, at(90_000 + i as u64)), "buffered {ts}");
+            assert_eq!(pace.note(ts, at(90_000 + i as u64)), Paced::Live, "buffered {ts}");
         }
         for ts in (90..300).step_by(2) {
-            assert!(!live(&mut pace, ts, ts as u64 * 1000), "{ts}");
+            assert_eq!(live(&mut pace, ts, ts as u64 * 1000), Paced::Live, "{ts}");
         }
         // A capture on another host's clock, which steps an hour ahead at 300: one for PACE_WINDOW and a PACE_STEP at most.
-        let fast: Vec<Ts> = (300..400).step_by(2).filter(|ts| live(&mut pace, ts + 3600, *ts as u64 * 1000)).collect();
+        let fast: Vec<Ts> = (300..400).step_by(2).filter(|ts| live(&mut pace, ts + 3600, *ts as u64 * 1000) == Paced::Replay).collect();
         assert!(!fast.is_empty() && fast.iter().all(|ts| (300..312).contains(ts)), "{fast:?}");
         // A capture an hour behind the wall clock (the host's clock stepped ahead, the capture's on another's): the
         // pace knows no wall clock, so it is no replay, and the engine's time runs on (see the clock's test).
+    }
+
+    #[test]
+    fn a_captures_events_are_history_until_its_pace_is_measured_unless_they_are_near_the_wall_clock() {
+        let now = crate::clock::now_ts();
+        let base = Boot::now();
+        // An inform noted as the capture reader notes it, read `ms` after the capture opened.
+        let read = |pace: &mut Pace, clock: &Clock, ts: Ts, ms: u64| {
+            let at = base + Duration::from_millis(ms);
+            clock.observe(ts, at, pace.note(ts, at));
+        };
+        // A month-old file, an inform every 2 s read 1 ms apart, whose AP's firmware changed at its third: the event is
+        // history when it is made, and when it reaches the alert watcher after the reader has gone on to tell a replay.
+        let (clock, mut pace, old) = (Clock::default(), Pace::default(), now - 30 * 86400);
+        for i in 0..3 {
+            read(&mut pace, &clock, old + 2 * i, i as u64);
+        }
+        let changed = old + 4;
+        assert!(!clock.is_news(changed));
+        for i in 3..20 {
+            read(&mut pace, &clock, old + 2 * i, i as u64);
+        }
+        assert!(!clock.is_news(changed));
+        // A live capture on the host's clock: its first inform's event is news at once.
+        let (clock, mut pace) = (Clock::default(), Pace::default());
+        read(&mut pace, &clock, now - 1, 0);
+        assert!(clock.is_news(now - 1));
+        // A capture on another host's clock, an hour behind the wall clock at a live pace: its events are history until
+        // its pace is measured, over PACE_WINDOW, and news from then on, by its own time.
+        let (clock, mut pace, behind) = (Clock::default(), Pace::default(), now - 3600);
+        for s in (0..10).step_by(2) {
+            read(&mut pace, &clock, behind + s, s as u64 * 1000);
+            assert!(!clock.is_news(behind + s), "{s}");
+        }
+        read(&mut pace, &clock, behind + 10, 10_000);
+        assert!(clock.is_news(behind + 10) && clock.is_news(behind));
     }
 
     #[test]
@@ -453,10 +515,10 @@ mod tests {
         let clock = Clock::default();
         let now = crate::clock::now_ts();
         // A live capture 90 s behind: its events are news.
-        clock.observe(now - 90, Boot::now(), false);
+        clock.observe(now - 90, Boot::now(), Paced::Live);
         assert!(clock.is_news(now - 90));
         // A replay's events are history, also those still queued once it has ended.
-        clock.observe(now - 3600, Boot::now(), true);
+        clock.observe(now - 3600, Boot::now(), Paced::Replay);
         assert!(!clock.is_news(now - 3600));
         clock.reset();
         assert!(!clock.is_news(now - 3590) && clock.is_news(now));
