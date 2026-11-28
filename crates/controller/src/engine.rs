@@ -56,8 +56,9 @@ pub enum Input {
     /// Set or clear clients' aliases and notes (None clears), each within
     /// [`MAX_ALIAS`]/[`MAX_NOTE`] (see [`alias_error`]).
     SetAliases { ts: Ts, entries: Vec<AliasEdit> },
-    /// A syslog datagram from an AP (captured in shadow mode or received directly).
-    Datagram { ts: Ts, src_ip: String, payload: Vec<u8> },
+    /// A syslog datagram from an AP: `captured` in shadow mode (its time the capture's), else
+    /// received by apctl's syslog listener (its time the wall clock's).
+    Datagram { ts: Ts, src_ip: String, payload: Vec<u8>, captured: bool },
     Reply { ts: Ts, mac: Mac, payload: Value },
     Tick(Ts),
     DecodeError,
@@ -78,13 +79,29 @@ pub enum Input {
     Wake,
 }
 
+/// The clock an input's time was read on (see `Engine::on_clock`). Outside shadow mode the two are one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TimeOn {
+    /// The engine's: in shadow mode the capture's.
+    Engine,
+    Wall,
+}
+
 impl Input {
-    /// The time it carries, if any: the one `Engine::on_clock` moves across a jump.
-    fn ts_mut(&mut self) -> Option<&mut Ts> {
+    /// The time it carries, if any (the one `Engine::on_clock` moves across a jump), and the
+    /// clock it was read on. On the engine's: what the capture gives (an inform, a reply, a
+    /// captured datagram; an inform in active mode is received, on the wall clock, which is
+    /// then the engine's) and the ticks (the engine's time, or a replay's). On the wall
+    /// clock's: what apctl receives or makes itself, in shadow mode too: the syslog listener's
+    /// datagrams, the API's settings, aliases, edits, forgets and notes, the threat checks'
+    /// findings, active mode's replies.
+    fn ts_mut(&mut self) -> Option<(&mut Ts, TimeOn)> {
         match self {
-            Input::Inform { ts, .. } | Input::SetState { ts, .. } | Input::Replied { ts, .. } | Input::SetAliases { ts, .. } | Input::Datagram { ts, .. }
-            | Input::Reply { ts, .. } | Input::Tick(ts) | Input::ThreatFound { ts, .. } | Input::Forget { ts, .. } | Input::EditState { ts, .. } => Some(ts),
-            Input::Note(e) => Some(&mut e.ts),
+            Input::Inform { ts, .. } | Input::Reply { ts, .. } | Input::Tick(ts) => Some((ts, TimeOn::Engine)),
+            Input::Datagram { ts, captured, .. } => Some((ts, if *captured { TimeOn::Engine } else { TimeOn::Wall })),
+            Input::SetState { ts, .. } | Input::Replied { ts, .. } | Input::SetAliases { ts, .. } | Input::ThreatFound { ts, .. } | Input::Forget { ts, .. }
+            | Input::EditState { ts, .. } => Some((ts, TimeOn::Wall)),
+            Input::Note(e) => Some((&mut e.ts, TimeOn::Wall)),
             Input::SetConfigMeta { .. } | Input::DecodeError | Input::Firmware { .. } | Input::Wake => None,
         }
     }
@@ -723,15 +740,15 @@ impl Engine {
     pub fn handle(&mut self, mut input: Input) {
         self.read_clock();
         self.slept = std::time::Duration::ZERO;
-        if let Some(ts) = input.ts_mut() {
-            (*ts, self.slept) = self.on_clock(*ts);
+        if let Some((ts, on)) = input.ts_mut() {
+            (*ts, self.slept) = self.on_clock(*ts, on);
         }
         match input {
             Input::Inform { ts, payload } => self.inform(ts, payload),
             Input::Reply { ts, mac, payload } => self.reply(ts, mac, payload, true),
             Input::Replied { ts, mac, payload } => self.reply(ts, mac, payload, false),
             Input::SetConfigMeta { mac, meta } => self.set_config_meta(mac, meta),
-            Input::Datagram { ts, src_ip, payload } => self.datagram(ts, &src_ip, &payload),
+            Input::Datagram { ts, src_ip, payload, .. } => self.datagram(ts, &src_ip, &payload),
             Input::Tick(now) => self.tick(now),
             Input::DecodeError => bump(&self.counters.decode_errors),
             Input::SetAliases { ts, entries } => self.set_aliases(ts, entries, false),
@@ -1734,13 +1751,14 @@ impl Engine {
     /// An input's time on the clock the engine's own times are on: one read before the last
     /// jump (it waited in the queue across it: a Tick's now, an inform's time, a note's) is
     /// moved by the jump, as `clock_jumped` moved what was set before it, so it is not judged
-    /// against the moved times by the clock as it was. It is told on the wall clock (the
-    /// capture's lag added, see [`crate::clock::Jump::queued_before`]); while a capture is
-    /// replayed none is moved. With it, how long the host was suspended since the input was
-    /// read: the jump's sleep for one moved, else zero.
-    fn on_clock(&self, ts: Ts) -> (Ts, std::time::Duration) {
+    /// against the moved times by the clock as it was. It is told on the wall clock (see
+    /// [`crate::clock::Jump::queued_before`]): a time read on the engine's clock with the
+    /// capture's lag added, one read on the wall clock as it is; while a capture is replayed
+    /// none is moved. With it, how long the host was suspended since the input was read: the
+    /// jump's sleep for one moved, else zero.
+    fn on_clock(&self, ts: Ts, on: TimeOn) -> (Ts, std::time::Duration) {
         match (self.jumped, self.lag, self.last_read) {
-            (Some(j), Some(lag), Some(read)) if j.queued_before(ts.saturating_add(lag), read.wall) => (ts + j.by, j.slept),
+            (Some(j), Some(lag), Some(read)) if j.queued_before(if on == TimeOn::Engine { ts.saturating_add(lag) } else { ts }, read.wall) => (ts + j.by, j.slept),
             _ => (ts, std::time::Duration::ZERO),
         }
     }
@@ -3358,6 +3376,59 @@ mod tests {
     }
 
     #[test]
+    fn in_shadow_mode_after_a_step_back_only_the_inputs_on_the_captures_clock_queued_across_it_are_moved() {
+        const BACK: Ts = -3600;
+        const C2: &str = "02:00:00:00:01:02";
+        let (ap1, ap2) = (AP1.parse::<Mac>().unwrap(), AP2.parse::<Mac>().unwrap());
+        let mut h = harness();
+        let clocks = Clocks::on(&mut h.engine, 10_000);
+        // At `mono` seconds into the run the wall clock reads this, set an hour back from 101 on, and the capture
+        // (a sidecar, on the host's clock) is 3 s behind it.
+        let wall = |mono: Ts| {
+            let wall = 10_000 + mono + if mono > 100 { BACK } else { 0 };
+            clocks.set(wall, mono as u64);
+            clocks.capture(wall - 3);
+            wall
+        };
+        for mono in (0..=90).step_by(10) {
+            let ts = wall(mono) - 3;
+            h.engine.handle(Input::Inform { ts, payload: inform(AP1, 1000 + mono, &[(C1, "b1")]) });
+            h.engine.handle(Input::Inform { ts, payload: inform(AP2, 2000 + mono, &[(C2, "b2")]) });
+            h.engine.handle(Input::Tick(ts));
+        }
+        events(&mut h);
+        // AP1's inform read at 100 is still queued when the clock is set back; the capture shows the step at once.
+        let queued = wall(100) - 3;
+        wall(101);
+        h.engine.handle(Input::Inform { ts: queued, payload: inform(AP1, 1100, &[(C1, "b1")]) });
+        assert_eq!(h.live.read().unwrap().devices[&ap1].last_seen, queued + BACK, "read before the step, on the capture's clock: moved");
+        // Within QUEUED_SECS of the step, what the listener, the API and the threat checks hand the engine is
+        // stamped by the wall clock as it now reads, and so is kept; a datagram from the capture, 3 s behind, too.
+        let kick = |c: u8| format!("<14>stamgr: kick-sta-on 6c:ac:c2:00:00:0{c} wifi1ap1 (reason:Low RSSI rssi:19)").into_bytes();
+        let heard = wall(150);
+        h.engine.handle(Input::Datagram { ts: heard, src_ip: "192.0.2.7".into(), payload: kick(1), captured: false });
+        let forgot = wall(160);
+        h.engine.handle(Input::Forget { ts: forgot, mac: ap2 });
+        let (found, bssid) = (wall(170), "02:00:00:00:99:01");
+        h.engine.handle(Input::ThreatFound { ts: found, kind: crate::threats::Kind::NewNearby, bssid: bssid.into(), device_mac: None, data: json!({}), notify: true });
+        let noted = wall(180);
+        h.engine.handle(Input::Note(Event::device(noted, EventKind::ApForgotten, ap2, json!({ "reset": false }))));
+        let captured = wall(190) - 3;
+        h.engine.handle(Input::Datagram { ts: captured, src_ip: "192.0.2.7".into(), payload: kick(2), captured: true });
+        flushed(&h.writer);
+        let rows = |db: Db, sql: &str| -> Vec<(String, Ts)> {
+            h.store.read(db, |c| Ok(c.prepare(sql)?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)).unwrap()
+        };
+        let row = |name: &str, ts: Ts| (name.to_string(), ts);
+        assert_eq!(
+            rows(Db::Config, "SELECT kind, ts FROM events WHERE ts < 9000 ORDER BY id"),
+            [row("client_kicked", heard), row("client_disconnected", forgot), row("network_threat", found), row("ap_forgotten", noted), row("client_kicked", captured)]
+        );
+        assert_eq!(rows(Db::Logs, "SELECT program, ts FROM logs ORDER BY id"), [row("stamgr", heard), row("stamgr", captured)]);
+        assert_eq!(rows(Db::Config, "SELECT bssid, first_reported FROM network_threats"), [row(bssid, found)]);
+    }
+
+    #[test]
     fn the_forget_loop_judges_nothing_after_a_jump_until_the_engine_has_handled_it() {
         use crate::adopt::{FORGET_TIMEOUT, Rounds, note_pending, overdue};
         use crate::clock::Reading;
@@ -3623,7 +3694,7 @@ mod tests {
         let live = h.live.clone();
         let send = |h: &mut Harness, ts: Ts, hash_id: u8, key: u8| {
             let payload = crate::syslog::tests::seal([hash_id; 8], [key; 32], "<14>hostapd: hello");
-            h.engine.handle(Input::Datagram { ts, src_ip: "192.0.2.1".into(), payload });
+            h.engine.handle(Input::Datagram { ts, src_ip: "192.0.2.1".into(), payload, captured: false });
         };
         let logs = || live.read().unwrap().counters.logs.load(Ordering::Relaxed);
         // An AP whose key apctl lacks: remembered, not tried again for a while.
@@ -3669,7 +3740,7 @@ mod tests {
         h.engine.handle(Input::Inform { ts: 0, payload: p });
         let send = |h: &mut Harness, ts: Ts, key: u8| {
             let payload = crate::syslog::tests::seal([1; 8], [key; 32], "<14>hostapd: hello");
-            h.engine.handle(Input::Datagram { ts, src_ip: "192.0.2.1".into(), payload });
+            h.engine.handle(Input::Datagram { ts, src_ip: "192.0.2.1".into(), payload, captured: false });
         };
         // Under the AP's hash_id, sealed with a key that isn't its own (made up).
         send(&mut h, 1, 9);
@@ -3688,7 +3759,7 @@ mod tests {
         h.live.write().unwrap().by_ip.insert("192.0.2.1".into(), AP1.parse().unwrap());
         h.live.write().unwrap().by_ip.insert("192.0.2.2".into(), ap2);
         let events = |h: &mut Harness, ts: Ts, src: &str, text: &str| {
-            h.engine.handle(Input::Datagram { ts, src_ip: src.into(), payload: text.as_bytes().to_vec() });
+            h.engine.handle(Input::Datagram { ts, src_ip: src.into(), payload: text.as_bytes().to_vec(), captured: false });
             std::iter::from_fn(|| h.rx.try_recv().ok()).filter_map(|m| match m { LiveMsg::Event(e) => Some((e.kind, e.device_mac)), _ => None }).collect::<Vec<_>>()
         };
         let kick = "<14>stamgr: kick-sta-on 6c:ac:c2:00:00:01 wifi1ap1 (reason:Low RSSI rssi:19)";
@@ -3707,7 +3778,7 @@ mod tests {
         let send = |h: &mut Harness, ts: Ts, lines: usize| {
             // Blank lines are not lines.
             let text: String = (0..lines).map(|i| format!("<14>hostapd: line {i}\n\n")).collect();
-            h.engine.handle(Input::Datagram { ts, src_ip: "192.0.2.7".into(), payload: text.into_bytes() });
+            h.engine.handle(Input::Datagram { ts, src_ip: "192.0.2.7".into(), payload: text.into_bytes(), captured: false });
         };
         send(&mut h, 1, SYSLOG_LINES_MAX);
         assert_eq!((count(&h, |c| &c.logs), count(&h, |c| &c.syslog_dropped)), (SYSLOG_LINES_MAX as u64, 0));
@@ -3728,7 +3799,7 @@ mod tests {
         // A line that makes an event, of a client of its own each time.
         let kick = |h: &mut Harness, ts: Ts| {
             let text = format!("<14>stamgr: kick-sta-on 6c:ac:c2:00:00:0{ts} wifi1ap1 (reason:Low RSSI rssi:19)");
-            h.engine.handle(Input::Datagram { ts, src_ip: "192.0.2.7".into(), payload: text.into_bytes() });
+            h.engine.handle(Input::Datagram { ts, src_ip: "192.0.2.7".into(), payload: text.into_bytes(), captured: false });
         };
         for _ in 0..store::BACKLOG_LIMIT - 2 {
             writer.exec(Db::Logs, "SELECT 1", vec![]);

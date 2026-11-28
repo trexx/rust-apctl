@@ -202,7 +202,7 @@ fn run_once<R: Read + Send>(
         }
         // AP syslog sent to the other controller's address.
         if let capture::HttpEvent::Datagram { ts, src, payload, .. } = event {
-            send(Input::Datagram { ts: ts / 1_000_000, src_ip: src.ip().to_string(), payload });
+            send(Input::Datagram { ts: ts / 1_000_000, src_ip: src.ip().to_string(), payload, captured: true });
             return ControlFlow::Continue(());
         }
         // A message the decoder cannot cope with is skipped, not the whole capture:

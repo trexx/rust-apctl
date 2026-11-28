@@ -526,7 +526,7 @@ fn spawn_syslog(socket: tokio::net::UdpSocket, addr: SocketAddr, tx: mpsc::Sende
             match socket.recv_from(&mut buf).await {
                 Ok((n, src)) => {
                     // An IPv4 AP on a dual-stack socket goes by its IPv4 address, as its informs report it.
-                    let input = Input::Datagram { ts: clock::now_ts(), src_ip: src.ip().to_canonical().to_string(), payload: buf[..n].to_vec() };
+                    let input = Input::Datagram { ts: clock::now_ts(), src_ip: src.ip().to_canonical().to_string(), payload: buf[..n].to_vec(), captured: false };
                     match tx.try_send(input) {
                         Ok(()) => {}
                         Err(mpsc::error::TrySendError::Full(_)) => {
