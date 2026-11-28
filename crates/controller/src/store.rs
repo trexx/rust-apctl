@@ -719,8 +719,9 @@ pub const BACKLOG_LIMIT: usize = 100_000;
 
 /// How long the backlog stays over [`BACKLOG_LIMIT`] before [`Writer::behind`]
 /// says so: a burst the writer works off, or one long maintenance, is not yet a
-/// writer that is stuck.
-const BEHIND_AFTER: Duration = Duration::from_secs(60);
+/// writer that is stuck. /healthz also waits this long after a shadow capture was
+/// replayed (`shadow::Clock::since_replay`).
+pub const BEHIND_AFTER: Duration = Duration::from_secs(60);
 
 /// Batches lost in a row (about a second each) before [`Writer::failing`] says so:
 /// one bad batch is not yet a disk that takes nothing.

@@ -94,6 +94,8 @@ struct Seen {
     replay: bool,
     /// Whether the capture has ended since (see [`Clock::reset`]).
     ended: bool,
+    /// When the latest inform of a replay was noted, of this capture or one before.
+    replayed: Option<Boot>,
 }
 
 impl Seen {
@@ -129,9 +131,24 @@ impl Clock {
         ts >= now.unwrap_or_else(crate::clock::now_ts) - REPLAY_LAG_SECS
     }
 
+    /// How long ago a capture was last replayed: none if none was, 0 while one ticks
+    /// in its own time, else since its latest inform was noted. A replay queues the
+    /// engine's writes as fast as it makes them, so /healthz counts the writer as
+    /// behind only once this too is over `store::BEHIND_AFTER`.
+    pub fn since_replay(&self) -> Option<Duration> {
+        let s = (*self.seen())?;
+        let now = Boot::now();
+        if s.replaying(now) {
+            return Some(Duration::ZERO);
+        }
+        s.replayed.map(|at| now.since(at))
+    }
+
     /// Notes an inform's capture time, read at `at`, and whether the capture is being replayed.
     pub(crate) fn observe(&self, ts: Ts, at: Boot, replay: bool) {
-        *self.seen() = Some(Seen { ts, at, replay, ended: false });
+        let mut seen = self.seen();
+        let replayed = if replay { Some(at) } else { seen.and_then(|s| s.replayed) };
+        *seen = Some(Seen { ts, at, replay, ended: false, replayed });
     }
 
     /// The capture has ended: the engine's time runs on from its latest inform, a
@@ -147,6 +164,7 @@ impl Clock {
     pub(crate) fn age(&self, by: Duration) {
         if let Some(s) = self.seen().as_mut() {
             s.at = s.at - by;
+            s.replayed = s.replayed.map(|at| at - by);
         }
     }
 }
