@@ -85,23 +85,25 @@ pub(crate) fn longest_interval(live: &Live, ap: Option<inform::Mac>, from: Ts) -
     live.devices.iter().filter(|(m, d)| of(m) && (d.online || d.last_seen >= from)).map(|(_, d)| d.interval).max().unwrap_or(0)
 }
 
-/// The chart bucket of a view of the window [`from`, `to`] in `tier` that draws the
-/// samples of `ap` (its page, its radios'), or of every AP (see [`bucket_for`]). On
-/// the raw tier, where it matters, the interval is the longest in use now
-/// ([`longest_interval`]) when the window ends no longer ago than that; an older
-/// window goes by its own samples ([`gaps_sql`]): the longest gap between an AP's
-/// consecutive device samples in it, at most [`crate::active::MAX_INFORM_INTERVAL`],
-/// or the one in use now without any.
-pub(crate) async fn chart_bucket(s: &AppState, ap: Option<inform::Mac>, from: Ts, to: Ts, tier: usize) -> Result<Ts, ApiError> {
+/// The chart bucket of a view of the window [`from`, `to`] in `tier`, asked by `q` as
+/// the view reads it ([`RangeQuery::read_by`]), that draws the samples of `q`'s AP (its
+/// page, its radios'), or of every AP (see [`bucket_for`]). On the raw tier, where it
+/// matters, the interval is the longest in use now ([`longest_interval`]) when the
+/// window ends no longer ago than that; an older window goes by its own samples
+/// ([`gaps_sql`], kept as a view's read is by `q`: see [`memo_read`]): the longest gap
+/// between an AP's consecutive device samples in it, at most
+/// [`crate::active::MAX_INFORM_INTERVAL`], or the one in use now without any.
+pub(crate) async fn chart_bucket(s: &AppState, q: &RangeQuery, from: Ts, to: Ts, tier: usize) -> Result<Ts, ApiError> {
     let at = |interval| bucket_for(to - from, tier, interval);
     if at(0) == at(Ts::MAX) {
         return Ok(at(0));
     }
+    let ap = q.mac;
     let now = longest_interval(&s.live.read().unwrap(), ap, from);
     if now > 0 && clock::now_ts() - to <= now {
         return Ok(at(now));
     }
-    let gaps = read(&s.store, Db::Metrics, move |c| {
+    let gaps = memo_read(s, Db::Metrics, "gaps", q, tier, move |c| {
         let mut params = vec![Sql::Integer(from), Sql::Integer(to)];
         params.extend(ap.map(|a| Sql::Text(a.to_string())));
         Ok(c.prepare_cached(&gaps_sql(ap.is_some()))?.query_row(params_from_iter(params), |r| r.get::<_, Option<Ts>>(0))?)
@@ -536,6 +538,11 @@ mod tests {
             crate::engine::DeviceView { snapshot, online: true, last_seen: now, interval, last_full_inform: 0, last_config_push: None }
         };
         s.live.write().unwrap().devices.extend([(a1, ap(10)), (a2, ap(90))]);
+        // As a view asks it: with its query for the window [from, to], of one AP or of all.
+        let chart_bucket = |s: &AppState, ap: Option<inform::Mac>, from: Ts, to: Ts, tier: usize| {
+            let (s, q) = (s.clone(), RangeQuery { range: None, from: Some(from), to: Some(to), band: None, mac: ap });
+            async move { chart_bucket(&s, &q, from, to, tier).await }
+        };
         // The last hour: one AP's chart by its own interval, the site's by the longest.
         let hour = (now - 3600, now);
         assert_eq!((chart_bucket(&s, Some(a1), hour.0, hour.1, 0).await.ok().unwrap(), chart_bucket(&s, Some(a2), hour.0, hour.1, 0).await.ok().unwrap()), (60, 120));
@@ -559,6 +566,12 @@ mod tests {
         let past = |ap| chart_bucket(&s, ap, yesterday.0, yesterday.1, 0);
         assert_eq!((past(None).await.ok().unwrap(), past(Some(a1)).await.ok().unwrap(), past(Some(a2)).await.ok().unwrap()), (120, 120, 60));
         assert_eq!(past(Some(a3)).await.ok().unwrap(), 120, "by its longest gap, not the average");
+        // Asked again within the time a read is kept, the gaps are not read again (without the samples they would be
+        // none, and the bucket the interval in use now's).
+        s.writer.exec(Db::Metrics, "DELETE FROM ap_stats", vec![]);
+        crate::model::tests::flushed(&s.writer);
+        assert_eq!((past(None).await.ok().unwrap(), past(Some(a1)).await.ok().unwrap()), (120, 120), "kept");
+        assert_eq!(chart_bucket(&s, Some(a1), yesterday.0 + 1, yesterday.1, 0).await.ok().unwrap(), 60, "another window reads the samples");
         assert_eq!(chart_bucket(&s, None, now - 3600, now, 0).await.ok().unwrap(), 60, "now by the intervals in use");
         // Without samples in it, by the interval in use.
         assert_eq!(chart_bucket(&s, None, now - 40 * 3600, now - 39 * 3600, 0).await.ok().unwrap(), 60);

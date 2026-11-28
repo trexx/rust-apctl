@@ -84,7 +84,7 @@ enum Parts {
 /// own airtime), so one AP's airtime is for API callers only.
 pub async fn activity(State(s): State<AppState>, Query(q): Query<RangeQuery>, Query(p): Query<ActivityParts>) -> Result<Json<Value>, ApiError> {
     let (from, to, tier) = window(&q);
-    let bucket = chart_bucket(&s, q.mac, from, to, tier).await?;
+    let bucket = chart_bucket(&s, &q.read_by(true), from, to, tier).await?;
     let one_band = q.band.clone().filter(|b| b != "all");
     let ap = q.mac.map(|m| m.to_string());
     let band = one_band.clone();
@@ -624,7 +624,7 @@ pub async fn retries(State(s): State<AppState>, Query(q): Query<RangeQuery>) -> 
 /// traffic (as many as its table shows). `tx` is what the APs delivered to clients, `rx` what clients sent.
 pub async fn multicast(State(s): State<AppState>, Query(q): Query<RangeQuery>) -> Result<Json<Value>, ApiError> {
     let (from, to, tier) = window(&q);
-    let bucket = chart_bucket(&s, q.mac, from, to, tier).await?;
+    let bucket = chart_bucket(&s, &q.read_by(true), from, to, tier).await?;
     let ap = q.mac.map(|m| m.to_string());
     let of = ap.clone();
     // Kept by the bucket too, as the series are bucketed in the read.
@@ -776,7 +776,7 @@ fn wlan_settings(state: Option<&Value>, essid: &str) -> Value {
 /// traffic, TX retries, multicast share, client signal and a time series.
 pub async fn wlans(State(s): State<AppState>, Query(q): Query<RangeQuery>) -> Result<Json<Value>, ApiError> {
     let (from, to, tier) = window(&q);
-    let bucket = chart_bucket(&s, None, from, to, tier).await?;
+    let bucket = chart_bucket(&s, &q.read_by(false), from, to, tier).await?;
     // The history, summed up per network.
     let per = with_site_vaps(&s, &q, move |vaps| wlan_history(vaps, from, bucket)).await?;
     // Now: per network, the APs and bands broadcasting it (online APs: one gone
