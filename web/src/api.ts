@@ -300,8 +300,8 @@ export interface EventPayloads {
     reason?: "stale" | "ap_offline" | "not_seen" | "ap_forgotten" | null; connected_for?: number | null; last_signal?: number | null; last_seen?: number; essid?: string | null;
     radio?: string | null;
   };
-  /** `joined`: as a connect's. */
-  client_roamed: { from?: RoamEndData; to?: RoamEndData; joined?: number | null };
+  /** `joined`: as a connect's; `from.last_seen` and `from.joined`: when the old AP last listed it, and its association there began (null for one restored at a start). */
+  client_roamed: { from?: RoamEndData & { last_seen?: number; joined?: number | null }; to?: RoamEndData; joined?: number | null };
   client_renamed: { from?: string | null; to?: string | null };
   /** `mgmt_cfg` is missing from comparisons recorded before it was added. */
   dryrun_compared: { error?: string | null; matches?: boolean; system_cfg?: CfgChange; mgmt_cfg?: CfgChange };

@@ -1016,7 +1016,10 @@ impl Engine {
                         Some(connected_event(ts, &c, false))
                     } else if p.ap_mac != c.ap_mac || p.bssid != c.bssid {
                         Some(Event::client_on(ts, EventKind::ClientRoamed, c.ap_mac, c.mac, json!({
-                            "from": { "ap": p.ap_mac, "radio": p.radio, "signal": p.signal, "essid": p.essid },
+                            "from": {
+                                "ap": p.ap_mac, "radio": p.radio, "signal": p.signal, "essid": p.essid, "last_seen": view.last_seen,
+                                "joined": view.assoc_start.and(joined(view.last_seen, p)),
+                            },
                             "to": { "ap": c.ap_mac, "radio": c.radio, "signal": c.signal, "essid": c.essid, "channel": c.channel },
                             "joined": joined(ts, &c),
                         })))
@@ -2777,6 +2780,44 @@ mod tests {
         assert!(roamed.len() > 50 && roamed.iter().all(|d| d["joined"].is_null()), "{roamed:?}");
         assert!(stored(&h, EventKind::ClientConnected).iter().all(|d| d["joined"].is_null()));
         assert_eq!(h.store.read(Db::Config, |c| Ok(crate::connections::listed_roams(c, 0, 300, None)?)).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn after_a_restart_two_aps_listing_a_client_make_no_roam_until_it_moves() {
+        // `ap`'s inform at `ts`, listing the client in an association that began at `joined`.
+        let listing = |ap: &str, bssid: &str, ts: Ts, joined: Ts| {
+            let vap = json!({ "bssid": bssid, "essid": "Home", "radio": "na", "channel": 36, "usage": "user", "sta_table": [{ "mac": C1, "signal": -60, "uptime": ts - joined }] });
+            Input::Inform { ts, payload: json!({ "mac": ap, "uptime": 1000 + ts, "vap_table": [vap] }) }
+        };
+        // On AP1 (associated at -2800) when apctl stopped; it went to AP2 at 400, while apctl was
+        // stopped, and AP1 still lists the old association. Either AP may report first after the start.
+        for ap2_first in [true, false] {
+            let mut h = harness();
+            h.engine.handle(Input::Tick(0));
+            h.engine.handle(listing(AP1, "b1", 0, -2800));
+            let mut h = h.restarted();
+            for t in (1000..1300).step_by(10) {
+                h.engine.handle(Input::Tick(t));
+                let (a1, a2) = (Ts::from(ap2_first), Ts::from(!ap2_first));
+                let (a1, a2) = (listing(AP1, "b1", t + a1, -2800), listing(AP2, "b2", t + a2, 400));
+                for i in if ap2_first { [a2, a1] } else { [a1, a2] } {
+                    h.engine.handle(i);
+                }
+            }
+            // One roam event: AP2's listing moves the view restored on AP1 (AP2 first), or AP1's of this run.
+            let roamed = stored(&h, EventKind::ClientRoamed);
+            assert_eq!(roamed.len(), 1, "{roamed:?}");
+            // Back on AP1 at 1300, in a new association, while AP2 lists the old one on: a roam.
+            for t in (1300..1400).step_by(10) {
+                h.engine.handle(Input::Tick(t));
+                h.engine.handle(listing(AP1, "b1", t, 1300));
+                h.engine.handle(listing(AP2, "b2", t + 1, 400));
+            }
+            flushed(&h.writer);
+            let roams = h.store.read(Db::Config, |c| Ok(crate::connections::listed_roams(c, 0, 1400, None)?)).unwrap();
+            let seen: Vec<_> = roams.iter().map(|r| (r.ts, r.join_ts, r.from.ap.as_str(), r.to.ap.as_str())).collect();
+            assert_eq!(seen, [(1300, 1300, AP2, AP1)], "AP2 first: {ap2_first}");
+        }
     }
 
     #[test]

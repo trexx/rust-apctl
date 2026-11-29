@@ -559,10 +559,13 @@ const LISTINGS: &str = "SELECT ts, kind, device_mac, client_mac, data FROM event
 const CLIENT_LISTINGS: &str = "AND client_mac = ?3";
 
 /// The roams the APs' client listings show from `from` to `to` (optionally one client's),
-/// oldest first: a `client_roamed` to another AP, and a `client_connected` on another AP than
-/// the `client_disconnected` before it whose association began no more than
-/// [`LISTED_WITHIN`] after the client was last listed there; of the same network, where both
-/// ends name one. Each is a success, as the official controller records it, with the band and
+/// oldest first: a `client_roamed` to another AP from a listing of this run (one whose
+/// association's start is known: `from.joined`, which a view restored at a start lacks) whose
+/// new association began within [`LISTED_WITHIN`] of the old listing (`from.last_seen`), and a
+/// `client_connected` on another AP than the `client_disconnected` before it whose association
+/// began no more than [`LISTED_WITHIN`] after the client was last listed there; of the same
+/// network, where both ends name one. So after a start, an AP still listing a client gone to
+/// another while apctl was stopped makes no roam. Each is a success, as the official controller records it, with the band and
 /// signal of either listing; its join is when the new association began. Only events that
 /// carry that time (`joined`, written by versions after 0.19.0) are read: older ones may hold
 /// the ping-pong of two APs listing one client that 0.18 took for roams.
@@ -605,8 +608,9 @@ pub fn listed_roams(c: &rusqlite::Connection, from: Ts, to: Ts, client: Option<&
                 "client_roamed" => {
                     left = None;
                     let (f, t) = (&d["from"], &d["to"]);
-                    if let (Some(joined), Some(from_ap)) = (joined, f["ap"].as_str())
+                    if let (Some(joined), Some(from_ap), Some(_), Some(seen)) = (joined, f["ap"].as_str(), f["joined"].as_i64(), f["last_seen"].as_i64())
                         && from_ap != ap
+                        && (joined - seen).abs() <= LISTED_WITHIN
                         && same_network(&f["essid"], &t["essid"])
                     {
                         out.push(roam(from_ap, &f["radio"], &f["signal"], t, joined));
@@ -1364,10 +1368,11 @@ mod tests {
         let event = |ts: Ts, kind: &str, ap: &str, data: Value| {
             c.execute("INSERT INTO events (ts, kind, device_mac, client_mac, data) VALUES (?1, ?2, ?3, ?4, ?5)", rusqlite::params![ts, kind, ap, me, data.to_string()]).unwrap();
         };
+        // A move to an association that began at `joined`, from one that began 10 minutes before, last listed then.
         let moved = |from: &str, to: &str, essid: &str, joined: Option<Ts>| {
             let mut d = json!({ "from": { "ap": from, "radio": "na", "signal": -74, "essid": "Home" }, "to": { "ap": to, "radio": "ng", "signal": -61, "essid": essid, "channel": 6 } });
             if let Some(j) = joined {
-                d["joined"] = json!(j);
+                (d["joined"], d["from"]["joined"], d["from"]["last_seen"]) = (json!(j), json!(j - 600), json!(j));
             }
             d
         };
@@ -1381,6 +1386,14 @@ mod tests {
         event(4000, "client_roamed", a3, moved(a2, a3, "Guest", Some(3999)));
         event(4500, "client_roamed", a3, moved(a3, a3, "Home", Some(4499)));
         c.execute_batch("UPDATE events SET data = json_set(data, '$.from.ap', '02:00:00:00:00:a3') WHERE ts = 4500").unwrap();
+        // From a view restored at a start (its association unknown), or to an association that began over
+        // 300 s before the old one was last listed (as after a start, the old AP still listing it): no roam.
+        let mut restored = moved(a2, a1, "Home", Some(4598));
+        restored["from"].as_object_mut().unwrap().remove("joined");
+        event(4600, "client_roamed", a1, restored);
+        let mut before = moved(a1, a2, "Home", Some(4300));
+        before["from"]["last_seen"] = json!(4690);
+        event(4700, "client_roamed", a2, before);
         // The reports paired the second move (a leave on a2, the join on a1 3 s after the association began).
         let sql = "INSERT INTO connections (ts, ap_mac, client_mac, vap, essid, radio, event_type, detail) VALUES (?1, ?2, ?3, 'wifi1ap0', 'Home', 'na', ?4, ?5)";
         c.execute(sql, rusqlite::params![1992, a2, me, "sta_roam", json!({ "avg_rssi": -76 }).to_string()]).unwrap();
