@@ -367,7 +367,8 @@ pub(crate) fn client_rises(c: &Connection, tier: usize, from: Ts, to: Ts) -> any
 /// ([`signal_category`]) of its later sample. And each sample in the window with a
 /// satisfaction and a Wi-Fi generation ([`generation`]) is one of its AP, band and generation's:
 /// the official averages its clients' satisfaction per inform so (a roll-up's sample is the
-/// client's average over the bucket, and counts once).
+/// client's average over the bucket, and counts once). A sample without an AP is in neither,
+/// as [`density`] leaves it out.
 pub(crate) fn client_window(c: &Connection, tier: usize, from: Ts, to: Ts) -> anyhow::Result<ClientWindow> {
     const N: usize = STEP_COLS.len();
     /// A sample's time and counters.
@@ -399,7 +400,7 @@ pub(crate) fn client_window(c: &Connection, tier: usize, from: Ts, to: Ts) -> an
             *v = r.get(FIRST + i)?;
         }
         if ts >= from
-            && let (Some(radio), Some(sat), Some(wifi_gen)) = (radio, r.get::<_, Option<f64>>(5)?, r.get_ref(6)?.as_str_or_null()?)
+            && let (Some(ap), Some(radio), Some(sat), Some(wifi_gen)) = (ap_mac, radio, r.get::<_, Option<f64>>(5)?, r.get_ref(6)?.as_str_or_null()?)
             && let Some(g) = generation(wifi_gen, radio)
         {
             let e = out.generations.entry((ap.to_string(), radio.to_string(), g)).or_default();
@@ -462,7 +463,7 @@ pub(crate) fn client_window(c: &Connection, tier: usize, from: Ts, to: Ts) -> an
                 for (sum, step) in on.2.iter_mut().zip(&step) {
                     *sum += step.unwrap_or(0.0);
                 }
-                if let (Some(radio), Some(signal)) = (radio, signal) {
+                if let (Some(ap), Some(radio), Some(signal)) = (ap_mac, radio, signal) {
                     let e = out.signal.entry((ap.to_string(), radio.to_string(), signal_category(signal))).or_default();
                     e.secs += (ts - pt) as f64;
                     if let (Some(retries), Some(attempts)) = (step[4], step[5]) {
@@ -1604,6 +1605,14 @@ mod tests {
         for ts in [1000, 1030] {
             row("old", ts, "b", "na", -45.0, 70.0, "n", [Some(500.0 + ts as f64), None]);
         }
+        // Without an AP: in neither, as the density leaves it out.
+        for ts in [1000, 1030] {
+            c.execute(
+                "INSERT INTO client_stats (mac, ts, ap_mac, radio, signal, satisfaction, wifi_gen, tx_bytes, tx_retries, wifi_tx_attempts) VALUES ('no-ap', ?1, NULL, 'na', -45.0, 80.0, 'ax', 0, ?1 / 10, ?1)",
+                [ts],
+            )
+            .unwrap();
+        }
         let w = client_window(&c, 0, 1000, 2000).unwrap();
         let near = w.signal[&("a".to_string(), "na".to_string(), 50)];
         assert_eq!(near, SignalSums { retries: Retries { retries: 20.0, attempts: 180.0, dropped: 0.0 }, secs: 60.0 });
@@ -1611,6 +1620,7 @@ mod tests {
         assert_eq!(w.signal[&("a".to_string(), "ng".to_string(), 80)].retries.pct(), Some(25.0));
         assert_eq!(w.signal[&("b".to_string(), "na".to_string(), 50)], SignalSums { retries: Retries::default(), secs: 30.0 });
         assert_eq!(w.signal.len(), 4);
+        assert!(w.generations.keys().all(|(ap, ..)| !ap.is_empty()), "{:?}", w.generations.keys());
         let g = &w.generations[&("a".to_string(), "ng".to_string(), "WIFI_4")];
         assert_eq!((g.sum, g.n, g.clients.len()), (150.0, 3, 1));
         // The answer: per band and for all, every category; satisfaction per generation.
