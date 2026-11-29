@@ -45,6 +45,10 @@ These screenshots use mock data from `informdump demo`.
   5514/udp (syslog) and 3478/udp (STUN), and takes over the APs' keys from
   `informdump import`. The configs it pushes name the ports it listens on, so APs
   sending syslog "to this controller" use the `--syslog-listen` port.
+  If its stored settings cannot be read, active mode refuses to start (it would push
+  configs made from none): start apctl without `--active`, restore a backup or import
+  the settings again, then start it with `--active` (a restart policy only repeats the
+  refusal).
 
 ## Run
 
@@ -98,8 +102,9 @@ spec:
           # Not /healthz: a slow or failing writer (a disk full) must not restart apctl and
           # lose its queue; a dead engine or writer thread already exits with status 70.
           livenessProbe: { tcpSocket: { port: http } }
-          # Five minutes to start: a restore chosen in the UI is applied before /healthz answers.
-          startupProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 5, failureThreshold: 60 }
+          # Five minutes to start, also not on /healthz: a restore chosen in the UI is applied at
+          # start, and a writer failing then must not restart apctl either.
+          startupProbe: { tcpSocket: { port: http }, periodSeconds: 5, failureThreshold: 60 }
           volumeMounts:
             - { name: data, mountPath: /data }
             - { name: secret, mountPath: /secret, readOnly: true }
