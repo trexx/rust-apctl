@@ -339,6 +339,7 @@ fn client_rises_sql(suffix: &str) -> String {
 }
 
 /// What each client's counters rose by from `from` to `to`, per AP ([`client_window`]).
+#[cfg(test)]
 pub(crate) fn client_rises(c: &Connection, tier: usize, from: Ts, to: Ts) -> anyhow::Result<ClientRises> {
     Ok(client_window(c, tier, from, to)?.rises)
 }

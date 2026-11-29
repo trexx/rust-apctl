@@ -570,7 +570,9 @@ pub fn listed_roams(c: &rusqlite::Connection, from: Ts, to: Ts, client: Option<&
     let sql = if client.is_some() { format!("{LISTINGS} {CLIENT_LISTINGS} ORDER BY client_mac, ts, id") } else { format!("{LISTINGS} ORDER BY client_mac, ts, id") };
     let mut stmt = c.prepare_cached(&sql)?;
     let since = from - LISTED_WITHIN - crate::engine::CLIENT_GRACE_SECS - crate::active::MAX_INFORM_INTERVAL;
-    let read = |r: &rusqlite::Row| -> rusqlite::Result<(Ts, String, Option<String>, Option<String>, Value)> {
+    /// An event's time, kind, AP, client and data.
+    type Listing = (Ts, String, Option<String>, Option<String>, Value);
+    let read = |r: &rusqlite::Row| -> rusqlite::Result<Listing> {
         let data = r.get_ref(4)?.as_str_or_null()?.and_then(|d| serde_json::from_str(d).ok()).unwrap_or(Value::Null);
         Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, data))
     };
