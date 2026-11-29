@@ -472,8 +472,8 @@ impl Sim {
                     out.push((at + 1, ap, self.notif(ap, json!({ "message_type": "STA_ASSOC_TRACKER", "event_type": "soft failure", "mac": c.mac, "vap": to.name,
                         "ip_assign_type": "roam", "auth_rssi": signal.to_string(), "auth_algo": if fast { "ft" } else { "wpa2" },
                         "assoc_delta": assoc.to_string() }))));
-                    // A new association, whose uptime starts again (as an AP lists it).
-                    self.sessions[ci] = Some(Session { ap, vap: vi, since: at, signal, ..s.clone() });
+                    // A new association, whose uptime and counters start again (as an AP lists it), as a fresh join's do.
+                    self.sessions[ci] = Some(Session { ap, vap: vi, since: at, signal, ..Default::default() });
                 }
                 _ => {}
             }
@@ -1012,6 +1012,41 @@ mod tests {
         let before = tx_bytes.iter().rfind(|(t, _)| *t < down).unwrap().1;
         let after = tx_bytes.iter().find(|(t, _)| *t > boot).unwrap().1;
         assert!(after < before, "counters after the restart: {after}, before: {before}");
+    }
+
+    /// A roam is a new association: on its new AP the client's uptime and counters start
+    /// again, as a fresh join's do.
+    #[test]
+    fn a_roam_starts_the_clients_uptime_and_counters_again() {
+        let now = 1_791_830_666;
+        let mut buf = Vec::new();
+        // The last half hour, in which Sam's phone moves (see `the_capture_never_goes_back_in_time`).
+        stream(now, 0.5, false, &mut buf).unwrap();
+        let keys = wire::keys::KeyStore::from_value(&state().unwrap());
+        let mut pairer = wire::exchange::Pairer::default();
+        // The roams (time, client) and every listing of a client (time, AP, client, uptime, tx_bytes).
+        let (mut roams, mut listed) = (Vec::new(), Vec::new());
+        let end = wire::capture::run_with_udp(&buf[..], &[8080], &[5514], |ev| {
+            if let Some(wire::exchange::InformEvent::Inform { ts, decoded, .. }) = pairer.handle(&keys, ev) {
+                let p = decoded.unwrap().payload;
+                let (ts, ap) = (ts / 1_000_000, p["mac"].as_str().unwrap().to_string());
+                if p["notif_payload"]["event_type"] == "sta_roam" {
+                    roams.push((ts, p["notif_payload"]["mac"].as_str().unwrap().to_string()));
+                }
+                for sta in p["vap_table"].as_array().into_iter().flatten().flat_map(|v| v["sta_table"].as_array().into_iter().flatten()) {
+                    listed.push((ts, ap.clone(), sta["mac"].as_str().unwrap().to_string(), sta["uptime"].as_i64().unwrap(), sta["tx_bytes"].as_i64().unwrap()));
+                }
+            }
+            std::ops::ControlFlow::Continue(())
+        })
+        .unwrap();
+        assert_eq!(end, wire::capture::End::Complete);
+        assert!(!roams.is_empty());
+        for (t, mac) in roams {
+            let before = listed.iter().rfind(|l| l.0 <= t && l.2 == mac).unwrap();
+            let after = listed.iter().find(|l| l.0 > t && l.2 == mac && l.1 != before.1).unwrap();
+            assert!(after.3 < before.3 && after.4 < before.4, "{mac} roamed at {t}: listed {before:?}, then {after:?}");
+        }
     }
 
     #[test]
