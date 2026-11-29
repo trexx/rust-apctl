@@ -224,8 +224,9 @@ pub struct ClientView {
     /// ([`crate::clock::Boot`]): when the listing that set the view was received
     /// (`Engine::boot_of`) less the client's uptime, so a step of the wall clock either way,
     /// or a suspend of the host while the APs' clocks ran on, leaves it comparable with
-    /// another AP's listing; none without an uptime (as a view restored from the database).
-    /// See `left_out`.
+    /// another AP's listing (one set while a capture was replayed is moved onto the live
+    /// feed's clock when it goes live: `Engine::read_clock`); none without an uptime (as a
+    /// view restored from the database). See `left_out`.
     #[serde(skip)]
     pub assoc_start: Option<crate::clock::Boot>,
 }
@@ -1771,8 +1772,9 @@ impl Engine {
     /// at the reading in shadow mode, so a step of the host's clock that a capture on another's
     /// does not show (`Found::Alone`) moves no association start, and a capture ahead of the
     /// host's clock is no wait of 0 for every inform. A capture replayed (no lag) maps onto it
-    /// by the wall clock now: its times keep their spacing, and its last ones meet the live
-    /// feed's. A time ahead of the engine's at the reading is taken as now.
+    /// by the wall clock now: its times keep their spacing, and once it goes live `read_clock`
+    /// moves the starts so set by its lag, so they meet the live feed's. A time ahead of the
+    /// engine's at the reading is taken as now.
     fn boot_of(&self, ts: Ts) -> Option<crate::clock::Boot> {
         let read = self.last_read?;
         let waited = read.wall - self.lag.unwrap_or(0) - ts;
@@ -1802,11 +1804,27 @@ impl Engine {
     /// an input handled late, is no jump, and neither is a step of the host's clock that a
     /// capture on another's never shows: the engine's times are the capture's, which did not
     /// step. While a capture is replayed (the engine has no time of its own) none is acted on.
+    ///
+    /// The clients' association starts set while a capture is replayed are on the wall clock
+    /// (see `boot_of`), early by the capture's lag: when it goes live they are moved by the lag
+    /// it then has, onto the engine's clock the live ones are on, and those set live are moved
+    /// back by the lag when a replay begins.
     fn read_clock(&mut self) {
         use crate::clock::Found;
         let (read, now) = (self.clock)();
+        let lag = now.map(|now| read.wall - now);
+        let by = match (self.lag, lag) {
+            (None, Some(lag)) if self.last_read.is_some() => lag,
+            (Some(lag), None) => -lag,
+            _ => 0,
+        };
+        if by != 0 {
+            let d = std::time::Duration::from_secs(by.unsigned_abs());
+            let mut live = self.live.write().unwrap();
+            live.clients.values_mut().filter_map(|c| c.assoc_start.as_mut()).for_each(|s| *s = if by > 0 { *s + d } else { *s - d });
+        }
         self.last_read = Some(read);
-        self.lag = now.map(|now| read.wall - now);
+        self.lag = lag;
         self.jumped = match (self.jumps.read(read, now, ()), now) {
             (Found::Jump(j, ()), Some(now)) => {
                 self.clock_jumped(now, j);
@@ -3001,6 +3019,66 @@ mod tests {
             feed(&mut h, 100_000 + k + 5, AP2, 1002);
         }
         assert_eq!((events(&mut h), on(&h)), (vec![("client_roamed", Some(C1.into()))], AP1.to_string()));
+    }
+
+    #[test]
+    fn a_capture_on_another_clock_replayed_then_live_keeps_its_association_starts_comparable_with_the_live_feeds() {
+        let mut h = harness();
+        h.live.write().unwrap().state = Some(Arc::new(json!({
+            "usergroup": [{ "_id": "slow", "name": "Slow", "qos_rate_max_down": 2000, "qos_rate_max_up": 500 }],
+            "wlanconf": [{ "name": "Home" }],
+            "clients": [{ "mac": C1, "usergroup_id": "slow" }],
+        })));
+        let clocks = Clocks::on(&mut h.engine, 100_000);
+        // The client as an AP lists it at the capture's time `ts`, associated since `start` by the capture's clock (not listed when None).
+        let feed = |h: &mut Harness, ts: Ts, ap: &str, start: Option<Ts>| {
+            let sta: Vec<Value> = start.into_iter().map(|s| json!({ "mac": C1, "signal": -60, "uptime": ts - s })).collect();
+            let vap = json!({ "bssid": format!("{ap}-b"), "essid": "Home", "radio": "na", "channel": 36, "usage": "user", "sta_table": sta });
+            h.engine.handle(Input::Inform { ts, payload: json!({ "mac": ap, "uptime": ts, "vap_table": [vap] }) });
+        };
+        let mut limits = crate::ratelimit::Limits::default();
+        let mut rate_updates = |h: &Harness| -> Vec<Mac> { crate::ratelimit::due(&h.live.read().unwrap(), &mut limits).into_iter().map(|(ap, _)| ap).collect() };
+        let on = |h: &Harness| h.live.read().unwrap().clients[&C1.parse().unwrap()].sample.ap_mac.to_string();
+        // The capture is on another host's clock, 20 min behind this one's, and its last 800 s are replayed within a
+        // second: the client joined AP2 at 98100 and went to AP1 at 98402; AP2 kept listing the older association.
+        clocks.replay(true);
+        for ts in (98_000..98_800).step_by(10) {
+            feed(&mut h, ts, AP2, (ts >= 98_100).then_some(98_100));
+            feed(&mut h, ts + 5, AP1, (ts + 5 >= 98_402).then_some(98_402));
+        }
+        assert_eq!(events(&mut h), [("ap_seen", None), ("ap_seen", None), ("client_connected", Some(C1.into())), ("client_roamed", Some(C1.into()))]);
+        assert_eq!((on(&h), rate_updates(&h)), (AP1.to_string(), vec![AP1.parse::<Mac>().unwrap()]));
+        // Live, the capture still 1200 s behind: AP2, heard first, lists the older association, AP1 the one the client is in.
+        clocks.replay(false);
+        let live = |h: &mut Harness, ts: Ts, ap: &str, start: Ts| {
+            clocks.set(ts + 1200, (ts - 98_799) as u64);
+            clocks.capture(ts);
+            feed(h, ts, ap, Some(start));
+        };
+        let mut sent = Vec::new();
+        for ts in (98_800..99_000).step_by(10) {
+            live(&mut h, ts, AP2, 98_100);
+            sent.extend(rate_updates(&h));
+            live(&mut h, ts + 5, AP1, 98_402);
+            sent.extend(rate_updates(&h));
+        }
+        assert_eq!((events(&mut h), on(&h), sent), (vec![], AP1.to_string(), vec![]));
+        // Its last seconds are replayed again (AP1 not among them), then it is live: the client goes to AP2 at 99003, a
+        // roam at AP2's first listing, and AP1's listings of the older association that follow change nothing.
+        clocks.replay(true);
+        clocks.set(100_200, 201);
+        feed(&mut h, 98_997, AP2, Some(98_100));
+        clocks.replay(false);
+        live(&mut h, 99_005, AP2, 99_003);
+        assert_eq!((events(&mut h), on(&h), rate_updates(&h)), (vec![("client_roamed", Some(C1.into()))], AP2.to_string(), vec![AP2.parse().unwrap()]));
+        sent = Vec::new();
+        for ts in (99_010..99_100).step_by(10) {
+            live(&mut h, ts, AP1, 98_402);
+            sent.extend(rate_updates(&h));
+            live(&mut h, ts + 5, AP2, 99_003);
+            sent.extend(rate_updates(&h));
+        }
+        assert_eq!((events(&mut h), on(&h), sent), (vec![], AP2.to_string(), vec![]));
     }
 
     #[test]
