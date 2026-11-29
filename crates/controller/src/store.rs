@@ -759,11 +759,12 @@ fn mono_ms() -> u64 {
 }
 
 /// Queued writes past which the writer is too far behind for more syslog: the
-/// engine stores no plain log line the listener received once the backlog has
-/// stayed over it for [`SHED_AFTER`] (see `Engine::datagram`; the lines an AP's
-/// key opened and a capture's are kept), so the queue, which has no bound of its
-/// own, is not filled by the one input any host on the network can send without
-/// limit. Some 30 MB of log rows.
+/// engine stores no plain log line the listener received, nor one the capture
+/// took from an address that is no AP's, once the backlog has stayed over it for
+/// [`SHED_AFTER`] (see `Engine::datagram`; the lines an AP's key opened and a
+/// capture's from an AP's address are kept), so the queue, which has no bound of
+/// its own, is not filled by the one input any host on the network can send
+/// without limit. Some 30 MB of log rows.
 pub const BACKLOG_LIMIT: usize = 100_000;
 
 /// How long the backlog stays over [`BACKLOG_LIMIT`] before [`Writer::behind`]
