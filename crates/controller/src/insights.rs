@@ -373,16 +373,40 @@ pub(crate) fn client_window(c: &Connection, tier: usize, from: Ts, to: Ts) -> an
     const N: usize = STEP_COLS.len();
     /// A sample's time and counters.
     type Sample = (Ts, [Option<f64>; N]);
-    /// A client's latest sample and the AP it was on (its place in `on`); and per AP it was on, its latest sample there and its sums so far.
+    /// A client's sums on one AP and band: its retries and seconds per signal category (in the
+    /// order of [`SIGNAL_CATEGORIES`]), and its satisfaction samples' sum and number per Wi-Fi
+    /// generation (of [`GENERATIONS`]).
+    struct Band {
+        radio: String,
+        signal: [SignalSums; SIGNAL_CATEGORIES.len()],
+        generations: [(f64, usize); GENERATIONS.len()],
+    }
+    /// A client on one AP: its latest sample there, its sums so far, and its [`Band`]s.
+    struct On {
+        ap: String,
+        last: Option<Sample>,
+        sums: [f64; 4],
+        bands: Vec<Band>,
+    }
+    impl On {
+        /// Its sums on `radio`: a string is made only for a band new to it.
+        fn band(&mut self, radio: &str) -> &mut Band {
+            let i = self.bands.iter().position(|b| b.radio == radio).unwrap_or_else(|| {
+                self.bands.push(Band { radio: radio.to_string(), signal: Default::default(), generations: Default::default() });
+                self.bands.len() - 1
+            });
+            &mut self.bands[i]
+        }
+    }
+    /// A client's latest sample and the AP it was on (its place in `on`); and each AP it was on.
     #[derive(Default)]
     struct Client {
         last: Option<Sample>,
         last_on: Option<usize>,
-        on: Vec<(String, Option<Sample>, [f64; 4])>,
+        on: Vec<On>,
     }
     let per_ap_until = store::totals_since(c, &store::CLIENT, tier)?;
     let mut clients: HashMap<String, Client> = HashMap::new();
-    let mut out = ClientWindow::default();
     let mut stmt = c.prepare_cached(&client_rises_sql(TIERS[tier].suffix))?;
     // The statements for a client's earlier sample, on the same AP and on any, and for its AP; and where `STEP_COLS` are among its counters.
     let (mut before, mut any_before, mut last_of) = (None, None, None);
@@ -399,26 +423,23 @@ pub(crate) fn client_window(c: &Connection, tier: usize, from: Ts, to: Ts) -> an
         for (i, v) in now.iter_mut().enumerate() {
             *v = r.get(FIRST + i)?;
         }
-        if ts >= from
-            && let (Some(ap), Some(radio), Some(sat), Some(wifi_gen)) = (ap_mac, radio, r.get::<_, Option<f64>>(5)?, r.get_ref(6)?.as_str_or_null()?)
-            && let Some(g) = generation(wifi_gen, radio)
-        {
-            let e = out.generations.entry((ap.to_string(), radio.to_string(), g)).or_default();
-            (e.sum, e.n) = (e.sum + sat, e.n + 1);
-            if !e.clients.contains(mac) {
-                e.clients.insert(mac.to_string());
-            }
-        }
-        // Strings are made only for a new client, or an AP new to it.
+        // Strings are made only for a new client, an AP new to it, or a band new to it there ([`On::band`]); the window's keys at the end, once per client.
         if !clients.contains_key(mac) {
             clients.insert(mac.to_string(), Client::default());
         }
         let cl = clients.get_mut(mac).expect("just added");
-        let i = cl.on.iter().position(|(a, ..)| a == ap).unwrap_or_else(|| {
-            cl.on.push((ap.to_string(), None, [0.0; 4]));
+        let i = cl.on.iter().position(|o| o.ap == ap).unwrap_or_else(|| {
+            cl.on.push(On { ap: ap.to_string(), last: None, sums: [0.0; 4], bands: Vec::new() });
             cl.on.len() - 1
         });
         let on = &mut cl.on[i];
+        if ts >= from
+            && let (Some(_), Some(radio), Some(sat), Some(wifi_gen)) = (ap_mac, radio, r.get::<_, Option<f64>>(5)?, r.get_ref(6)?.as_str_or_null()?)
+            && let Some(g) = generation(wifi_gen, radio)
+        {
+            let e = &mut on.band(radio).generations[GENERATIONS.iter().position(|k| *k == g).expect("a generation")];
+            *e = (e.0 + sat, e.1 + 1);
+        }
         let per_ap = ts < per_ap_until;
         let sample = |r: &rusqlite::Row| {
             let mut then = [None; N];
@@ -428,13 +449,13 @@ pub(crate) fn client_window(c: &Connection, tier: usize, from: Ts, to: Ts) -> an
             Ok((r.get::<_, Ts>(0)?, then))
         };
         let table = || format!("{}{}", store::CLIENT.name, TIERS[tier].suffix);
-        if per_ap && on.1.is_none() && ts >= from {
+        if per_ap && on.last.is_none() && ts >= from {
             let stmt = match &mut before {
                 Some(stmt) => stmt,
                 None => before.insert(c.prepare_cached(&store::CLIENT.before_sql(&table()))?),
             };
             // A sample without an AP steps from one without (bound as NULL, which `IS` matches).
-            on.1 = rusqlite::OptionalExtension::optional(stmt.query_row(rusqlite::params![ts, mac, ap_mac], sample))?;
+            on.last = rusqlite::OptionalExtension::optional(stmt.query_row(rusqlite::params![ts, mac, ap_mac], sample))?;
         } else if !per_ap && cl.last.is_none() && ts >= from {
             let stmt = match &mut any_before {
                 Some(stmt) => stmt,
@@ -442,7 +463,7 @@ pub(crate) fn client_window(c: &Connection, tier: usize, from: Ts, to: Ts) -> an
             };
             cl.last = rusqlite::OptionalExtension::optional(stmt.query_row(rusqlite::params![ts, mac], sample))?;
         }
-        let before = if per_ap { on.1 } else { cl.last };
+        let before = if per_ap { on.last } else { cl.last };
         if let Some((pt, prev)) = before.filter(|(pt, _)| ts >= from && interval(*pt, ts).is_some()) {
             // On the raw tier, of another AP since: as the client's sample before this one was (read, or else looked up).
             let moved = || -> anyhow::Result<bool> {
@@ -460,11 +481,11 @@ pub(crate) fn client_window(c: &Connection, tier: usize, from: Ts, to: Ts) -> an
             };
             if tier != 0 || store::same_association(pt, ts, moved)? {
                 let step: Vec<Option<f64>> = prev.iter().zip(now).map(|(p, v)| p.zip(v).map(|(p, v)| increase(p, v))).collect();
-                for (sum, step) in on.2.iter_mut().zip(&step) {
+                for (sum, step) in on.sums.iter_mut().zip(&step) {
                     *sum += step.unwrap_or(0.0);
                 }
-                if let (Some(ap), Some(radio), Some(signal)) = (ap_mac, radio, signal) {
-                    let e = out.signal.entry((ap.to_string(), radio.to_string(), signal_category(signal))).or_default();
+                if let (Some(_), Some(radio), Some(signal)) = (ap_mac, radio, signal) {
+                    let e = &mut on.band(radio).signal[SIGNAL_CATEGORIES.iter().position(|c| *c == signal_category(signal)).expect("a category")];
                     e.secs += (ts - pt) as f64;
                     if let (Some(retries), Some(attempts)) = (step[4], step[5]) {
                         e.retries += Retries { retries, attempts, dropped: step[6].unwrap_or(0.0) };
@@ -472,11 +493,31 @@ pub(crate) fn client_window(c: &Connection, tier: usize, from: Ts, to: Ts) -> an
                 }
             }
         }
-        on.1 = Some((ts, now));
+        on.last = Some((ts, now));
         cl.last = Some((ts, now));
         cl.last_on = Some(i);
     }
-    out.rises = clients.into_iter().map(|(mac, cl)| (mac, cl.on.into_iter().map(|(ap, _, sums)| (ap, sums)).collect())).collect();
+    // Each client's sums go into the window's once, under its AP and band.
+    let mut out = ClientWindow::default();
+    for (mac, cl) in clients {
+        let mut rises = Vec::with_capacity(cl.on.len());
+        for On { ap, sums, bands, .. } in cl.on {
+            for b in bands {
+                for (cat, e) in SIGNAL_CATEGORIES.iter().zip(b.signal).filter(|(_, e)| *e != SignalSums::default()) {
+                    let o = out.signal.entry((ap.clone(), b.radio.clone(), *cat)).or_default();
+                    o.retries += e.retries;
+                    o.secs += e.secs;
+                }
+                for (g, (sum, n)) in GENERATIONS.iter().zip(b.generations).filter(|(_, (_, n))| *n > 0) {
+                    let o = out.generations.entry((ap.clone(), b.radio.clone(), g)).or_default();
+                    (o.sum, o.n) = (o.sum + sum, o.n + n);
+                    o.clients.insert(mac.clone());
+                }
+            }
+            rises.push((ap, sums));
+        }
+        out.rises.insert(mac, rises);
+    }
     Ok(out)
 }
 
