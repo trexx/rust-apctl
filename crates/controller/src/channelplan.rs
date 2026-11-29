@@ -73,8 +73,11 @@ fn weight(signal: f64) -> f64 {
 }
 
 /// Candidate blocks. `available` is the AP's own list of channel blocks for its
-/// country and width (from its `spectrum_table`); without it a generic list is used.
-fn candidates(radio: &str, width: i64, dfs: bool, available: Option<&[i64]>) -> Vec<Block> {
+/// country and width (from its `spectrum_table`); without it a generic list is used,
+/// which at 160 MHz has 149-177 only where `legal` (the primary channels the country
+/// allows the AP, if known) has its UNII-4 part, 165-177, as Europe has not. That can
+/// leave none (no DFS, no spectrum table): the plan then leaves the AP where it is.
+fn candidates(radio: &str, width: i64, dfs: bool, available: Option<&[i64]>, legal: Option<&[i64]>) -> Vec<Block> {
     if radio == "ng" {
         return [1, 6, 11]
             .into_iter()
@@ -87,10 +90,16 @@ fn candidates(radio: &str, width: i64, dfs: bool, available: Option<&[i64]>) -> 
     if let Some(a) = available.filter(|a| !a.is_empty()) {
         return a.iter().map(|c| block(radio, *c, width)).filter(dfs_ok).collect();
     }
-    let mut chans: Vec<i64> = vec![36, 40, 44, 48, 149, 153, 157, 161];
-    if dfs {
-        chans.extend([52, 56, 60, 64, 100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140]);
-    }
+    let chans: Vec<i64> = if width >= 160 {
+        let unii4 = legal.is_some_and(|l| [165, 169, 173, 177].iter().all(|c| l.contains(c)));
+        [36, 100].into_iter().chain(unii4.then_some(149)).collect()
+    } else {
+        let mut chans = vec![36, 40, 44, 48, 149, 153, 157, 161];
+        if dfs {
+            chans.extend([52, 56, 60, 64, 100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140]);
+        }
+        chans
+    };
     // One candidate per aligned block (its first channel as primary).
     let mut out: Vec<Block> = Vec::new();
     for c in chans {
@@ -337,7 +346,7 @@ fn plan_channels(
         .map(|ap| {
             let mut c = match &allowed {
                 Some(a) => allowed_blocks(&radio, ap.width, a),
-                None => candidates(&radio, ap.width, dfs, ap.available.as_deref()),
+                None => candidates(&radio, ap.width, dfs, ap.available.as_deref(), ap.legal.as_deref()),
             };
             c.retain(|b| ap.available.as_ref().is_none_or(|a| a.contains(&b.primary)) && ap.legal.as_ref().is_none_or(|l| l.contains(&b.primary)));
             c
@@ -481,17 +490,21 @@ mod tests {
         let one = block("ng", 1, 20);
         assert!(overlap(&one, 2427.0 - 10.0, 2427.0 + 10.0), "channel 4 overlaps 1");
         assert!(!overlap(&one, 2437.0 - 10.0, 2437.0 + 10.0), "channel 6 does not");
-        assert_eq!(candidates("na", 80, false, None).len(), 2, "generic: 36-48 and 149-161 without DFS");
-        assert_eq!(candidates("na", 80, true, None).len(), 6);
-        assert_eq!(candidates("ng", 20, false, None).iter().map(|b| b.primary).collect::<Vec<_>>(), vec![1, 6, 11]);
+        assert_eq!(candidates("na", 80, false, None, None).len(), 2, "generic: 36-48 and 149-161 without DFS");
+        assert_eq!(candidates("na", 80, true, None, None).len(), 6);
+        assert_eq!(candidates("ng", 20, false, None, None).iter().map(|b| b.primary).collect::<Vec<_>>(), vec![1, 6, 11]);
         // What a U6-Mesh in Germany lists at 80 MHz: 36, 52, 100, 116.
         let eu = [36, 52, 100, 116];
-        assert_eq!(candidates("na", 80, false, Some(&eu)).iter().map(|b| b.primary).collect::<Vec<_>>(), vec![36]);
-        assert_eq!(candidates("na", 80, true, Some(&eu)).len(), 4);
+        assert_eq!(candidates("na", 80, false, Some(&eu), None).iter().map(|b| b.primary).collect::<Vec<_>>(), vec![36]);
+        assert_eq!(candidates("na", 80, true, Some(&eu), None).len(), 4);
         // At 160 MHz without DFS, no block with a DFS part: 36-64 holds 52-64, and the generic 36 too.
-        assert!(candidates("na", 160, false, Some(&[36, 100])).is_empty());
-        assert_eq!(candidates("na", 160, true, Some(&[36, 100])).len(), 2);
-        assert!(!candidates("na", 160, false, None).iter().any(|b| b.primary == 36));
+        assert!(candidates("na", 160, false, Some(&[36, 100]), None).is_empty());
+        assert_eq!(candidates("na", 160, true, Some(&[36, 100]), None).len(), 2);
+        // The generic 160 MHz blocks are 36-64 and 100-128, and 149-177 only where 165-177 (UNII-4) are known legal.
+        let primaries = |dfs: bool, legal: Option<&[i64]>| candidates("na", 160, dfs, None, legal).iter().map(|b| b.primary).collect::<Vec<_>>();
+        let (eu160, unii4) = (crate::settings::legal_channels(276, "na", 160, false).unwrap(), (36..=144).step_by(4).chain((149..=177).step_by(4)).collect::<Vec<i64>>());
+        assert_eq!((primaries(false, None), primaries(false, Some(&eu160)), primaries(true, None), primaries(true, Some(&eu160))), (vec![], vec![], vec![36, 100], vec![36, 100]));
+        assert_eq!((primaries(false, Some(&unii4)), primaries(true, Some(&unii4))), (vec![149], vec![36, 100, 149]));
         // Allowed lists (Channel AI): a wide block needs every 20 MHz part allowed.
         let low = [36, 40, 44, 48];
         assert_eq!(allowed_blocks("na", 40, &low).iter().map(|b| b.primary).collect::<Vec<_>>(), vec![36, 44]);
@@ -611,6 +624,17 @@ mod tests {
         let spectrum: Vec<SpectrumRow> = (1..=13).map(|c| ("a".to_string(), c, Some(20), Some(-80.0), Some(10.0))).collect();
         let plan = plan_channels("ng".into(), false, None, HashSet::new(), vec![ng_ap("a", 6, 3)], HashMap::new(), vec![], spectrum);
         assert!(!accepted(&plan) && !plan.plan[0].change, "{plan:?}");
+    }
+
+    #[test]
+    fn at_160_mhz_without_dfs_nor_a_spectrum_table_an_ap_is_left_where_it_is() {
+        // Two APs on 36-64 hear each other there. Europe's channels known, or no rules known: there is no 160 MHz
+        // block without DFS that Europe has, so neither is moved (149-177 holds 165-177, which it has not).
+        for legal in [crate::settings::legal_channels(276, "na", 160, false), None] {
+            let ap = |mac: &str| PlanAp { mac: mac.into(), name: None, current: block("na", 36, 160), width: 160, clients: 1, available: None, legal: legal.clone() };
+            let plan = plan_channels("na".into(), false, None, HashSet::new(), vec![ap("a"), ap("b")], HashMap::new(), vec![], vec![]);
+            assert!(!accepted(&plan) && plan.plan.iter().all(|p| p.suggested_channel == 36 && !p.not_allowed), "{legal:?}: {plan:?}");
+        }
     }
 
     #[test]
