@@ -23,7 +23,7 @@ test("a radio's client limit is not sent while its switch is off (11#3)", async 
   expect(patch).toEqual({ name: "Living Room 2" });
 });
 
-test("an AP apctl doesn't manage says so, with no actions (10#4)", async ({
+test("an AP apctl has no record of says so, with no actions (10#4)", async ({
   page,
   problems,
 }) => {
@@ -31,7 +31,7 @@ test("an AP apctl doesn't manage says so, with no actions (10#4)", async ({
   await page.goto(`/devices/${demo.unknownAp}`);
   await expect(
     page.getByText(
-      "apctl doesn't manage this AP: it was forgotten, or never adopted.",
+      "apctl has no record of this AP (the capture has not shown it yet).",
     ),
   ).toBeVisible();
   await expect(

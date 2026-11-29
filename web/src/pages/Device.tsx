@@ -2,6 +2,7 @@ import { Suspense } from "react";
 import { Link, Navigate, useLocation, useParams } from "react-router";
 import {
   HttpError,
+  useActive,
   useCanEdit,
   useClientNames,
   useDevice,
@@ -76,9 +77,11 @@ function DevicePage({ mac }: { mac: string }) {
   const now = useNow();
   // Read-only users get neither the editor's code nor the AP's settings.
   const canEdit = useCanEdit();
+  const active = useActive();
 
-  // A 404 is definite (forgotten, or never managed): the page it had shown
-  // is no longer the AP's, whatever was fetched before.
+  // A 404 is definite (apctl holds nothing for this MAC): the page it had
+  // shown is no longer the AP's, whatever was fetched before. The likely
+  // reason depends on the mode, once /api/status has answered.
   if (detail.error instanceof HttpError && detail.error.status === 404)
     return (
       <div className="page">
@@ -86,8 +89,13 @@ function DevicePage({ mac }: { mac: string }) {
           <h1>{mac}</h1>
         </div>
         <div className="banner">
-          apctl doesn't manage this AP: it was forgotten, or never adopted.{" "}
-          <Link to="/">Back to the overview</Link>
+          apctl has no record of this AP
+          {active === true
+            ? " (it was forgotten, or has not informed since it was adopted)"
+            : active === false
+              ? " (the capture has not shown it yet)"
+              : ""}
+          . <Link to="/">Back to the overview</Link>
         </div>
       </div>
     );
