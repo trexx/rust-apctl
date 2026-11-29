@@ -1776,14 +1776,14 @@ impl Engine {
     /// moved by the jump, as `clock_jumped` moved what was set before it, so it is not judged
     /// against the moved times by the clock as it was. It is told on the wall clock (see
     /// [`crate::clock::Jump::queued_before`]): a time read on the engine's clock with the
-    /// capture's lag added, one read on the wall clock as it is; while a capture is replayed
-    /// none is moved. With it, how long the host was suspended since the input was read: the
-    /// jump's sleep for one moved, else zero.
+    /// capture's lag added, by the jump as the engine's time made it (`Jump::on_engine`), one
+    /// read on the wall clock as it is; while a capture is replayed none is moved. With it, how
+    /// long the host was suspended since the input was read: the jump's sleep for one moved,
+    /// else zero.
     fn on_clock(&self, ts: Ts, on: TimeOn) -> (Ts, std::time::Duration) {
-        match (self.jumped, self.lag, self.last_read) {
-            (Some(j), Some(lag), Some(read)) if j.queued_before(if on == TimeOn::Engine { ts.saturating_add(lag) } else { ts }, read.wall) => (ts + j.by, j.slept),
-            _ => (ts, std::time::Duration::ZERO),
-        }
+        let (Some(j), Some(lag), Some(read)) = (self.jumped, self.lag, self.last_read) else { return (ts, std::time::Duration::ZERO) };
+        let (j, t) = if on == TimeOn::Engine { (j.on_engine(), ts.saturating_add(lag)) } else { (j, ts) };
+        if j.queued_before(t, read.wall) { (ts + j.by, j.slept) } else { (ts, std::time::Duration::ZERO) }
     }
 
     /// Reads the clocks before an input is handled: a jump of the wall clock either way
