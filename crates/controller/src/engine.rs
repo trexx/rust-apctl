@@ -3513,6 +3513,62 @@ mod tests {
     }
 
     #[test]
+    fn in_shadow_mode_a_step_ahead_of_the_hosts_clock_that_a_capture_on_it_shows_is_handled_once_and_no_replay() {
+        use crate::clock::Reading;
+        use std::time::Duration;
+        const AHEAD: Ts = 600;
+        const C2: &str = "02:00:00:00:01:02";
+        let (ap1, ap2) = (AP1.parse::<Mac>().unwrap(), AP2.parse::<Mac>().unwrap());
+        // The shadow clock, fed as the capture reader feeds it, on a sidecar's capture: on the host's clock, 2 s
+        // behind it. The engine reads the wall clock as the test sets it and the monotonic one `mono` seconds into
+        // the run, both an hour ahead of the real ones, so the shadow clock does not run on: its time is the latest
+        // inform's.
+        let (clock, mut feed) = (Arc::new(crate::shadow::Clock::default()), crate::shadow::Feed::default());
+        let mut h = harness();
+        let (start, base) = (crate::clock::now_ts(), std::time::Instant::now() + Duration::from_secs(3600));
+        let reading = move |wall: Ts, mono: u64| Reading::awake(wall, base + Duration::from_secs(mono));
+        let read = Arc::new(std::sync::Mutex::new(reading(start, 0)));
+        {
+            let (read, clock) = (read.clone(), clock.clone());
+            h.engine.clock = Box::new(move || (*read.lock().unwrap(), clock.now()));
+        }
+        // The host's clock is set ten minutes ahead at 101. AP1 informs at every 10 s with C1, AP2 5 s after it with
+        // C2, a replay's ticks following an inform; the wall clock's ticks come at 3 past every 5 s, at the shadow
+        // clock's time, as the ticks in main do (none while a replay ticks in its own).
+        let mut seen = Vec::new();
+        for mono in 0..=400u64 {
+            let wall = start + mono as Ts + if mono > 100 { AHEAD } else { 0 };
+            *read.lock().unwrap() = reading(wall, mono);
+            if mono % 5 == 0 {
+                let ts = wall - 2;
+                let (ap, c, b) = if mono % 10 == 0 { (AP1, C1, "b1") } else { (AP2, C2, "b2") };
+                let tick = feed.inform(&clock, ts, reading(wall, mono).boot);
+                h.engine.handle(Input::Inform { ts, payload: inform(ap, 1000 + mono as i64, &[(c, b)]) });
+                if let Some(now) = tick {
+                    h.engine.handle(Input::Tick(now));
+                }
+            } else if mono % 5 == 3
+                && let Some(now) = clock.now()
+            {
+                h.engine.handle(Input::Tick(now));
+            }
+            if mono == 105 {
+                // AP2's inform, the capture's first after the step, shows it: handled at once, the APs' last reported
+                // uptimes moved with it.
+                assert_eq!(h.engine.resumed, start + 105 + AHEAD - 2);
+                assert_eq!(h.engine.uptimes[&ap1], (1100, start + 98 + AHEAD));
+            }
+            seen.extend(events(&mut h).into_iter().map(|(kind, _)| (mono, kind)));
+        }
+        // Nothing went offline, restarted or was written off, and the capture was never taken for a replay.
+        assert_eq!(seen, [(0, "ap_seen"), (0, "client_connected"), (5, "ap_seen"), (5, "client_connected")]);
+        assert_eq!(h.live.read().unwrap().adoption.jumps_handled.count, 1);
+        assert_eq!(clock.since_replay(), None);
+        let live = h.live.read().unwrap();
+        assert!(live.devices[&ap1].online && live.devices[&ap2].online && live.connected.len() == 2);
+    }
+
+    #[test]
     fn in_shadow_mode_a_live_capture_on_another_clock_that_is_restarted_keeps_the_engines_time() {
         use std::time::Duration;
         // The shadow clock as the capture reader keeps it, on a capture taken on another host, five minutes behind the
