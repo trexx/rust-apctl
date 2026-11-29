@@ -299,6 +299,26 @@ function ConfirmRestore({
   );
 }
 
+/**
+ * The schedule's next refetch of the list, at `now` (ms): the delay and the
+ * run (s) it then waits for, or null for none. `waited` is the run waited for
+ * so far, and `newestAuto` the newest automatic backup listed (0 for none); a
+ * manual one does not end the wait.
+ */
+function scheduleRefetch(
+  now: number,
+  waited: number | null,
+  nextRun: number | null,
+  newestAuto: number,
+): { wait: number; due: number } | null {
+  const late = waited !== null && now >= waited * 1000;
+  if (late && now < waited * 1000 + 30 * 60_000 && newestAuto < waited)
+    return { wait: 60_000, due: waited };
+  if (nextRun !== null && !(late && nextRun <= waited))
+    return { wait: nextRun * 1000 + 90_000 - now, due: nextRun };
+  return null;
+}
+
 export function BackupSection() {
   const b = useBackups();
   const readOnly = !useCanEdit();
@@ -323,29 +343,26 @@ export function BackupSection() {
   // The schedule (checked every minute) changes the list on its own: it is
   // refetched 90 s after the next run is due, and at most every minute (a
   // browser clock ahead of apctl's would see that time as past). While no
-  // backup from that run is listed (it may still be running, or the fetch
-  // failed), it is refetched every minute for up to 30 minutes after it was due.
+  // automatic backup from that run is listed (it may still be running, or the
+  // fetch failed), it is refetched every minute for up to 30 minutes after it
+  // was due.
   const qc = useQueryClient();
   const due = useRef<number | null>(null);
   const nextRun = b.data?.next_run ?? null;
-  const newest = b.data?.backups.reduce((m, x) => Math.max(m, x.created), 0);
+  const newestAuto = (b.data?.backups ?? []).reduce(
+    (m, x) => (x.kind === "auto" ? Math.max(m, x.created) : m),
+    0,
+  );
   useEffect(() => {
-    const now = Date.now();
-    const waited = due.current;
-    const late = waited !== null && now >= waited * 1000;
-    let wait: number;
-    if (late && now < waited * 1000 + 30 * 60_000 && (newest ?? 0) < waited)
-      wait = 60_000;
-    else if (nextRun !== null && !(late && nextRun <= waited)) {
-      due.current = nextRun;
-      wait = nextRun * 1000 + 90_000 - now;
-    } else return;
+    const next = scheduleRefetch(Date.now(), due.current, nextRun, newestAuto);
+    if (!next) return;
+    due.current = next.due;
     const t = window.setTimeout(
       () => void qc.invalidateQueries({ queryKey: keys.backups() }),
-      Math.min(Math.max(wait, 60_000), 2 ** 31 - 1),
+      Math.min(Math.max(next.wait, 60_000), 2 ** 31 - 1),
     );
     return () => window.clearTimeout(t);
-  }, [nextRun, newest, b.dataUpdatedAt, b.errorUpdatedAt, qc]);
+  }, [nextRun, newestAuto, b.dataUpdatedAt, b.errorUpdatedAt, qc]);
 
   // apctl's API is down while it restarts, so these come before the fetch error.
   if (restarting && gaveUp)
