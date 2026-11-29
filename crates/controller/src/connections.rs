@@ -19,6 +19,13 @@
 //!   band, then the nearest in time, each join paired once. It succeeded if the
 //!   AP called it a roam or the client was back within a second; 802.11r ("ft")
 //!   and the AP's roaming triggers (minimum RSSI, roaming assistant) are recorded.
+//! - A roam is also what the APs' client listings show: a client listed by another AP of
+//!   the same network in a newer association, while it was listed by the old one or no
+//!   more than [`LISTED_WITHIN`] after it last was (the live view's `client_roamed`, or
+//!   its `client_disconnected` and then `client_connected`). The official controller
+//!   records such a move as a successful roam when its reports paired none within 15 s;
+//!   so does apctl ([`listed_roams`]), when none of the reports' roams of the client to
+//!   that AP joined within [`SAME_ROAM`] of the association.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -536,6 +543,107 @@ pub fn roams(events: &[ConnEvent]) -> Vec<Roam> {
     out
 }
 
+/// How long after a client was last listed by one AP a newer association with another AP
+/// of the same network is still a roam: the official controller forgets a client no AP
+/// lists after three times (its longest inform interval, 90 s, and 10 s), checked every minute.
+pub const LISTED_WITHIN: Ts = 300;
+
+/// How far apart (s) the association of a roam the listings show and the join of one the
+/// reports paired may be for the two to be one roam: the 15 s for which the official
+/// controller waits for its reports to confirm a move it saw in the listings.
+pub const SAME_ROAM: Ts = 15;
+
+/// The live view's client events a roam is read from ([`listed_roams`]): oldest first, from
+/// `?1` to `?2`, of one client (`?3`) with [`CLIENT_LISTINGS`].
+const LISTINGS: &str = "SELECT ts, kind, device_mac, client_mac, data FROM events WHERE kind IN ('client_roamed', 'client_connected', 'client_disconnected') AND ts >= ?1 AND ts <= ?2";
+const CLIENT_LISTINGS: &str = "AND client_mac = ?3";
+
+/// The roams the APs' client listings show from `from` to `to` (optionally one client's),
+/// oldest first: a `client_roamed` to another AP, and a `client_connected` on another AP than
+/// the `client_disconnected` before it whose association began no more than
+/// [`LISTED_WITHIN`] after the client was last listed there; of the same network, where both
+/// ends name one. Each is a success, as the official controller records it, with the band and
+/// signal of either listing; its join is when the new association began. Only events that
+/// carry that time (`joined`, written by versions after 0.19.0) are read: older ones may hold
+/// the ping-pong of two APs listing one client that 0.18 took for roams.
+pub fn listed_roams(c: &rusqlite::Connection, from: Ts, to: Ts, client: Option<&str>) -> rusqlite::Result<Vec<Roam>> {
+    let sql = if client.is_some() { format!("{LISTINGS} {CLIENT_LISTINGS} ORDER BY client_mac, ts, id") } else { format!("{LISTINGS} ORDER BY client_mac, ts, id") };
+    let mut stmt = c.prepare_cached(&sql)?;
+    let since = from - LISTED_WITHIN - crate::engine::CLIENT_GRACE_SECS - crate::active::MAX_INFORM_INTERVAL;
+    /// An event's time, kind, AP, client and data.
+    type Listing = (Ts, String, Option<String>, Option<String>, Value);
+    let read = |r: &rusqlite::Row| -> rusqlite::Result<Listing> {
+        let data = r.get_ref(4)?.as_str_or_null()?.and_then(|d| serde_json::from_str(d).ok()).unwrap_or(Value::Null);
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, data))
+    };
+    let rows: Vec<_> = match client {
+        Some(m) => stmt.query_map(rusqlite::params![since, to, m], read)?.collect::<rusqlite::Result<_>>()?,
+        None => stmt.query_map(rusqlite::params![since, to], read)?.collect::<rusqlite::Result<_>>()?,
+    };
+    let same_network = |a: &Value, b: &Value| a.as_str().is_none() || b.as_str().is_none() || a == b;
+    let mut out = Vec::new();
+    for rows in rows.chunk_by(|a, b| a.3 == b.3) {
+        let Some(client) = rows[0].3.as_deref() else { continue };
+        // Where the client was last listed before it was let go: AP, band, signal, network, and when.
+        let mut left: Option<(&str, &Value, &Value, &Value, Ts)> = None;
+        for (ts, kind, ap, _, d) in rows {
+            let Some(ap) = ap.as_deref() else { continue };
+            let joined = d["joined"].as_i64();
+            let roam = |from_ap: &str, from_radio: &Value, from_signal: &Value, to: &Value, joined: Ts| Roam {
+                ts: *ts,
+                join_ts: joined,
+                client: client.to_string(),
+                from: RoamFrom { ap: from_ap.to_string(), radio: from_radio.as_str().map(str::to_string), rssi: from_signal.as_f64() },
+                to: RoamEnd {
+                    ap: ap.to_string(), essid: to["essid"].as_str().map(str::to_string), radio: to["radio"].as_str().map(str::to_string), channel: to["channel"].as_i64(), bw: None,
+                    rssi: to["signal"].as_f64(),
+                },
+                success: true, gap_s: None, fast: false, min_rssi: false, assistant: false,
+            };
+            match kind.as_str() {
+                "client_disconnected" => left = d["last_seen"].as_i64().map(|seen| (ap, &d["radio"], &d["last_signal"], &d["essid"], seen)),
+                "client_roamed" => {
+                    left = None;
+                    let (f, t) = (&d["from"], &d["to"]);
+                    if let (Some(joined), Some(from_ap)) = (joined, f["ap"].as_str())
+                        && from_ap != ap
+                        && same_network(&f["essid"], &t["essid"])
+                    {
+                        out.push(roam(from_ap, &f["radio"], &f["signal"], t, joined));
+                    }
+                }
+                _ => {
+                    if let (Some(joined), Some((from_ap, radio, signal, essid, seen))) = (joined, left.take())
+                        && from_ap != ap
+                        && joined - seen <= LISTED_WITHIN
+                        && same_network(essid, &d["essid"])
+                    {
+                        out.push(roam(from_ap, radio, signal, d, joined));
+                    }
+                }
+            }
+        }
+    }
+    out.retain(|r| r.ts >= from);
+    Ok(out)
+}
+
+/// The roams of a window (optionally one client's), oldest first: those the reports pair
+/// ([`roams`]), and those the listings show ([`listed_roams`]) that none of them is
+/// (no roam of the client to that AP joined within [`SAME_ROAM`] of the association).
+fn all_roams(c: &rusqlite::Connection, from: Ts, to: Ts, client: Option<&str>) -> rusqlite::Result<Vec<Roam>> {
+    let mut out = roams(&roam_rows(c, from, to, client)?);
+    let listed = listed_roams(c, from, to, client)?;
+    let reported = out.len();
+    for l in listed {
+        if !out[..reported].iter().any(|r| r.client == l.client && r.to.ap == l.to.ap && (r.join_ts - l.join_ts).abs() <= SAME_ROAM) {
+            out.push(l);
+        }
+    }
+    out.sort_by_key(|r| r.ts);
+    Ok(out)
+}
+
 /// Roams per pair of APs (either direction), with per-direction counts. In
 /// alphabetical order, as `json!` writes keys.
 #[derive(Debug, Serialize)]
@@ -709,8 +817,9 @@ fn roam_rows(c: &rusqlite::Connection, from: Ts, to: Ts, client: Option<&str>) -
 /// first, a growing batch at a time, until the list is full or the window is
 /// read: of a batch, only what lies more than [`FIXUP_WITHIN`] after its oldest
 /// row counts, as a fixup can still merge into a failure that long before it.
-/// Roams come from the reports around the window's leaves only: a window
-/// rarely holds `limit` of them, and the reports in between need not be read.
+/// Roams come from the reports around the window's leaves and from the client
+/// listings' events ([`all_roams`]): a window rarely holds `limit` of them, and the
+/// reports in between need not be read.
 fn newest(c: &rusqlite::Connection, from: Ts, to: Ts, client: Option<&str>, limit: usize, failed: bool, with_roams: bool) -> rusqlite::Result<(Vec<Attempt>, Vec<Roam>)> {
     let mut batch = (limit * 4).max(2000);
     let list = loop {
@@ -726,7 +835,7 @@ fn newest(c: &rusqlite::Connection, from: Ts, to: Ts, client: Option<&str>, limi
         }
         batch *= 4;
     };
-    let r = if with_roams { roams(&roam_rows(c, from, to, client)?).into_iter().rev().take(limit).collect() } else { Vec::new() };
+    let r = if with_roams { all_roams(c, from, to, client)?.into_iter().rev().take(limit).collect() } else { Vec::new() };
     Ok((list, r))
 }
 
@@ -848,7 +957,7 @@ const TOP_CLIENTS_LISTED: usize = 3;
 pub async fn roaming(State(s): State<AppState>, Query(q): Query<RoamingQuery>) -> Result<Response, ApiError> {
     let range = RangeQuery { range: q.range.or(Some(2 * 86400)), from: q.from, to: q.to, ..Default::default() };
     let (from, to, tier) = window(&range);
-    let got = memo_read(&s, Db::Config, "roaming", &range, tier, move |c| roaming_figures(c, roams(&roam_rows(c, from, to, None)?))).await?;
+    let got = memo_read(&s, Db::Config, "roaming", &range, tier, move |c| roaming_figures(c, all_roams(c, from, to, None)?)).await?;
     let RoamingFigures { roams, total, pairs, clients, stored, aps, shown } = &*got;
     let (ap_names, client_names) = names(stored, &s.live.read().unwrap(), aps.iter().map(String::as_str), shown.iter().map(String::as_str));
     /// The response, written out from the memoised parts as they are (keys in alphabetical order, as `json!` has them).
@@ -1244,6 +1353,54 @@ mod tests {
             let read = t.store.read(Db::Config, |c| Ok(roam_rows(c, from, to, client)?)).unwrap();
             assert!(read.len() < 40, "{} rows", read.len());
         }
+    }
+
+    #[test]
+    fn a_move_the_listings_show_is_a_roam_unless_the_reports_paired_it() {
+        let t = TestStore::new("listed-roams");
+        let c = t.db(Db::Config);
+        let (a1, a2, a3) = ("02:00:00:00:00:a1", "02:00:00:00:00:a2", "02:00:00:00:00:a3");
+        let me = "02:00:00:00:10:01";
+        let event = |ts: Ts, kind: &str, ap: &str, data: Value| {
+            c.execute("INSERT INTO events (ts, kind, device_mac, client_mac, data) VALUES (?1, ?2, ?3, ?4, ?5)", rusqlite::params![ts, kind, ap, me, data.to_string()]).unwrap();
+        };
+        let moved = |from: &str, to: &str, essid: &str, joined: Option<Ts>| {
+            let mut d = json!({ "from": { "ap": from, "radio": "na", "signal": -74, "essid": "Home" }, "to": { "ap": to, "radio": "ng", "signal": -61, "essid": essid, "channel": 6 } });
+            if let Some(j) = joined {
+                d["joined"] = json!(j);
+            }
+            d
+        };
+        // As the Galaxy on the two APs: taking turns between a1 and a2, each move seen in the listings.
+        event(1000, "client_roamed", a2, moved(a1, a2, "Home", Some(995)));
+        event(2000, "client_roamed", a1, moved(a2, a1, "Home", Some(1990)));
+        event(3000, "client_roamed", a2, moved(a1, a2, "Home", Some(2992)));
+        // Written before the association time was: may be the ping-pong of 0.18, left out.
+        event(500, "client_roamed", a2, moved(a1, a2, "Home", None));
+        // To another network on a3, or another band of the same AP: no roam.
+        event(4000, "client_roamed", a3, moved(a2, a3, "Guest", Some(3999)));
+        event(4500, "client_roamed", a3, moved(a3, a3, "Home", Some(4499)));
+        c.execute_batch("UPDATE events SET data = json_set(data, '$.from.ap', '02:00:00:00:00:a3') WHERE ts = 4500").unwrap();
+        // The reports paired the second move (a leave on a2, the join on a1 3 s after the association began).
+        let sql = "INSERT INTO connections (ts, ap_mac, client_mac, vap, essid, radio, event_type, detail) VALUES (?1, ?2, ?3, 'wifi1ap0', 'Home', 'na', ?4, ?5)";
+        c.execute(sql, rusqlite::params![1992, a2, me, "sta_roam", json!({ "avg_rssi": -76 }).to_string()]).unwrap();
+        c.execute(sql, rusqlite::params![1993, a1, me, "association", json!({ "auth_rssi": -58, "auth_algo": "ft" }).to_string()]).unwrap();
+        let (list, roams) = t.store.read(Db::Config, |c| Ok(newest(c, 0, 5000, Some(me), 100, false, true)?)).unwrap();
+        assert!(list.is_empty());
+        let seen: Vec<_> = roams.iter().map(|r| (r.ts, r.join_ts, r.from.ap.as_str(), r.to.ap.as_str(), r.fast)).collect();
+        assert_eq!(seen, [(3000, 2992, a1, a2, false), (1993, 1993, a2, a1, true), (1000, 995, a1, a2, false)], "newest first, the paired one once, as the reports have it");
+        assert_eq!((roams[0].from.rssi, &roams[0].to), (Some(-74.0), &RoamEnd { ap: a2.into(), essid: Some("Home".into()), radio: Some("ng".into()), channel: Some(6), bw: None, rssi: Some(-61.0) }));
+        // /api/roaming counts them all: three roams of one client, a1 <-> a2 both ways, the client back where it was twice.
+        let f = t.store.read(Db::Config, |c| roaming_figures(c, all_roams(c, 0, 5000, None)?)).unwrap();
+        assert_eq!((&f.total["roams"], &f.total["successes"], &f.total["fast"], &f.total["clients"]), (&json!(3), &json!(3), &json!(1), &json!(1)));
+        assert_eq!((f.pairs.len(), f.pairs[0].forward.attempts, f.pairs[0].backward.attempts), (1, 2, 1));
+        // A window that starts after a disconnect still sees it: the return 200 s later on another AP is a roam, 400 s later not.
+        event(10_000, "client_disconnected", a1, json!({ "reason": "not_seen", "last_seen": 9930, "last_signal": -80, "essid": "Home", "radio": "na" }));
+        event(10_130, "client_connected", a2, json!({ "essid": "Home", "radio": "na", "channel": 44, "signal": -60, "new": false, "joined": 10_130 }));
+        event(10_200, "client_disconnected", a2, json!({ "reason": "not_seen", "last_seen": 10_140, "last_signal": -70, "essid": "Home", "radio": "na" }));
+        event(10_545, "client_connected", a1, json!({ "essid": "Home", "radio": "na", "channel": 44, "signal": -60, "new": false, "joined": 10_541 }));
+        let r = t.store.read(Db::Config, |c| Ok(listed_roams(c, 10_100, 11_000, None)?)).unwrap();
+        assert_eq!(r.iter().map(|r| (r.ts, r.from.ap.as_str(), r.from.rssi, r.to.ap.as_str())).collect::<Vec<_>>(), [(10_130, a1, Some(-80.0), a2)]);
     }
 
     #[tokio::test]

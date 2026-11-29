@@ -35,9 +35,12 @@ import {
   dbm,
   duration,
   moved,
+  pct1,
   rate,
   rates,
+  retryTone,
   tenths,
+  toneClass,
   useNow,
   wifiText,
 } from "../format";
@@ -45,6 +48,24 @@ import { mcastLabel, serviceNames } from "../components/insights/Multicast";
 import { ConnectionLog } from "../components/Connections";
 import { ClientActions } from "../components/Actions";
 import type { GroupMember, Multicast } from "../api";
+
+/**
+ * TX retries as a share of all transmissions at each point, from the rates of
+ * retries, attempts and drops (no drops counted: none): null where attempts
+ * are missing (data from before they were kept) or nothing was sent.
+ */
+function retryPct(
+  retries: (number | null)[],
+  attempts: (number | null)[],
+  dropped: (number | null)[],
+): (number | null)[] {
+  return retries.map((r, i) => {
+    const a = attempts[i];
+    if (r === null || a === null || a === undefined) return null;
+    const all = r + a + (dropped[i] ?? 0);
+    return all > 0 ? (100 * r) / all : null;
+  });
+}
 
 /** Keyed by MAC: nothing typed or shown for one client carries over to the next. */
 export function Client() {
@@ -74,6 +95,8 @@ function ClientPage({ mac }: { mac: string }) {
     "tx_bytes",
     "rx_bytes",
     "tx_retries",
+    "wifi_tx_attempts",
+    "wifi_tx_dropped",
     "latency_avg",
   ]);
 
@@ -172,6 +195,19 @@ function ClientPage({ mac }: { mac: string }) {
             sub={s.wifi_gen ? wifiText(s) : ""}
           />
           <Stat
+            label="TX retries"
+            value={
+              c.connected ? (
+                <span className={toneClass(retryTone(c.tx_retry_pct))}>
+                  {pct1(c.tx_retry_pct)}
+                </span>
+              ) : (
+                "—"
+              )
+            }
+            sub="of transmissions, since its AP's last report"
+          />
+          <Stat
             label={c.connected ? "Session" : "Last session"}
             value={duration(s.uptime)}
             sub={`${bytes(s.tx_bytes)} down · ${bytes(s.rx_bytes)} up · satisfaction ${s.satisfaction ?? "—"}`}
@@ -251,6 +287,15 @@ function ClientPage({ mac }: { mac: string }) {
                 maxGap={SERIES_GAP}
                 format={tenths}
                 series={[
+                  {
+                    label: "TX retries (%)",
+                    values: retryPct(
+                      f.tx_retries,
+                      f.wifi_tx_attempts,
+                      f.wifi_tx_dropped,
+                    ),
+                    color: COLORS.red,
+                  },
                   {
                     label: "TX retries/s",
                     values: f.tx_retries,

@@ -1,0 +1,67 @@
+// The clients' retry rates, retries by signal, satisfaction by Wi-Fi
+// generation and roams, from the demo's two hours of history.
+import { connectedClient, expect, test } from "./demo";
+
+test("the overview breaks the clients' retries down by signal and their satisfaction by Wi-Fi generation", async ({
+  page,
+}) => {
+  const answer = await (
+    await page.request.get("/api/site/client-quality?range=7200")
+  ).json();
+  const all = answer.signal.filter((s: { radio: string }) => s.radio === "all");
+  expect(all.map((s: { category: number }) => s.category)).toEqual([
+    40, 50, 60, 70, 80, 90,
+  ]);
+  const time = all.reduce(
+    (t: number, s: { time_pct: number }) => t + s.time_pct,
+    0,
+  );
+  expect(Math.abs(time - 100)).toBeLessThan(0.5);
+  expect(
+    all.some((s: { tx_retry_pct: number | null }) => s.tx_retry_pct !== null),
+  ).toBe(true);
+  expect(
+    answer.generations.map(
+      (g: { radio: string; generation: string }) =>
+        `${g.radio} ${g.generation}`,
+    ),
+  ).toContain("all WIFI_6");
+
+  // Two hours, as the demo has (the roll-ups of a longer range are not made yet).
+  await page.goto("/?range=7200");
+  const panel = page
+    .locator(".panel")
+    .filter({ hasText: "Clients by signal and Wi-Fi generation" });
+  await expect(panel.getByRole("cell", { name: "Wi-Fi 6" })).toBeVisible();
+  await expect(
+    panel.getByRole("cell", { name: "−50 to −60 dBm" }),
+  ).toBeVisible();
+});
+
+test("a connected client's page has its TX retry rate", async ({ page }) => {
+  const mac = await connectedClient(page.request);
+  const detail = await (await page.request.get(`/api/clients/${mac}`)).json();
+  expect(detail).toHaveProperty("tx_retry_pct");
+  await page.goto(`/clients/${mac}`);
+  await expect(
+    page.locator(".stat").filter({ hasText: "TX retries" }),
+  ).toContainText(/\d+\.\d%|—/);
+  await expect(page.getByText("TX retries (%)").first()).toBeVisible();
+});
+
+test("a roam the APs paired and the listings showed too is counted once", async ({
+  page,
+}) => {
+  const r = await (await page.request.get("/api/roaming?range=7200")).json();
+  type Roam = { client: string; join_ts: number; to: { ap: string } };
+  // The demo's clients move at set hours: there may be none in these two.
+  const roams: Roam[] = r.roams;
+  for (const [i, a] of roams.entries())
+    for (const b of roams.slice(i + 1))
+      expect(
+        a.client === b.client &&
+          a.to.ap === b.to.ap &&
+          Math.abs(a.join_ts - b.join_ts) <= 15,
+        `${a.client} to ${a.to.ap} at ${a.join_ts} and ${b.join_ts}`,
+      ).toBe(false);
+});

@@ -256,7 +256,7 @@ pub async fn top(State(s): State<AppState>, Query(q): Query<RangeQuery>) -> Resu
     // As many as the lists show: the Overview's 15, an AP page's 10.
     let listed = if ap.is_some() { 10 } else { 15 };
     let rises = window_client_rises(&s, &q).await?;
-    let clients = busiest(risen_on(&rises, ap.as_deref(), cols_at(&CLIENT_COLS, BYTE_COLS)), listed, |[d, u]| d + u);
+    let clients = busiest(risen_on(&rises.rises, ap.as_deref(), cols_at(&CLIENT_COLS, BYTE_COLS)), listed, |[d, u]| d + u);
     let live = s.live.read().unwrap();
     let ap_list: Vec<Value> = aps.iter().map(|(mac, (d, u))| json!({ "name": ap_name(&live, mac), "mac": mac, "download_bytes": d, "upload_bytes": u })).collect();
     let cl_list: Vec<Value> = clients.iter().map(|(mac, [d, u])| listed_client(&s, &live, mac, |view| json!({ "connected": view.is_some_and(|c| c.connected), "download_bytes": d, "upload_bytes": u }))).collect();
@@ -270,9 +270,78 @@ const CLIENT_COLS: [&str; 4] = ["tx_bytes", "rx_bytes", "mcast_tx_pkts", "mcast_
 /// Per client, what its counters ([`CLIENT_COLS`]) rose by over a window on each AP it was on.
 pub(crate) type ClientRises = HashMap<String, Vec<(String, [f64; 4])>>;
 
+/// What a window of client samples adds up to ([`client_window`]): what each client's counters
+/// rose by per AP, and per AP and band its retries by signal ([`SignalKey`]) and its
+/// satisfaction by Wi-Fi generation ([`GenKey`]).
+#[derive(Default)]
+pub(crate) struct ClientWindow {
+    pub rises: ClientRises,
+    pub signal: HashMap<SignalKey, SignalSums>,
+    pub generations: HashMap<GenKey, GenSums>,
+}
+
+/// An AP, a band and a signal category ([`signal_category`]).
+pub(crate) type SignalKey = (String, String, u8);
+
+/// The clients' TX retries, attempts and drops in one [`SignalKey`] (the steps with attempt
+/// counters only), and their seconds there (every step's).
+#[derive(Default, Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SignalSums {
+    pub retries: Retries,
+    pub secs: f64,
+}
+
+/// An AP, a band and a Wi-Fi generation ([`generation`]).
+pub(crate) type GenKey = (String, String, &'static str);
+
+/// The satisfaction samples of one [`GenKey`] (their sum and number), and of how many clients.
+#[derive(Default, Debug, Clone)]
+pub(crate) struct GenSums {
+    pub sum: f64,
+    pub n: usize,
+    pub clients: std::collections::HashSet<String>,
+}
+
+/// A client signal's category, as the official controller files its retries: the upper edge of
+/// the 10 dB band below 0 dBm it falls in, 40 (above -40 dBm) to 80 (-70 to -80), and 90 for
+/// -80 dBm and weaker. Each band holds its upper edge: -50 dBm is in 60.
+pub(crate) fn signal_category(signal: f64) -> u8 {
+    match -signal {
+        s if s < 40.0 => 40,
+        s if s < 50.0 => 50,
+        s if s < 60.0 => 60,
+        s if s < 70.0 => 70,
+        s if s < 80.0 => 80,
+        _ => 90,
+    }
+}
+
+/// A client's Wi-Fi generation, from the newest standard it uses (`model::ClientSample::wifi_gen`)
+/// on its band, as the official controller names it for its per-generation figures, which go
+/// from Wi-Fi 4 to 7: 802.11ac counts on 5 and 6 GHz only (a 2.4 GHz client that has it uses
+/// 802.11n there). Older ones have none.
+pub(crate) fn generation(wifi_gen: &str, radio: &str) -> Option<&'static str> {
+    Some(match wifi_gen {
+        "be" => "WIFI_7",
+        "ax" => "WIFI_6",
+        "ac" if radio != "ng" => "WIFI_5",
+        "ac" | "n" => "WIFI_4",
+        _ => return None,
+    })
+}
+
+/// The counters a client's steps are read for: [`CLIENT_COLS`], then [`Retries::COLS`].
+const STEP_COLS: [&str; 7] = ["tx_bytes", "rx_bytes", "mcast_tx_pkts", "mcast_rx_pkts", "tx_retries", "wifi_tx_attempts", "wifi_tx_dropped"];
+
 /// Every client's samples of a tier in a window, in time order (the `ts` index's own).
 fn client_rises_sql(suffix: &str) -> String {
-    format!("SELECT mac, ts, ap_mac, {} FROM client_stats{suffix} WHERE ts >= ?1 AND ts <= ?2 ORDER BY ts", CLIENT_COLS.join(", "))
+    format!("SELECT mac, ts, ap_mac, radio, signal, satisfaction, wifi_gen, {} FROM client_stats{suffix} WHERE ts >= ?1 AND ts <= ?2 ORDER BY ts", STEP_COLS.join(", "))
+}
+
+/// What each client's counters rose by from `from` to `to`, per AP ([`client_window`]).
+#[cfg(test)]
+pub(crate) fn client_rises(c: &Connection, tier: usize, from: Ts, to: Ts) -> anyhow::Result<ClientRises> {
+    Ok(client_window(c, tier, from, to)?.rises)
 }
 
 /// What each client's counters rose by from `from` to `to`, per AP. A step counts
@@ -291,9 +360,18 @@ fn client_rises_sql(suffix: &str) -> String {
 /// per AP, an AP) first read in the window in the two hours before it
 /// (`Table::any_before_sql`, `Table::before_sql`), as the client's chart takes it
 /// (`store::series`).
-pub(crate) fn client_rises(c: &Connection, tier: usize, from: Ts, to: Ts) -> anyhow::Result<ClientRises> {
+///
+/// The same steps, with their seconds, are the retries by signal, as the official controller
+/// adds a client's up per inform: each step's TX retries, attempts and drops (those with
+/// attempt counters at both ends) and its seconds go to the AP, band and signal category
+/// ([`signal_category`]) of its later sample. And each sample in the window with a
+/// satisfaction and a Wi-Fi generation ([`generation`]) is one of its AP, band and generation's:
+/// the official averages its clients' satisfaction per inform so (a roll-up's sample is the
+/// client's average over the bucket, and counts once).
+pub(crate) fn client_window(c: &Connection, tier: usize, from: Ts, to: Ts) -> anyhow::Result<ClientWindow> {
+    const N: usize = STEP_COLS.len();
     /// A sample's time and counters.
-    type Sample = (Ts, [Option<f64>; 4]);
+    type Sample = (Ts, [Option<f64>; N]);
     /// A client's latest sample and the AP it was on (its place in `on`); and per AP it was on, its latest sample there and its sums so far.
     #[derive(Default)]
     struct Client {
@@ -303,18 +381,32 @@ pub(crate) fn client_rises(c: &Connection, tier: usize, from: Ts, to: Ts) -> any
     }
     let per_ap_until = store::totals_since(c, &store::CLIENT, tier)?;
     let mut clients: HashMap<String, Client> = HashMap::new();
+    let mut out = ClientWindow::default();
     let mut stmt = c.prepare_cached(&client_rises_sql(TIERS[tier].suffix))?;
-    // The statements for a client's earlier sample, on the same AP and on any, and for its AP; and where `CLIENT_COLS` are among its counters.
+    // The statements for a client's earlier sample, on the same AP and on any, and for its AP; and where `STEP_COLS` are among its counters.
     let (mut before, mut any_before, mut last_of) = (None, None, None);
-    let at = CLIENT_COLS.map(|col| store::CLIENT.counters.iter().position(|c| *c == col).expect("a counter of client_stats"));
+    let at = STEP_COLS.map(|col| store::CLIENT.counters.iter().position(|c| *c == col).expect("a counter of client_stats"));
+    // The first of the counters in each row.
+    const FIRST: usize = 7;
     // From a sample before the window, so the first step in it is known.
     let mut rows = stmt.query([from - look_behind(tier), to])?;
     while let Some(r) = rows.next()? {
         let (mac, ts, ap_mac) = (r.get_ref(0)?.as_str()?, r.get::<_, Ts>(1)?, r.get_ref(2)?.as_str_or_null()?);
+        let (radio, signal) = (r.get_ref(3)?.as_str_or_null()?, r.get::<_, Option<f64>>(4)?);
         let ap = ap_mac.unwrap_or_default();
-        let mut now = [None; 4];
+        let mut now = [None; N];
         for (i, v) in now.iter_mut().enumerate() {
-            *v = r.get(3 + i)?;
+            *v = r.get(FIRST + i)?;
+        }
+        if ts >= from
+            && let (Some(radio), Some(sat), Some(wifi_gen)) = (radio, r.get::<_, Option<f64>>(5)?, r.get_ref(6)?.as_str_or_null()?)
+            && let Some(g) = generation(wifi_gen, radio)
+        {
+            let e = out.generations.entry((ap.to_string(), radio.to_string(), g)).or_default();
+            (e.sum, e.n) = (e.sum + sat, e.n + 1);
+            if !e.clients.contains(mac) {
+                e.clients.insert(mac.to_string());
+            }
         }
         // Strings are made only for a new client, or an AP new to it.
         if !clients.contains_key(mac) {
@@ -328,7 +420,7 @@ pub(crate) fn client_rises(c: &Connection, tier: usize, from: Ts, to: Ts) -> any
         let on = &mut cl.on[i];
         let per_ap = ts < per_ap_until;
         let sample = |r: &rusqlite::Row| {
-            let mut then = [None; 4];
+            let mut then = [None; N];
             for (v, i) in then.iter_mut().zip(at) {
                 *v = r.get(1 + i)?;
             }
@@ -366,8 +458,16 @@ pub(crate) fn client_rises(c: &Connection, tier: usize, from: Ts, to: Ts) -> any
                 })
             };
             if tier != 0 || store::same_association(pt, ts, moved)? {
-                for ((sum, p), v) in on.2.iter_mut().zip(prev).zip(now) {
-                    *sum += p.zip(v).map_or(0.0, |(p, v)| increase(p, v));
+                let step: Vec<Option<f64>> = prev.iter().zip(now).map(|(p, v)| p.zip(v).map(|(p, v)| increase(p, v))).collect();
+                for (sum, step) in on.2.iter_mut().zip(&step) {
+                    *sum += step.unwrap_or(0.0);
+                }
+                if let (Some(radio), Some(signal)) = (radio, signal) {
+                    let e = out.signal.entry((ap.to_string(), radio.to_string(), signal_category(signal))).or_default();
+                    e.secs += (ts - pt) as f64;
+                    if let (Some(retries), Some(attempts)) = (step[4], step[5]) {
+                        e.retries += Retries { retries, attempts, dropped: step[6].unwrap_or(0.0) };
+                    }
                 }
             }
         }
@@ -375,15 +475,16 @@ pub(crate) fn client_rises(c: &Connection, tier: usize, from: Ts, to: Ts) -> any
         cl.last = Some((ts, now));
         cl.last_on = Some(i);
     }
-    Ok(clients.into_iter().map(|(mac, cl)| (mac, cl.on.into_iter().map(|(ap, _, sums)| (ap, sums)).collect())).collect())
+    out.rises = clients.into_iter().map(|(mac, cl)| (mac, cl.on.into_iter().map(|(ap, _, sums)| (ap, sums)).collect())).collect();
+    Ok(out)
 }
 
-/// [`client_rises`] over the query's window: read once for the views that list
-/// clients ([`top`], [`multicast`]), site-wide and one AP's alike (an AP's view
-/// keeps that AP's share: [`risen_on`]), and kept as a view's read is (see [`memo_read`]).
-async fn window_client_rises(s: &AppState, q: &RangeQuery) -> Result<std::sync::Arc<ClientRises>, ApiError> {
+/// [`client_window`] over the query's window: read once for the views that read
+/// clients' samples ([`top`], [`multicast`], [`client_quality`]), site-wide and one AP's alike
+/// (an AP's view keeps that AP's share: [`risen_on`]), and kept as a view's read is (see [`memo_read`]).
+async fn window_client_rises(s: &AppState, q: &RangeQuery) -> Result<std::sync::Arc<ClientWindow>, ApiError> {
     let (from, to, tier) = window(q);
-    memo_read(s, Db::Metrics, "client-rises", &q.read_by(false), tier, move |c| client_rises(c, tier, from, to)).await
+    memo_read(s, Db::Metrics, "client-rises", &q.read_by(false), tier, move |c| client_window(c, tier, from, to)).await
 }
 
 /// Per client, what the counters at `cols` of [`CLIENT_COLS`] rose by on `ap`, or on every AP.
@@ -640,6 +741,72 @@ pub async fn retries(State(s): State<AppState>, Query(q): Query<RangeQuery>) -> 
     Ok(Json(Value::Array(out)))
 }
 
+/// The signal categories ([`signal_category`]), strongest first.
+const SIGNAL_CATEGORIES: [u8; 6] = [40, 50, 60, 70, 80, 90];
+
+/// Wi-Fi generations ([`generation`]), newest first.
+const GENERATIONS: [&str; 4] = ["WIFI_7", "WIFI_6", "WIFI_5", "WIFI_4"];
+
+/// To a tenth, as the official controller rounds its percentages.
+fn tenth(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+/// GET /api/site/client-quality: over the window (all APs, or one with `mac`), per band and
+/// for all bands (`radio` "all"), the clients' TX retry rate by signal category and the share
+/// of their time in each (`signal`: the six categories of [`signal_category`], strongest
+/// first, of each band clients were on), and their average satisfaction by Wi-Fi generation
+/// (`generations`: newest first, those with clients). As the official controller weights them:
+/// retries, attempts and drops summed per category, time as client-seconds, satisfaction per
+/// client sample ([`client_window`]); percentages to a tenth. A category without attempt
+/// counters (data from before they were kept) has no rate.
+pub async fn client_quality(State(s): State<AppState>, Query(q): Query<RangeQuery>) -> Result<Json<Value>, ApiError> {
+    let ap = q.mac.map(|m| m.to_string());
+    let w = window_client_rises(&s, &q).await?;
+    Ok(Json(quality(&w, ap.as_deref())))
+}
+
+/// [`client_quality`]'s answer from a window's sums, of every AP or of `ap`.
+fn quality(w: &ClientWindow, ap: Option<&str>) -> Value {
+    let mine = |a: &str| ap.is_none_or(|ap| ap == a);
+    let mut radios: Vec<&str> = w.signal.keys().map(|k| k.1.as_str()).chain(w.generations.keys().map(|k| k.1.as_str())).collect();
+    radios.sort_unstable();
+    radios.dedup();
+    let mut signal = Vec::new();
+    let mut generations = Vec::new();
+    for radio in std::iter::once("all").chain(radios) {
+        let on = |r: &str| radio == "all" || r == radio;
+        let per: Vec<SignalSums> = SIGNAL_CATEGORIES
+            .iter()
+            .map(|cat| {
+                let mut sum = SignalSums::default();
+                for (_, e) in w.signal.iter().filter(|((a, r, c), _)| mine(a) && on(r) && c == cat) {
+                    sum.retries += e.retries;
+                    sum.secs += e.secs;
+                }
+                sum
+            })
+            .collect();
+        let secs: f64 = per.iter().map(|e| e.secs).sum();
+        if secs > 0.0 {
+            for (cat, e) in SIGNAL_CATEGORIES.iter().zip(&per) {
+                signal.push(json!({ "radio": radio, "category": cat, "time_pct": tenth(100.0 * e.secs / secs), "tx_retry_pct": e.retries.pct().map(tenth) }));
+            }
+        }
+        for g in GENERATIONS {
+            let mut sum = GenSums::default();
+            for (_, e) in w.generations.iter().filter(|((a, r, k), _)| mine(a) && on(r) && *k == g) {
+                (sum.sum, sum.n) = (sum.sum + e.sum, sum.n + e.n);
+                sum.clients.extend(e.clients.iter().cloned());
+            }
+            if sum.n > 0 {
+                generations.push(json!({ "radio": radio, "generation": g, "clients": sum.clients.len(), "satisfaction": (sum.sum / sum.n as f64).round() }));
+            }
+        }
+    }
+    json!({ "signal": signal, "generations": generations })
+}
+
 /// GET /api/site/multicast: multicast and broadcast by traffic type over time
 /// (all APs, or one with `mac`), and the 8 clients with the most multicast
 /// traffic (as many as its table shows). `tx` is what the APs delivered to clients, `rx` what clients sent.
@@ -659,7 +826,7 @@ pub async fn multicast(State(s): State<AppState>, Query(q): Query<RangeQuery>) -
     let (ts, types) = &*got;
     // Most packets first, as many as the list shows.
     let rises = window_client_rises(&s, &q).await?;
-    let clients = busiest(risen_on(&rises, ap.as_deref(), cols_at(&CLIENT_COLS, ["mcast_tx_pkts", "mcast_rx_pkts"])), 8, |t| t[0] + t[1]);
+    let clients = busiest(risen_on(&rises.rises, ap.as_deref(), cols_at(&CLIENT_COLS, ["mcast_tx_pkts", "mcast_rx_pkts"])), 8, |t| t[0] + t[1]);
     let live = s.live.read().unwrap();
     let list: Vec<Value> = clients
         .iter()
@@ -1407,6 +1574,66 @@ mod tests {
     }
 
     #[test]
+    fn signals_and_wifi_generations_fall_in_the_official_controllers_categories() {
+        let cats: Vec<u8> = [-30.0, -39.9, -40.0, -49.0, -50.0, -60.0, -69.5, -70.0, -79.9, -80.0, -95.0].map(signal_category).to_vec();
+        assert_eq!(cats, [40, 40, 50, 50, 60, 70, 70, 80, 80, 90, 90]);
+        let gens: Vec<_> = [("be", "ng"), ("ax", "na"), ("ac", "na"), ("ac", "6e"), ("ac", "ng"), ("n", "na"), ("n", "ng"), ("a", "na"), ("b", "ng")].map(|(g, r)| generation(g, r)).to_vec();
+        assert_eq!(gens, [Some("WIFI_7"), Some("WIFI_6"), Some("WIFI_5"), Some("WIFI_5"), Some("WIFI_4"), Some("WIFI_4"), Some("WIFI_4"), None, None]);
+    }
+
+    #[test]
+    fn a_clients_retries_go_to_the_signal_of_its_later_sample_and_its_satisfaction_to_its_generation() {
+        let t = TestStore::new("client-quality");
+        let c = t.db(Db::Metrics);
+        let row = |mac: &str, ts: Ts, ap: &str, radio: &str, signal: f64, sat: f64, wifi_gen: &str, [retries, attempts]: [Option<f64>; 2]| {
+            c.execute(
+                "INSERT INTO client_stats (mac, ts, ap_mac, radio, signal, satisfaction, wifi_gen, tx_bytes, tx_retries, wifi_tx_attempts, wifi_tx_dropped) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, 0)",
+                rusqlite::params![mac, ts, ap, radio, signal, sat, wifi_gen, retries, attempts],
+            )
+            .unwrap();
+        };
+        // Near the AP on 5 GHz: 10 % retries for a minute at -45 dBm.
+        for (ts, n) in [(1000, 0.0), (1030, 1.0), (1060, 2.0)] {
+            row("near", ts, "a", "na", -45.0, 90.0, "ax", [Some(10.0 * n), Some(90.0 * n)]);
+        }
+        // Far on 2.4 GHz, an 802.11ac client: 30 % at -82 dBm, then 25 % at -75 dBm.
+        for (ts, sig, sat, counts) in [(1000, -80.0, 40.0, [0.0, 0.0]), (1030, -82.0, 50.0, [30.0, 70.0]), (1060, -75.0, 60.0, [40.0, 100.0])] {
+            row("far", ts, "a", "ng", sig, sat, "ac", counts.map(Some));
+        }
+        // Without attempt counters: its time counts, its retries not.
+        for ts in [1000, 1030] {
+            row("old", ts, "b", "na", -45.0, 70.0, "n", [Some(500.0 + ts as f64), None]);
+        }
+        let w = client_window(&c, 0, 1000, 2000).unwrap();
+        let near = w.signal[&("a".to_string(), "na".to_string(), 50)];
+        assert_eq!(near, SignalSums { retries: Retries { retries: 20.0, attempts: 180.0, dropped: 0.0 }, secs: 60.0 });
+        assert_eq!(w.signal[&("a".to_string(), "ng".to_string(), 90)].retries.pct(), Some(30.0));
+        assert_eq!(w.signal[&("a".to_string(), "ng".to_string(), 80)].retries.pct(), Some(25.0));
+        assert_eq!(w.signal[&("b".to_string(), "na".to_string(), 50)], SignalSums { retries: Retries::default(), secs: 30.0 });
+        assert_eq!(w.signal.len(), 4);
+        let g = &w.generations[&("a".to_string(), "ng".to_string(), "WIFI_4")];
+        assert_eq!((g.sum, g.n, g.clients.len()), (150.0, 3, 1));
+        // The answer: per band and for all, every category; satisfaction per generation.
+        let v = quality(&w, None);
+        let at = |radio: &str, cat: u8| v["signal"].as_array().unwrap().iter().find(|e| e["radio"] == radio && e["category"] == cat).cloned().unwrap();
+        assert_eq!(at("all", 50), json!({ "radio": "all", "category": 50, "time_pct": 60.0, "tx_retry_pct": 10.0 }), "90 of 150 client-seconds");
+        assert_eq!(at("na", 50), json!({ "radio": "na", "category": 50, "time_pct": 100.0, "tx_retry_pct": 10.0 }));
+        assert_eq!((at("ng", 80)["time_pct"].clone(), at("ng", 90)["tx_retry_pct"].clone(), at("ng", 40)), (json!(50.0), json!(30.0), json!({ "radio": "ng", "category": 40, "time_pct": 0.0, "tx_retry_pct": null })));
+        assert_eq!(v["signal"].as_array().unwrap().len(), 18, "all, na and ng");
+        assert_eq!(
+            v["generations"],
+            json!([
+                { "radio": "all", "generation": "WIFI_6", "clients": 1, "satisfaction": 90.0 }, { "radio": "all", "generation": "WIFI_4", "clients": 2, "satisfaction": 58.0 },
+                { "radio": "na", "generation": "WIFI_6", "clients": 1, "satisfaction": 90.0 }, { "radio": "na", "generation": "WIFI_4", "clients": 1, "satisfaction": 70.0 },
+                { "radio": "ng", "generation": "WIFI_4", "clients": 1, "satisfaction": 50.0 },
+            ])
+        );
+        // One AP's: `b` had only the client without attempts.
+        let b = quality(&w, Some("b"));
+        assert_eq!(b["signal"].as_array().unwrap().iter().filter(|e| e["time_pct"] == json!(100.0)).map(|e| (e["radio"].clone(), e["tx_retry_pct"].clone())).collect::<Vec<_>>(), [(json!("all"), Value::Null), (json!("na"), Value::Null)]);
+    }
+
+    #[test]
     fn a_rolled_up_clients_first_step_in_the_window_is_taken_from_its_last_row_before_as_its_chart_does() {
         let t = TestStore::new("client-rises-before");
         let c = t.db(Db::Metrics);
@@ -1647,7 +1874,7 @@ mod tests {
                     let snapshot = crate::model::parse(base, &p).unwrap();
                     let mac: inform::Mac = ap.parse().unwrap();
                     for c in &snapshot.clients {
-                        l.put_client(ClientView { sample: c.clone(), connected: true, first_seen: 0, last_seen: base, assoc_start: None });
+                        l.put_client(ClientView { sample: c.clone(), connected: true, first_seen: 0, last_seen: base, assoc_start: None, tx_retry_pct: None });
                     }
                     let d = DeviceView {
                         snapshot, online: true, last_seen: base, interval: 10,

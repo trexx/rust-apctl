@@ -328,6 +328,10 @@ struct Session {
     rx: f64,
     tx: f64,
     signal: i64,
+    /// TX retries, attempts and drops: more retries and drops on a weaker signal.
+    retries: f64,
+    attempts: f64,
+    dropped: f64,
 }
 
 /// What a VAP's stations add up to in one report: bytes down and up since the last, and
@@ -468,7 +472,8 @@ impl Sim {
                     out.push((at + 1, ap, self.notif(ap, json!({ "message_type": "STA_ASSOC_TRACKER", "event_type": "soft failure", "mac": c.mac, "vap": to.name,
                         "ip_assign_type": "roam", "auth_rssi": signal.to_string(), "auth_algo": if fast { "ft" } else { "wpa2" },
                         "assoc_delta": assoc.to_string() }))));
-                    self.sessions[ci] = Some(Session { ap, vap: vi, since: s.since, signal, rx: s.rx, tx: s.tx });
+                    // A new association, whose uptime starts again (as an AP lists it).
+                    self.sessions[ci] = Some(Session { ap, vap: vi, since: at, signal, ..s.clone() });
                 }
                 _ => {}
             }
@@ -522,12 +527,19 @@ impl Sim {
             let sat = (100 + (signal + 60).min(0) * 2).clamp(20, 100);
             loads[vi].signal += signal;
             loads[vi].satisfaction += sat;
-            let pkts = (s.tx + s.rx) / 900.0;
+            let sent = down / 1100.0;
+            let (retry, drop) = match signal {
+                s if s < -80 => (0.35, 0.02),
+                s if s < -70 => (0.2, 0.005),
+                s if s < -60 => (0.08, 0.0),
+                _ => (0.03, 0.0),
+            };
+            (s.attempts, s.retries, s.dropped) = (s.attempts + sent, s.retries + sent * retry, s.dropped + sent * drop);
             stas[vi].push(json!({
                 "mac": c.mac, "hostname": c.hostname, "ip": format!("192.168.1.{}", 100 + ci), "authorized": true, "state": 11,
                 "rssi": signal + 95, "signal": signal, "noise": -95, "tx_rate": rate, "rx_rate": rate * 9 / 10,
                 "tx_bytes": s.tx as i64, "rx_bytes": s.rx as i64, "tx_packets": (s.tx / 1200.0) as i64, "rx_packets": (s.rx / 600.0) as i64,
-                "tx_retries": (pkts * if signal < -70 { 0.18 } else { 0.04 }) as i64, "idletime": self.rng.range(0, 8), "uptime": ts - s.since,
+                "tx_retries": s.retries as i64, "wifi_tx_attempts": s.attempts as i64, "wifi_tx_dropped": s.dropped as i64, "idletime": self.rng.range(0, 8), "uptime": ts - s.since,
                 "satisfaction": sat, "satisfaction_reason": 0, "anomalies": if sat < 70 { 1 } else { 0 },
                 "nss": if c.kind == Kind::Iot { 1 } else { 2 },
                 "is_11ax": ax, "is_11ac": na, "is_11n": true, "is_11r": !c.iot, "vlan_id": 1,
