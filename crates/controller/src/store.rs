@@ -2174,8 +2174,8 @@ mod tests {
         // The step down to the new association's first report counts nothing, which is the official's rule:
         // of its 50 MB, the 48 MB after that report on each tier; so the reassociation costs that first
         // report's interval, not a bucket. The raw tier also has the 119 MB before it.
-        for tier in 0..TIERS.len() {
-            assert_eq!(sum(&conns, tier, 3600), 48e6, "{}", TIERS[tier].name);
+        for (tier, of) in TIERS.iter().enumerate() {
+            assert_eq!(sum(&conns, tier, 3600), 48e6, "{}", of.name);
         }
         assert_eq!(sum(&conns, 0, 0), 119e6 + 48e6);
         // Rows rolled up as each bucket's last values (before the running totals) lost the bucket
