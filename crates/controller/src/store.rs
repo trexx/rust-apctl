@@ -48,7 +48,8 @@ pub struct Table {
     pub name: &'static str,
     /// Identify the series, together with `ts`.
     pub keys: &'static [&'static str],
-    /// Context that may change over time (e.g. which AP a client is on). Roll-ups keep the latest.
+    /// Context that may change over time (e.g. which AP a client is on). Roll-ups keep the
+    /// latest, but for a table with a `raw_per` (see `Table::total_counters`).
     pub texts: &'static [&'static str],
     /// Numbers that are settings, not measurements (e.g. the channel). Roll-ups
     /// keep the latest too: an average of channels 36 and 149 means nothing.
@@ -166,7 +167,8 @@ impl Table {
 
     /// Aggregates `from` rows into `step`-second buckets of `to`. Gauges are
     /// averaged; counters, settings and texts take the bucket's last value
-    /// (counters rolled up from raw rows are then made totals: `total_counters`).
+    /// (counters rolled up from raw rows are then made totals, and a row of more
+    /// than one `raw_per` taken from that of the one that carried its rise: `total_counters`).
     /// SQLite gives bare columns the values of the row holding the single `MAX(ts)`.
     fn rollup_sql(&self, from: &str, to: &str, step: i64) -> String {
         let keys = self.keys.join(", ");
@@ -206,6 +208,14 @@ impl Table {
     /// it goes on from its last roll-up value in the two hours before (no further:
     /// `series::interval`), and a series with no earlier value of it starts from the
     /// bucket's last.
+    ///
+    /// Where a series' rows in the bucket are of more than one `raw_per` (a client two APs
+    /// list, one after it left; or one that roamed), its row is that value's whose raw steps
+    /// carried the most of the bucket's rise (its counters' increases summed, so bytes decide
+    /// whenever any moved), the last row's on a tie or without a rise: the texts and settings
+    /// of its last row, its gauges averaged over its rows only. A view that splits a
+    /// client's rows by AP gives each roll-up step to the row's AP, so the bucket's rise
+    /// goes to the AP that carried it, not to an AP still listing the client meanwhile.
     fn total_counters(&self, c: &Connection, src: &str, dst: &str, bucket: Ts, step: i64) -> Result<()> {
         use rusqlite::OptionalExtension;
         let n = self.counters.len();
@@ -214,7 +224,7 @@ impl Table {
         }
         // A row's time and counters, from column `at` on.
         let read = |r: &rusqlite::Row, at: usize| -> rusqlite::Result<(Ts, Vec<Option<f64>>)> { Ok((r.get(at)?, (0..n).map(|i| r.get(at + 1 + i)).collect::<rusqlite::Result<_>>()?)) };
-        let [before_src, before_dst, update, rows, last_known] = self.totals_sql(src, dst);
+        let [before_src, before_dst, update, rows, last_known, credit] = self.totals_sql(src, dst);
         let last_of = self.last_of_sql(src);
         let (mut before_src, mut before_dst, mut update) = (c.prepare_cached(&before_src)?, c.prepare_cached(&before_dst)?, c.prepare_cached(&update)?);
         /// A raw row of the bucket: its keys, `raw_per`, time and counters.
@@ -232,10 +242,12 @@ impl Table {
         for series in rows.chunk_by(|a, b| a.0 == b.0) {
             let (keys, last) = (series[0].0.iter().map(|k| Value::Text(k.clone())), &series[series.len() - 1].3);
             let at = || [Value::Integer(bucket)].into_iter().chain(keys.clone());
-            let Some((_, mut total)) = before_dst.query_row(params_from_iter(at()), |r| read(r, 0)).optional()? else { continue };
+            let total = before_dst.query_row(params_from_iter(at()), |r| read(r, 0)).optional()?.map(|(_, total)| total);
             // Per value of `raw_per` (one for a table without), its last row: before the bucket for its first in it.
             let mut prev: Vec<(&Option<String>, Option<Before>)> = Vec::new();
             let mut risen = vec![0.0; n];
+            // Per value of `raw_per`, as `prev`: what its steps rose by, all its counters summed.
+            let mut carried: Vec<f64> = Vec::new();
             // The `raw_per` of the series' row before this one in the bucket.
             let mut latest: Option<&Option<String>> = None;
             for (_, per, ts, values) in series {
@@ -245,6 +257,7 @@ impl Table {
                         let per_value = self.raw_per.map(|_| per.clone().map_or(Value::Null, Value::Text));
                         let earlier = before_src.query_row(params_from_iter(at().chain(per_value)), |r| read(r, 0)).optional()?;
                         prev.push((per, earlier.map(|(ts, values)| (ts, values.into()))));
+                        carried.push(0.0);
                         prev.len() - 1
                     }
                 };
@@ -258,13 +271,25 @@ impl Table {
                     };
                     if self.raw_per.is_none() || same_association(*pts, *ts, moved)? {
                         for ((sum, p), v) in risen.iter_mut().zip(before.iter()).zip(values) {
-                            *sum += p.zip(*v).map_or(0.0, |(p, v)| crate::series::increase(p, v));
+                            let step = p.zip(*v).map_or(0.0, |(p, v)| crate::series::increase(p, v));
+                            *sum += step;
+                            carried[i] += step;
                         }
                     }
                 }
                 prev[i].1 = Some((*ts, values.as_slice().into()));
                 latest = Some(per);
             }
+            // Rows of more than one `raw_per`: the row is of the one that carried the most of the rise, the last row's on a tie.
+            if prev.len() > 1 {
+                let last_per = &series[series.len() - 1].1;
+                let by = prev.iter().zip(&carried).max_by(|(a, x), (b, y)| x.total_cmp(y).then_with(|| (a.0 == last_per).cmp(&(b.0 == last_per))));
+                let per = by.map(|((per, _), _)| per.as_ref().map_or(Value::Null, |p| Value::Text(p.clone())));
+                let params = [Value::Integer(bucket), Value::Integer(bucket + step)].into_iter().chain(per).chain(keys.clone());
+                c.prepare_cached(&credit)?.execute(params_from_iter(params))?;
+            }
+            // Without an earlier roll-up row, the counters start from the bucket's last values.
+            let Some(mut total) = total else { continue };
             // A counter no row of the bucket has stays unknown. One the previous roll-up row
             // lacks goes on from its last value before that, if any (a rare read, so only then).
             let seen: Vec<bool> = (0..n).map(|i| series.iter().any(|(_, _, _, values)| values[i].is_some())).collect();
@@ -290,9 +315,12 @@ impl Table {
     /// from (see `before_sql`), and its last row in `dst` before the bucket (`?1` the bucket,
     /// the keys from `?2`: one step back through the table's key); the update of a series'
     /// row in `dst` (the counters, then its time and keys); the bucket's rows in `src` (`?1`
-    /// to `?2`) with their `raw_per` (or NULL), series by series, each oldest first; and each
-    /// counter's last value in `dst` in the two hours before the bucket (as the second).
-    fn totals_sql(&self, src: &str, dst: &str) -> [String; 5] {
+    /// to `?2`) with their `raw_per` (or NULL), series by series, each oldest first; each
+    /// counter's last value in `dst` in the two hours before the bucket (as the second); and
+    /// the update of a series' row in `dst` from the bucket's rows (`?1` to `?2`) of one value
+    /// of `raw_per` (`?3`, `IS`, as it may be NULL): texts and settings from their last row,
+    /// gauges averaged over them (as `rollup_sql`), the keys from `?4`.
+    fn totals_sql(&self, src: &str, dst: &str) -> [String; 6] {
         let (n, keys, counters) = (self.counters.len(), self.keys.join(", "), self.counters.join(", "));
         // The series' keys, as parameters from `first` on.
         let where_keys = |first: usize| self.keys.iter().enumerate().map(|(i, k)| format!("{k} = ?{}", first + i)).collect::<Vec<_>>().join(" AND ");
@@ -304,7 +332,25 @@ impl Table {
             format!("UPDATE {dst} SET {sets} WHERE ts = ?{} AND {}", n + 1, where_keys(n + 2)),
             format!("SELECT {keys}, {}, ts, {counters} FROM {src} WHERE ts >= ?1 AND ts < ?2 ORDER BY {keys}, ts", self.raw_per.unwrap_or("NULL")),
             format!("SELECT {}", self.counters.iter().map(|c| last_known(c)).collect::<Vec<_>>().join(", ")),
+            self.credit_sql(src, dst, &where_keys(4)),
         ]
+    }
+
+    /// The last statement of [`Table::totals_sql`], for `where_keys` (the series' keys from `?4`).
+    fn credit_sql(&self, src: &str, dst: &str, where_keys: &str) -> String {
+        let cols: Vec<&str> = self.texts.iter().chain(self.settings).chain(self.gauges).copied().collect();
+        let mut select: Vec<String> = self.texts.iter().chain(self.settings).map(|c| c.to_string()).collect();
+        select.extend(self.gauges.iter().map(|g| format!("AVG({g})")));
+        let aliased: Vec<String> = select.iter().enumerate().map(|(i, s)| format!("{s} AS c{i}")).collect();
+        let inner: Vec<String> = (0..select.len()).map(|i| format!("c{i}")).collect();
+        let per = self.raw_per.unwrap_or("NULL");
+        // SQLite gives bare columns the values of the row holding the single `MAX(ts)`, as in `rollup_sql`.
+        format!(
+            "UPDATE {dst} SET ({}) = (SELECT {} FROM (SELECT {}, MAX(ts) FROM {src} WHERE {where_keys} AND {per} IS ?3 AND ts >= ?1 AND ts < ?2)) WHERE ts = ?1 AND {where_keys}",
+            cols.join(", "),
+            inner.join(", "),
+            aliased.join(", "),
+        )
     }
 
     /// The raw row of a series a counter's step to a raw row at `?1` is taken from: its
@@ -1909,10 +1955,10 @@ mod tests {
         let on = |rises: &crate::insights::ClientRises, ap: &str| rises["twice"].iter().filter(|(a, _)| a == ap).map(|(_, sums)| sums[0]).sum::<f64>();
         let raw = crate::insights::client_rises(m, 0, from, to).unwrap();
         assert_eq!((on(&raw, "ap1"), on(&raw, "ap2")), (ap1, ap2));
-        // The roll-ups count the same (for each bucket's or hour's last AP).
+        // The roll-ups count the same, all for `ap1`, which carried each bucket's rise.
         for tier in [1, 2] {
             let rises = crate::insights::client_rises(m, tier, from, to).unwrap();
-            assert_eq!(on(&rises, "ap1") + on(&rises, "ap2"), ap1 + ap2, "{}", TIERS[tier].name);
+            assert_eq!((on(&rises, "ap1"), on(&rises, "ap2")), (ap1 + ap2, 0.0), "{}", TIERS[tier].name);
         }
         // Hour by hour as the tier test counts it: no step from one AP's count to the other's.
         for (hour, sum) in risen(&conns, 0, |_, _| false).into_iter().filter(|((mac, _), _)| mac == "twice") {
@@ -1926,6 +1972,72 @@ mod tests {
         let rates = &chart.fields["tx_bytes"];
         assert_eq!((rates[0], rates[2]), (Some(500.0 / 30.0), Some(500.0 / 30.0)));
         assert!([rates[1], rates[3]].iter().all(|r| r.is_some_and(|r| r > 20_000.0 / 30.0 && r < 50_000.0 / 30.0)), "{rates:?}");
+    }
+
+    /// A roll-up row of `mac` at `at` seconds into the run: its AP and signal.
+    fn rolled_up(m: &Connection, table: &str, mac: &str, at: Ts) -> (String, f64) {
+        m.query_row(&format!("SELECT ap_mac, signal FROM {table} WHERE mac = ?1 AND ts = ?2"), rusqlite::params![mac, RUN.0 + at], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+    }
+
+    #[test]
+    fn an_ap_still_listing_a_client_after_the_one_it_is_on_gets_none_of_its_rolled_up_rise() {
+        // An hour on `ap1` every 30 s, 20 kB a report; `ap2` lists it too 15 s after each of those
+        // from 600 to 1500, from its own count, 500 a report: its listing is each bucket's last.
+        let mut rows = Vec::new();
+        for t in (0..3600).step_by(30) {
+            rows.push(client_row("stale", RUN.0 + t, "ap1", -45.0, [5_000_000.0 + 20_000.0 * (t / 30) as f64, 900_000.0]));
+            if (600..1500).contains(&t) {
+                rows.push(client_row("stale", RUN.0 + t + 15, "ap2", -80.0, [100_000.0 + 500.0 * ((t - 600) / 30) as f64, 50_000.0]));
+            }
+        }
+        let (_dir, mut conns) = with_rows("totals-stale-listing", rows);
+        maintenance(&mut conns, RUN.0 + RUN.1 + ROLLUP_GRACE_SECS, false);
+        let m = &conns[Db::Metrics as usize];
+        // The five-minute rows are `ap1`'s, its signal averaged over its own rows only.
+        for at in [600, 900, 1200] {
+            assert_eq!(rolled_up(m, "client_stats_5m", "stale", at), ("ap1".to_string(), -45.0), "at {at}");
+        }
+        let on = |rises: &crate::insights::ClientRises, ap: &str| rises["stale"].iter().filter(|(a, _)| a == ap).map(|(_, sums)| sums[0]).sum::<f64>();
+        let (from, to) = (RUN.0 + 300, RUN.0 + 3300);
+        // Raw, `ap2` counts what it saw itself; rolled up, `ap1` all of the client's rise, `ap2`'s
+        // count included, and `ap2`'s top clients show none of it.
+        let raw = crate::insights::client_rises(m, 0, from, to).unwrap();
+        assert_eq!(on(&raw, "ap2"), 500.0 * 29.0);
+        let rolled = crate::insights::client_rises(m, 1, from, to).unwrap();
+        assert_eq!((on(&rolled, "ap1"), on(&rolled, "ap2")), (20_000.0 * 110.0 + 500.0 * 29.0, 0.0));
+    }
+
+    #[test]
+    fn a_client_that_roams_inside_a_bucket_is_rolled_up_on_the_ap_that_carried_most_of_its_rise() {
+        // 20 kB a report every 30 s: on `ap1` until 1350, on `ap2` from 1380 (its count from 0) until
+        // 2100, on `ap3` from 2130. The bucket of 1200 is six steps on `ap1` and three on `ap2`, its
+        // last; that of 2100 one on `ap2` and eight on `ap3`. Each AP has a signal of its own.
+        let mut rows = Vec::new();
+        for t in (0..3600).step_by(30) {
+            let (ap, signal, start) = if t < 1380 {
+                ("ap1", -40.0, 0)
+            } else if t < 2130 {
+                ("ap2", -60.0, 1380)
+            } else {
+                ("ap3", -70.0, 2130)
+            };
+            rows.push(client_row("roams", RUN.0 + t, ap, signal, [1_000_000.0 * f64::from(start != 0) + 20_000.0 * ((t - start) / 30) as f64, 0.0]));
+        }
+        let (_dir, mut conns) = with_rows("totals-roam-in-bucket", rows);
+        maintenance(&mut conns, RUN.0 + RUN.1 + ROLLUP_GRACE_SECS, false);
+        let m = &conns[Db::Metrics as usize];
+        assert_eq!(rolled_up(m, "client_stats_5m", "roams", 1200), ("ap1".to_string(), -40.0), "not its last row's AP");
+        assert_eq!(rolled_up(m, "client_stats_5m", "roams", 2100), ("ap3".to_string(), -70.0));
+        // Each AP's rolled-up share is the rise of the buckets credited to it; all of them the client's
+        // whole rise over the raw rows they hold, as the raw tier counts it.
+        let on = |rises: &crate::insights::ClientRises, ap: &str| rises["roams"].iter().filter(|(a, _)| a == ap).map(|(_, sums)| sums[0]).sum::<f64>();
+        let raw = crate::insights::client_rises(m, 0, RUN.0 + 300, RUN.0 + 3599).unwrap();
+        let rolled = crate::insights::client_rises(m, 1, RUN.0 + 300, RUN.0 + 3300).unwrap();
+        let sum = |rises: &crate::insights::ClientRises| ["ap1", "ap2", "ap3"].map(|ap| on(rises, ap)).iter().sum::<f64>();
+        assert_eq!(sum(&rolled), sum(&raw));
+        assert_eq!(["ap1", "ap2", "ap3"].map(|ap| on(&rolled, ap)), [20_000.0 * 39.0, 20_000.0 * 20.0, 20_000.0 * 49.0]);
+        // The hour's row is its last five-minute row's.
+        assert_eq!(rolled_up(m, "client_stats_1h", "roams", 0).0, "ap3");
     }
 
     #[test]
@@ -1989,13 +2101,19 @@ mod tests {
         maintain(&mut conns, 300);
         let (_dir, last) = with_clients("totals-last-values");
         roll_up_last_values(&last, RUN.1);
-        for table in ["client_stats_5m", "client_stats_1h"] {
+        for (table, step) in [("client_stats_5m", 300), ("client_stats_1h", 3600)] {
             // Whole rows of the clients whose counters never went down while they reported often enough to be counted.
             let whole = |conns: &Conns| all_rows(conns, table, "*").into_iter().filter(|r| [Value::Text("steady".into()), Value::Text("brief".into()), Value::Text("late".into())].contains(&r[0])).collect::<Vec<_>>();
             assert!(whole(&conns).len() > 3 * 5 && whole(&conns) == whole(&last), "{table}");
-            // Of every client, all that is not a counter.
-            let rest = "mac, ts, ap_mac, bssid, essid, radio, channel, signal, noise, tx_rate, rx_rate, satisfaction, latency_avg";
-            assert_eq!(all_rows(&conns, table, rest), all_rows(&last, table, rest), "{table}");
+            // Of every client, all that is not a counter; but a bucket of raw rows from more than one AP,
+            // which is the AP's that carried its rise (`total_counters`), and an hour holding one.
+            let mixed: Vec<Vec<Value>> = all_rows(&conns, &format!("(SELECT mac, ts / {step} * {step} AS ts FROM client_stats GROUP BY mac, ts / {step} HAVING COUNT(DISTINCT ap_mac) > 1)"), "*");
+            assert!(mixed.len() >= 2, "{table}: `roamer` and `twice`");
+            let rest = |conns: &Conns| {
+                let of = "mac, ts, ap_mac, bssid, essid, radio, channel, signal, noise, tx_rate, rx_rate, satisfaction, latency_avg";
+                all_rows(conns, table, of).into_iter().filter(|r| !mixed.contains(&r[..2].to_vec())).collect::<Vec<_>>()
+            };
+            assert_eq!(rest(&conns), rest(&last), "{table}");
             assert!(all_rows(&conns, table, "*") != all_rows(&last, table, "*"), "{table}: a counter that started again is kept as a total");
         }
     }
@@ -2156,7 +2274,7 @@ mod tests {
             let (src, dst) = (t.name.to_string(), format!("{}_5m", t.name));
             let keys: Vec<String> = t.keys.iter().map(|k| format!("{k}=?")).collect();
             let keys = keys.join(" AND ");
-            let [before_src, before_dst, update, rows, last_known] = t.totals_sql(&src, &dst);
+            let [before_src, before_dst, update, rows, last_known, credit] = t.totals_sql(&src, &dst);
             assert_eq!(plan(&before_src), format!("SEARCH {src} USING PRIMARY KEY ({keys} AND ts>? AND ts<?)"));
             assert_eq!(plan(&t.last_of_sql(&src)), format!("SEARCH {src} USING PRIMARY KEY ({keys} AND ts>? AND ts<?)"));
             assert_eq!(plan(&before_dst), format!("SEARCH {dst} USING PRIMARY KEY ({keys} AND ts<?)"));
@@ -2164,6 +2282,10 @@ mod tests {
             assert_eq!(plan(&rows), format!("SEARCH {src} USING INDEX {src}_ts (ts>? AND ts<?)"));
             let searches: Vec<String> = steps(&last_known).into_iter().filter(|s| s.starts_with("SEARCH")).collect();
             assert_eq!(searches, vec![format!("SEARCH {dst} USING PRIMARY KEY ({keys} AND ts>? AND ts<?)"); t.counters.len()]);
+            if t.raw_per.is_some() {
+                let searches: Vec<String> = steps(&credit).into_iter().filter(|s| s.starts_with("SEARCH")).collect();
+                assert_eq!(searches, [format!("SEARCH {dst} USING PRIMARY KEY ({keys} AND ts=?)"), format!("SEARCH {src} USING PRIMARY KEY ({keys} AND ts>? AND ts<?)")]);
+            }
         }
     }
 

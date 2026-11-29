@@ -30,7 +30,7 @@ use crate::engine::{Event, EventKind, Input, Live};
 use crate::model::Ts;
 use crate::settings::doc_mac;
 
-/// How long an AP has to come back with its new key, by the monotonic clock (see [`Adopting::current`]).
+/// How long an AP has to come back with its new key, by the clock that counts a suspend (see [`Adopting::current`]).
 pub const ADOPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 /// How long a forgotten AP has to report once more (and reset itself): the longest
 /// inform interval apctl asks for, twice (one inform may be missed), and 30 s for the
@@ -63,10 +63,11 @@ pub struct Pending {
     pub known: bool,
     /// When it was first heard from, by the wall clock (as listed).
     pub first_seen: Ts,
-    /// When it was last heard from, by the monotonic clock, which its silence is measured by
-    /// ([`PENDING_QUIET`], [`PENDING_TIMEOUT`]), as an adoption's time is: a jump of the wall
-    /// clock (the host suspended, the clock set) neither drops it nor keeps it longer.
-    pub heard: std::time::Instant,
+    /// When it was last heard from, by the clock that counts a suspend ([`clock::Boot`]), which
+    /// its silence is measured by ([`PENDING_QUIET`], [`PENDING_TIMEOUT`]), as an adoption's time
+    /// is: a step of the wall clock neither drops it nor keeps it longer, and the time the host
+    /// was suspended counts as silence, as it is (the AP was not heard meanwhile).
+    pub heard: clock::Boot,
     /// Where its informs come from (see `auth::sender`).
     pub source: IpAddr,
     /// Its last inform (as `pending_inform` keeps it), to build its record
@@ -89,12 +90,12 @@ struct PendingView<'a> {
 
 impl Pending {
     /// How long it has not been heard from at `at`.
-    fn quiet(&self, at: std::time::Instant) -> std::time::Duration {
-        at.saturating_duration_since(self.heard)
+    fn quiet(&self, at: clock::Boot) -> std::time::Duration {
+        at.since(self.heard)
     }
 
     /// Whether it is still listed at `at`: heard from within [`PENDING_TIMEOUT`].
-    fn current(&self, at: std::time::Instant) -> bool {
+    fn current(&self, at: clock::Boot) -> bool {
         self.quiet(at) < PENDING_TIMEOUT
     }
 
@@ -177,7 +178,7 @@ impl Claim<'_> {
     pub fn take(live: &RwLock<Live>, mac: Mac) -> Result<Claim<'_>, ApiError> {
         let mut l = live.write().unwrap();
         let a = &mut l.adoption;
-        if a.adopting.get(&mac).is_some_and(|x| x.current(std::time::Instant::now())) || !a.starting.insert(mac) {
+        if a.adopting.get(&mac).is_some_and(|x| x.current(clock::Boot::now())) || !a.starting.insert(mac) {
             return Err(ApiError::conflict("this AP is being adopted already"));
         }
         Ok(Claim { live, mac, released: false })
@@ -203,9 +204,10 @@ impl Drop for Claim<'_> {
 pub struct Adopting {
     /// When it started, by the wall clock (as listed).
     pub since: Ts,
-    /// When it started, by the monotonic clock, which its time is up by: a jump of the
-    /// wall clock (the host suspended, the clock set) neither ends it nor makes it longer.
-    pub started: std::time::Instant,
+    /// When it started, by the clock that counts a suspend ([`clock::Boot`]), which its time is
+    /// up by: a step of the wall clock neither ends it nor makes it longer, and a suspend counts,
+    /// so one pressed before the host slept is over when it wakes, as the AP's wait for its key is.
+    pub started: clock::Boot,
     /// Adopted over SSH with the key its record had: the key reaches the AP
     /// over SSH, and is never handed out sealed with the factory key (anyone
     /// could ask for it under the AP's MAC, and read what earlier pushes sent
@@ -216,12 +218,12 @@ pub struct Adopting {
 impl Adopting {
     /// One starting now.
     pub fn new(kept_key: bool) -> Self {
-        Adopting { since: clock::now_ts(), started: std::time::Instant::now(), kept_key }
+        Adopting { since: clock::now_ts(), started: clock::Boot::now(), kept_key }
     }
 
     /// Whether it is still under way at `at`: the AP has [`ADOPT_TIMEOUT`] to come back with its key.
-    pub fn current(&self, at: std::time::Instant) -> bool {
-        at.saturating_duration_since(self.started) < ADOPT_TIMEOUT
+    pub fn current(&self, at: clock::Boot) -> bool {
+        at.since(self.started) < ADOPT_TIMEOUT
     }
 }
 
@@ -279,14 +281,14 @@ pub fn pending_inform(payload: &Value) -> Value {
 
 /// Records an inform from an AP waiting for adoption (see `pending_inform`),
 /// sent from `source` and heard at `now` by the wall clock and at `at` by the
-/// monotonic one; true the first time it is listed. When its source's
+/// one that counts a suspend; true the first time it is listed. When its source's
 /// allowance or the list is full, a new AP makes room only by dropping one that
 /// has gone quiet (not heard from for [`PENDING_QUIET`]), the one heard from
 /// longest ago: of its source's, else of all; or, in a full list, one of a source
 /// that holds more than its share (see `fair_share`). Otherwise it stays unlisted
 /// (false: nothing to tell of) until a listed one is adopted or goes quiet, so
 /// APs behind one address do not push each other out with every inform.
-pub fn note_pending(live: &mut Live, payload: Value, known: bool, now: Ts, at: std::time::Instant, source: IpAddr) -> bool {
+pub fn note_pending(live: &mut Live, payload: Value, known: bool, now: Ts, at: clock::Boot, source: IpAddr) -> bool {
     let Some(mac) = payload["mac"].as_str().and_then(|m| m.parse::<Mac>().ok()) else { return false };
     let source = crate::auth::sender(source);
     let pending = &mut live.adoption.pending;
@@ -332,10 +334,10 @@ fn fair_share(pending: &BTreeMap<Mac, Pending>, source: IpAddr) -> Option<Mac> {
 }
 
 /// Forgets pending APs not heard from for a while, and adoptions that timed
-/// out, both by the monotonic clock. Forgets that timed out are finished by [`spawn`].
+/// out, both by the clock that counts a suspend. Forgets that timed out are finished by [`spawn`].
 pub fn expire(live: &mut Live, now: clock::Reading) {
-    live.adoption.pending.retain(|_, p| p.current(now.at));
-    live.adoption.adopting.retain(|_, a| a.current(now.at));
+    live.adoption.pending.retain(|_, p| p.current(now.boot));
+    live.adoption.adopting.retain(|_, a| a.current(now.boot));
 }
 
 /// What `radio_table` reads of each radio in an inform's `radio_table`.
@@ -531,7 +533,7 @@ const JUMP_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 /// before this jump, which never is. After [`JUMP_WAIT`] the loop judges anyway, and says so.
 /// A step back is not waited for: until the engine moves their times back, the forgets look
 /// newer than they are, so none is judged early. The pending APs and the adoptions go by
-/// the monotonic clock, so a jump cannot fool them: every round drops those timed out,
+/// the clock that counts a suspend, so a jump cannot fool them: every round drops those timed out,
 /// waiting or not ([`Rounds::run`]).
 pub(crate) struct Rounds {
     last: clock::Reading,
@@ -616,7 +618,7 @@ pub async fn pending(State(s): State<AppState>) -> Json<Value> {
     let (pending, adopting, forgetting) = {
         let live = s.live.read().unwrap();
         let a = &live.adoption;
-        let at = std::time::Instant::now();
+        let at = clock::Boot::now();
         let pending: Vec<Pending> = a.pending.values().filter(|p| p.current(at)).cloned().collect();
         let adopting: Vec<(Mac, Ts)> = a.adopting.iter().filter(|(_, a)| a.current(at)).map(|(m, a)| (*m, a.since)).collect();
         (pending, adopting, a.forgetting.len())
@@ -746,7 +748,7 @@ mod tests {
         live.write().unwrap().adoption.adopting.insert(mac, Adopting::new(false));
         assert!(Claim::take(&live, mac).is_err(), "Adopt pressed: an adoption over SSH is refused too");
         // One that timed out is no adoption under way.
-        live.write().unwrap().adoption.adopting.insert(mac, Adopting { started: std::time::Instant::now().checked_sub(ADOPT_TIMEOUT).unwrap(), ..Adopting::new(false) });
+        live.write().unwrap().adoption.adopting.insert(mac, Adopting { started: clock::Boot::now() - ADOPT_TIMEOUT, ..Adopting::new(false) });
         let Ok(claim) = Claim::take(&live, mac) else { panic!("a timed-out adoption holds no claim") };
         assert!(Claim::take(&live, mac).is_err(), "its record edit is under way");
         // Released within the caller's write: no second lock is taken.
@@ -1024,7 +1026,7 @@ mod tests {
         assert!(note(&mut live, pending_inform(&big), 100, SRC));
         assert!(!note(&mut live, pending_inform(&big), 110, SRC), "only new the first time");
         let p = &live.adoption.pending[&"02:00:00:00:00:09".parse().unwrap()];
-        assert_eq!((p.first_seen, p.heard, p.payload["model"].as_str()), (100, mono(110), Some("U6M")));
+        assert_eq!((p.first_seen, p.heard, p.payload["model"].as_str()), (100, boot(110), Some("U6M")));
         // Listed with what the adoption page shows of it.
         let v = serde_json::to_value(p.view()).unwrap();
         assert_eq!(v.as_object().unwrap().keys().collect::<Vec<_>>(), ["first_seen", "hostname", "ip", "known", "mac", "model", "model_display", "version"]);
@@ -1053,9 +1055,73 @@ mod tests {
         *BASE.get_or_init(std::time::Instant::now) + std::time::Duration::from_secs(t as u64)
     }
 
-    /// An inform of a pending AP apctl never had, heard at `t` by the wall clock and by [`mono`].
+    /// The clock that counts a suspend at [`mono`] `t`, the host never suspended (`clock::Reading::awake`).
+    fn boot(t: Ts) -> clock::Boot {
+        clock::Reading::awake(t, mono(t)).boot
+    }
+
+    /// An inform of a pending AP apctl never had, heard at `t` by the wall clock and by [`boot`].
     fn note(live: &mut Live, payload: Value, t: Ts, source: IpAddr) -> bool {
-        note_pending(live, payload, false, t, mono(t), source)
+        note_pending(live, payload, false, t, boot(t), source)
+    }
+
+    #[test]
+    fn a_suspend_counts_against_adoptions_and_pending_aps_and_a_step_of_the_wall_clock_does_not() {
+        let adopted: Mac = "02:00:00:00:00:0a".parse().unwrap();
+        // A pending AP heard and Adopt pressed at 0.
+        let live = || {
+            let mut live = Live::default();
+            assert!(note(&mut live, pending_inform(&inform()), 0, SRC));
+            live.adoption.adopting.insert(adopted, Adopting { since: 0, started: boot(0), kept_key: false });
+            live
+        };
+        let held = |live: &Live| (live.adoption.pending.len(), live.adoption.adopting.len());
+        // The host suspended for eight hours 60 s on: on waking the monotonic clock has measured 60 s, the boot clock 8 h more.
+        let mut slept = live();
+        let woke = clock::Reading { wall: 60 + 8 * 3600, at: mono(60), boot: boot(60) + std::time::Duration::from_secs(8 * 3600) };
+        expire(&mut slept, woke);
+        assert_eq!(held(&slept), (0, 0), "both timed out in the suspend");
+        // The wall clock set an hour either way 60 s on: neither ends, nor lasts longer.
+        for step in [3600, -3600] {
+            let mut stepped = live();
+            let at = |t: Ts| clock::Reading::awake(t + step, mono(t));
+            expire(&mut stepped, at(60));
+            assert_eq!(held(&stepped), (1, 1), "{step}: neither ended by the step");
+            expire(&mut stepped, at(ADOPT_TIMEOUT.as_secs() as Ts - 1));
+            assert_eq!(held(&stepped), (1, 1), "{step}");
+            expire(&mut stepped, at(ADOPT_TIMEOUT.as_secs() as Ts));
+            assert_eq!(held(&stepped), (1, 0), "{step}: the adoption's five minutes are up on time");
+            expire(&mut stepped, at(PENDING_TIMEOUT.as_secs() as Ts - 1));
+            assert_eq!(held(&stepped), (1, 0), "{step}");
+            expire(&mut stepped, at(PENDING_TIMEOUT.as_secs() as Ts));
+            assert_eq!(held(&stepped), (0, 0), "{step}: the pending AP's ten minutes are up on time");
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_aps_heard_before_a_suspend_are_gone_on_waking() {
+        let (s, _engine, _dir) = crate::api::tests::state();
+        let ap = |n: u8| {
+            let mut p = inform();
+            p["mac"] = json!(format!("02:00:00:00:00:{n:02x}"));
+            pending_inform(&p)
+        };
+        // Four listed from one source ten seconds before the host was suspended for eight hours.
+        let (slept, now) = (std::time::Duration::from_secs(8 * 3600 + 10), clock::now_ts());
+        {
+            let mut live = s.live.write().unwrap();
+            for n in 0..4 {
+                assert!(note_pending(&mut live, ap(n), false, now - 8 * 3600 - 10, clock::Boot::now() - slept, SRC));
+            }
+        }
+        // The page lists none, before the forget loop's next round drops them.
+        let Json(v) = pending(State(s.clone())).await;
+        assert_eq!(v["pending"], json!([]));
+        // A fifth AP of the source is listed at once, as new: the four have gone quiet.
+        let mut live = s.live.write().unwrap();
+        assert!(note_pending(&mut live, ap(4), false, now, clock::Boot::now(), SRC));
+        expire(&mut live, clock::Reading::now());
+        assert_eq!(live.adoption.pending.keys().map(Mac::to_string).collect::<Vec<_>>(), ["02:00:00:00:00:04"]);
     }
 
     #[tokio::test]
@@ -1066,9 +1132,9 @@ mod tests {
             p["mac"] = json!(format!("02:00:00:00:00:{n:02x}"));
             pending_inform(&p)
         };
-        // Four listed from one source ten seconds ago, then the wall clock jumps ten minutes ahead
-        // (the host suspended, or the clock set): no time passed for them by the monotonic clock.
-        let (heard, now) = (std::time::Instant::now().checked_sub(std::time::Duration::from_secs(10)).unwrap(), clock::now_ts());
+        // Four listed from one source ten seconds ago, then the wall clock is set ten minutes ahead:
+        // no time passed for them by the clock that counts a suspend.
+        let (heard, now) = (clock::Boot::now() - std::time::Duration::from_secs(10), clock::now_ts());
         let before = now - 600 - 10;
         {
             let mut live = s.live.write().unwrap();
@@ -1076,9 +1142,9 @@ mod tests {
                 assert!(note_pending(&mut live, ap(n), false, before, heard, SRC));
             }
             // Before the engine's next input a fifth AP of the source informs: it takes no place, so none is pushed out and announced again.
-            assert!(!note_pending(&mut live, ap(4), false, now, std::time::Instant::now(), SRC));
+            assert!(!note_pending(&mut live, ap(4), false, now, clock::Boot::now(), SRC));
             for n in 0..4 {
-                assert!(!note_pending(&mut live, ap(n), false, now, std::time::Instant::now(), SRC), "{n}");
+                assert!(!note_pending(&mut live, ap(n), false, now, clock::Boot::now(), SRC), "{n}");
             }
             assert_eq!(live.adoption.pending.values().map(|p| p.first_seen).collect::<Vec<_>>(), [before; 4], "listed since before the jump");
         }
@@ -1215,12 +1281,12 @@ mod tests {
         let (adopted, forgot): (Mac, Mac) = ("02:00:00:00:00:0a".parse().unwrap(), "02:00:00:00:00:0b".parse().unwrap());
         let mut live = Live::default();
         assert!(note(&mut live, pending_inform(&inform()), 0, SRC));
-        live.adoption.adopting.insert(adopted, Adopting { since: 300, started: mono(300), kept_key: false });
+        live.adoption.adopting.insert(adopted, Adopting { since: 300, started: boot(300), kept_key: false });
         live.adoption.forgetting.insert(forgot, 585);
         let mut rounds = Rounds::new(at(580, 580));
         assert_eq!(rounds.run(&mut live, at(590, 590)), []);
         assert_eq!((live.adoption.pending.len(), live.adoption.adopting.len(), live.adoption.forgetting.len()), (1, 1, 1), "none timed out yet");
-        // The next round, the pending AP 600 s and the adoption 300 s on by the monotonic clock.
+        // The next round, the pending AP 600 s and the adoption 300 s on by the boot clock.
         assert_eq!(rounds.run(&mut live, at(600 + 900, 600)), [], "the forget, overdue by the wall clock, waits for the engine");
         assert!(live.adoption.pending.is_empty(), "PENDING_TIMEOUT is up");
         assert!(live.adoption.adopting.is_empty(), "ADOPT_TIMEOUT is up");

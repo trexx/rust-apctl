@@ -705,7 +705,7 @@ pub async fn inform(
     let (state, busy) = {
         let live = active.live.read().unwrap();
         let a = &live.adoption;
-        (live.state.clone(), a.pending.contains_key(&mac) || a.adopting.get(&mac).is_some_and(|x| x.current(std::time::Instant::now())) || a.forgetting.contains_key(&mac))
+        (live.state.clone(), a.pending.contains_key(&mac) || a.adopting.get(&mac).is_some_and(|x| x.current(clock::Boot::now())) || a.forgetting.contains_key(&mac))
     };
     let (device_key, pinned) = crate::adopt::device_key(state.as_deref(), &active.keys, &mac).map_or((None, false), |(k, gcm)| (Some(k), gcm));
     drop(state);
@@ -743,7 +743,7 @@ pub async fn inform(
 async fn factory_key_inform(active: &Arc<Active>, ts: Ts, caller: Caller, payload: Value, known: bool, permit: OwnedSemaphorePermit) -> Response {
     let mac = caller.mac;
     // One that timed out is no adoption (`expire` drops it within seconds).
-    let adopting = active.live.read().unwrap().adoption.adopting.get(&mac).copied().filter(|a| a.current(std::time::Instant::now()));
+    let adopting = active.live.read().unwrap().adoption.adopting.get(&mac).copied().filter(|a| a.current(clock::Boot::now()));
     if known && adopting.is_some_and(|a| a.kept_key) {
         // Adopted over SSH with the key it had: that key went over SSH, and
         // is not for whoever sends a factory-key inform under the AP's MAC.
@@ -778,7 +778,7 @@ async fn factory_key_inform(active: &Arc<Active>, ts: Ts, caller: Caller, payloa
     let inform = crate::adopt::pending_inform(&payload);
     drop(payload);
     let data = json!({ "model": inform["model"], "ip": inform["ip"], "known": known });
-    let new = crate::adopt::note_pending(&mut active.live.write().unwrap(), inform, known, ts, std::time::Instant::now(), caller.source);
+    let new = crate::adopt::note_pending(&mut active.live.write().unwrap(), inform, known, ts, clock::Boot::now(), caller.source);
     if new {
         tracing::info!("{mac}: {} informing from {}", if known { "reset AP (adoption required)" } else { "AP waiting for adoption" }, caller.peer);
         let _ = active.engine.send(Input::Note(Event::device(ts, EventKind::ApPending, mac, data))).await;
@@ -800,7 +800,7 @@ async fn managed_inform(active: &Arc<Active>, ts: Ts, caller: Caller, payload: V
     let (was_adopting, forgetting) = if busy {
         let mut live = active.live.write().unwrap();
         live.adoption.pending.remove(&mac);
-        (live.adoption.adopting.remove(&mac).is_some_and(|a| a.current(std::time::Instant::now())), live.adoption.forgetting.remove(&mac).is_some())
+        (live.adoption.adopting.remove(&mac).is_some_and(|a| a.current(clock::Boot::now())), live.adoption.forgetting.remove(&mac).is_some())
     } else {
         (false, false)
     };
@@ -1645,7 +1645,7 @@ mod tests {
         inform_as_ap(&rig, &payload, DEFAULT_KEY, GCM_ZLIB).await;
         assert!(rig.active.adoption_cfgs.lock().unwrap().contains_key(&new));
         // Timed out, though `expire` has not dropped it yet: no adoption any more.
-        rig.live.write().unwrap().adoption.adopting.insert(new, crate::adopt::Adopting { started: std::time::Instant::now().checked_sub(crate::adopt::ADOPT_TIMEOUT).unwrap(), ..crate::adopt::Adopting::new(false) });
+        rig.live.write().unwrap().adoption.adopting.insert(new, crate::adopt::Adopting { started: clock::Boot::now() - crate::adopt::ADOPT_TIMEOUT, ..crate::adopt::Adopting::new(false) });
         let (status, _) = inform_as_ap(&rig, &payload, DEFAULT_KEY, GCM_ZLIB).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert!(rig.active.adoption_cfgs.lock().unwrap().is_empty());
@@ -1663,9 +1663,9 @@ mod tests {
             let mut state = live.state.as_deref().cloned().unwrap();
             crate::adopt::adopt_device(&mut state, &new, &payload).unwrap();
             live.state = Some(Arc::new(state));
-            // Adopt pressed a minute ago; the wall clock has jumped six minutes ahead since (the host
-            // was suspended), and the engine has had no input to find it at.
-            let started = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(60)).unwrap();
+            // Adopt pressed a minute ago; the wall clock has been set six minutes ahead since, and
+            // the engine has had no input to find it at.
+            let started = clock::Boot::now() - std::time::Duration::from_secs(60);
             live.adoption.adopting.insert(new, crate::adopt::Adopting { since: clock::now_ts() - 60 - 360, started, kept_key: false });
         }
         let key_hex = crate::adopt::device_doc(rig.live.read().unwrap().state.as_deref().unwrap(), &new).unwrap()["x_authkey"].as_str().unwrap().to_string();
@@ -1677,6 +1677,30 @@ mod tests {
         let (_, reply) = inform_as_ap(&rig, &payload, inform::parse_key(&key_hex).unwrap(), GCM_ZLIB).await;
         assert!(reply.unwrap().1["system_cfg"].as_str().is_some_and(|c| c.lines().count() > 100));
         assert!(rig.live.read().unwrap().adoption.adopting.is_empty() && rig.active.adoption_cfgs.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_adoption_pressed_before_a_suspend_is_over_on_waking() {
+        let Some(_) = fixtures() else { return };
+        let rig = rig(true, None);
+        let new: Mac = "02:00:00:00:00:09".parse().unwrap();
+        let mut payload = ap_payload("1");
+        payload["mac"] = json!(new.to_string());
+        {
+            let mut live = rig.live.write().unwrap();
+            let mut state = live.state.as_deref().cloned().unwrap();
+            crate::adopt::adopt_device(&mut state, &new, &payload).unwrap();
+            live.state = Some(Arc::new(state));
+            // Adopt pressed 60 s before the host was suspended for eight hours: the monotonic clock
+            // measured the 60 s, the clock that counts a suspend 8 h more.
+            let (asleep, slept) = (60 + 8 * 3600, std::time::Duration::from_secs(60 + 8 * 3600));
+            live.adoption.adopting.insert(new, crate::adopt::Adopting { since: clock::now_ts() - asleep, started: clock::Boot::now() - slept, kept_key: false });
+        }
+        // A factory-key inform under its MAC on waking is not given the AP's new key, and is listed for adoption.
+        let (status, _) = inform_as_ap(&rig, &payload, DEFAULT_KEY, GCM_ZLIB).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(rig.active.adoption_cfgs.lock().unwrap().is_empty(), "no mgmt_cfg with its key");
+        assert!(rig.live.read().unwrap().adoption.pending.get(&new).is_some_and(|p| p.known));
     }
 
     #[tokio::test]

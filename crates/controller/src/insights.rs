@@ -278,7 +278,8 @@ fn client_rises_sql(suffix: &str) -> String {
 /// What each client's counters rose by from `from` to `to`, per AP. A step counts
 /// for the AP of its later sample. Rolled up, a counter is a total that goes on
 /// across a move, so a step is taken between a client's consecutive samples
-/// whichever AP each was on. Raw, a client's counters are per association with one
+/// whichever AP each was on; a bucket's sample is of the AP that carried most of its
+/// rise (`store::Table::total_counters`), not of one still listing the client. Raw, a client's counters are per association with one
 /// AP (`store::Table::raw_per`), so a step is taken from its last sample on the same
 /// AP: one that starts again on a move counts nothing, and an AP that still lists a
 /// client gone to another counts only what it saw itself; a client back on an AP after

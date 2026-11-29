@@ -1840,10 +1840,9 @@ impl Engine {
     /// finished without the reset for the time the clock skipped, nor put off by a step
     /// back), and the times of the APs' last reported uptimes (`uptimes`) are moved by the
     /// step of the wall clock in the jump (`Jump::step`): an AP's uptime ran on while the host
-    /// was suspended, and made no step of the clock. An adoption and a pending AP's silence
-    /// go by the monotonic clock (`Adopting::started`, `Pending::heard`), and the clients'
-    /// association starts by the one that counts a suspend (`ClientView::assoc_start`):
-    /// nothing to move.
+    /// was suspended, and made no step of the clock. An adoption, a pending AP's silence
+    /// (`Adopting::started`, `Pending::heard`) and the clients' association starts
+    /// (`ClientView::assoc_start`) go by the clock that counts a suspend: nothing to move.
     ///
     /// Only what was set before the jump is moved. The jump is found at the input after it
     /// (in shadow mode, at the first after the capture shows it: see `read_clock`), so a forget
@@ -3310,14 +3309,14 @@ mod tests {
         h.engine.handle(Input::Tick(jumped));
         let mut live = h.live.write().unwrap();
         assert_eq!(live.adoption.forgetting[&ap1], 605);
-        let started = live.adoption.adopting[&ap2].started;
+        let (started, mono) = (live.adoption.adopting[&ap2].started, std::time::Instant::now());
         assert_eq!(live.adoption.adopting[&ap2].since, 5, "shown as it started");
         // Not finished without the reset, nor the adoption timed out, for the time the clock skipped.
-        let at = |wall: Ts, after: std::time::Duration| Reading::awake(wall, started + after);
+        let at = |wall: Ts, after: std::time::Duration| Reading { wall, at: mono, boot: started + after };
         assert!(overdue(&mut live, at(jumped, std::time::Duration::from_secs(5))).is_empty());
         assert!(live.adoption.adopting.contains_key(&ap2));
         assert_eq!(overdue(&mut live, at(605 + FORGET_TIMEOUT, std::time::Duration::from_secs(5))), [ap1], "once its own time is up");
-        assert!(live.adoption.adopting.contains_key(&ap2), "the adoption's is the monotonic clock's");
+        assert!(live.adoption.adopting.contains_key(&ap2), "the adoption's is the boot clock's, which the step left alone");
         overdue(&mut live, at(jumped, ADOPT_TIMEOUT));
         assert!(live.adoption.adopting.is_empty());
     }
@@ -3330,7 +3329,7 @@ mod tests {
         h.engine.handle(Input::Tick(5));
         let (aps, source) = (["02:00:00:00:00:07", "02:00:00:00:00:08", "02:00:00:00:00:09"], "192.0.2.1".parse().unwrap());
         for ap in aps {
-            assert!(note_pending(&mut h.live.write().unwrap(), json!({ "mac": ap, "model": "U6M" }), false, 5, std::time::Instant::now(), source));
+            assert!(note_pending(&mut h.live.write().unwrap(), json!({ "mac": ap, "model": "U6M" }), false, 5, crate::clock::Boot::now(), source));
         }
         // Fifteen minutes on in five seconds, found at the next tick.
         let jumped = 10 + 900;
@@ -3341,7 +3340,7 @@ mod tests {
         assert!(overdue(&mut live, crate::clock::Reading::awake(jumped + 10, std::time::Instant::now())).is_empty());
         assert_eq!(live.adoption.pending.len(), 3);
         for ap in aps {
-            assert!(!note_pending(&mut live, json!({ "mac": ap, "model": "U6M" }), false, jumped + 20, std::time::Instant::now(), source), "{ap}");
+            assert!(!note_pending(&mut live, json!({ "mac": ap, "model": "U6M" }), false, jumped + 20, crate::clock::Boot::now(), source), "{ap}");
         }
     }
 
@@ -3726,7 +3725,7 @@ mod tests {
         {
             let mut live = h.live.write().unwrap();
             live.adoption.forgetting.insert(ap1, 5);
-            note_pending(&mut live, json!({ "mac": "02:00:00:00:00:07", "model": "U6M" }), false, 5, base, "192.0.2.1".parse().unwrap());
+            note_pending(&mut live, json!({ "mac": "02:00:00:00:00:07", "model": "U6M" }), false, 5, Reading::awake(5, base).boot, "192.0.2.1".parse().unwrap());
         }
         let at = |wall: Ts, mono: u64| Reading::awake(wall, base + std::time::Duration::from_secs(mono));
         let mut rounds = Rounds::new(at(5, 0));
