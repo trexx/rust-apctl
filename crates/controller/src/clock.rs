@@ -95,6 +95,10 @@ pub struct Jump {
     pub wall: Ts,
     /// The seconds the monotonic clock measured since the reading before.
     measured: Ts,
+    /// The seconds it measured since the reader's last reading, in which the engine's time made
+    /// the jump (see [`Jumps::read`]): all of `measured`, unless the jump was held for a capture
+    /// to show it.
+    made_in: Ts,
     /// How long the host was suspended between the two readings ([`Boot`] measured more
     /// than the monotonic clock): the part of a jump ahead that is no step of the wall clock.
     pub slept: std::time::Duration,
@@ -105,7 +109,7 @@ impl Jump {
     /// from `wall − measured` to `wall`, one second more either side for the rounding of the
     /// readings to whole seconds; any other time was read before it. (A gap between the two
     /// readings longer than the jump would blur the two: those who read the clocks do it far
-    /// more often.)
+    /// more often.) A time on the engine's clock is told by [`Jump::on_engine`].
     pub fn before(&self, t: Ts) -> bool {
         t < self.wall - self.measured - 1 || t > self.wall + 1
     }
@@ -116,6 +120,17 @@ impl Jump {
     /// reading after a jump ahead, or below what the clock read since a step back, is not.
     pub fn queued_before(&self, t: Ts, wall: Ts) -> bool {
         if self.by > 0 { t < self.wall - self.measured - 1 } else { t > wall.max(self.wall) + 1 }
+    }
+
+    /// The jump as the engine's time made it, to tell a time on the engine's clock by (told on
+    /// the wall clock: with the capture's lag at the reading added). Since the jump, that clock
+    /// read only what it read since the reader's last reading: outside a jump held for a capture
+    /// to show it, all of `measured`. A held one is measured from the reading before the step of
+    /// the wall clock, up to [`FOLLOW`] earlier, while the engine's clock ran on as it was until
+    /// the capture showed the step: a time it read in that span, before the step or after, was
+    /// read before the jump.
+    pub fn on_engine(self) -> Jump {
+        Jump { measured: self.made_in, ..self }
     }
 
     /// The part of the jump that is a step of the wall clock, either way: the jump less the time
@@ -135,7 +150,7 @@ pub fn jump(last: Reading, now: Reading) -> Option<Jump> {
     let measured = Ts::try_from(mono.as_secs()).unwrap_or(Ts::MAX);
     let by = now.wall.saturating_sub(last.wall).saturating_sub(measured);
     let slept = now.boot.since(last.boot).saturating_sub(mono);
-    (!(-JUMP_SECS..=JUMP_SECS).contains(&by)).then_some(Jump { by, wall: now.wall, measured, slept })
+    (!(-JUMP_SECS..=JUMP_SECS).contains(&by)).then_some(Jump { by, wall: now.wall, measured, made_in: measured, slept })
 }
 
 /// How long a jump of the wall clock waits for the engine's time to make it too (see
@@ -181,16 +196,21 @@ impl<T: Copy> Jumps<T> {
     /// host's clock only from the capture's next inform, and only if the capture is on that
     /// clock (a capture taken on another host, with its own clock, does not): until then, for
     /// up to [`FOLLOW`], the jump is measured from the reading before it, then given up. The
-    /// amount is the wall clock's either way.
+    /// amount is the wall clock's either way. The engine's time made it since the last reading
+    /// (at that one it had not, or the jump would have been found there): [`Jump::on_engine`].
     pub fn read(&mut self, read: Reading, now: Option<Ts>, note: T) -> Found<T> {
         let last = std::mem::replace(&mut self.last, now.map(|now| (read, now, note)));
         let Some(now) = now else {
             self.held = None;
             return Found::Nothing;
         };
+        let last_at = last.map(|(r, ..)| r.at);
         let Some((from, then, noted)) = self.held.take().or(last) else { return Found::Nothing };
-        let Some(j) = jump(from, read) else { return Found::Nothing };
+        let Some(mut j) = jump(from, read) else { return Found::Nothing };
         if jump(Reading { wall: then, ..from }, Reading { wall: now, ..read }).is_some_and(|m| m.by.signum() == j.by.signum()) {
+            if let Some(at) = last_at {
+                j.made_in = j.made_in.min(Ts::try_from(read.at.saturating_duration_since(at).as_secs()).unwrap_or(Ts::MAX));
+            }
             Found::Jump(j, noted)
         } else if read.at.saturating_duration_since(from.at) > FOLLOW {
             Found::Alone(j)
@@ -381,6 +401,19 @@ mod tests {
         let mut j = Jumps::default();
         j.read(at(1000, 0), Some(900), 1);
         assert_eq!(found(j.read(at(1005, 5), Some(1005), 2)), None);
+        // A step a minute back that a capture 10 s behind shows 110 s on, found at the reading 120 s on: the engine's clock
+        // ran on as it was until the reading before, so what it read before that one is before the jump.
+        let mut j = Jumps::default();
+        for mono in [0, 30, 60, 90] {
+            assert_eq!(j.read(at(1000 + mono as Ts - if mono > 0 { 60 } else { 0 }, mono), Some(990 + mono as Ts), ()), Found::Nothing);
+        }
+        let Found::Jump(held, ()) = j.read(at(1060, 120), Some(1050), ()) else { panic!("found") };
+        assert_eq!(held.by, -60);
+        // The engine's times at 0, 60 and 90 s on (on its clock as it was) and 115 s on (as it is), with the lag added.
+        let engine = [990, 1050, 1080, 1045].map(|t| t + 10);
+        assert_eq!(engine.map(|t| held.before(t)), [false, false, true, false], "on the wall clock: since the reading before the step");
+        assert_eq!(engine.map(|t| held.on_engine().before(t)), [true, false, true, false], "since the reading before this one; 60 s on reads as the clock now does");
+        assert_eq!(jump(at(1000, 0), at(400, 5)).map(|j| j.on_engine()), jump(at(1000, 0), at(400, 5)), "a jump found at once is the engine's");
         // Nothing across a replay (no engine time).
         let mut j = Jumps::default();
         j.read(at(1000, 0), Some(1000), 1);

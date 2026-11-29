@@ -355,8 +355,9 @@ impl ApWatch {
     /// [`clock::jump`]: the host suspended and resumed, a step of its clock) that the
     /// engine's time made too ([`clock::Jumps::read`]: in shadow mode, a capture on the
     /// host's clock) counts as a restart: an AP not heard from since is given its time
-    /// from now, as after the start. A step back moves the watcher's own times from before it back with
-    /// it (the start, the drops and the alerts sent, "keeps dropping off" included, so its
+    /// from now, as after the start. A step back moves the watcher's own times from before it
+    /// (by the engine's clock, [`clock::Jump::on_engine`]: in shadow mode also those set while
+    /// the capture had not shown the step yet) back with it (the start, the drops and the alerts sent, "keeps dropping off" included, so its
     /// day is the moved time's, the APs' last contact while down, the health alerts'
     /// cooldowns), as the engine does the APs' last contact, so no offline alert, limit or
     /// cooldown is put off by it. A late check, a change of
@@ -381,7 +382,7 @@ impl ApWatch {
             Some(j) if j.by > 0 => self.started = now,
             Some(j) => {
                 // The watcher's times are the engine's: on the wall clock less the capture's lag now.
-                let lag = read.wall - now;
+                let (lag, j) = (read.wall - now, j.on_engine());
                 let mv = |t: &mut Ts| {
                     if j.before(*t + lag) {
                         *t += j.by;
@@ -1733,6 +1734,37 @@ mod tests {
             check_at(&mut w, base, 1300 + OFFLINE_AFTER + moved, 1305 + OFFLINE_AFTER + BACK, 270 + OFFLINE_AFTER);
             assert_eq!(told(&mut rx), [("raised", "ap_offline")], "same {same}");
         }
+    }
+
+    #[tokio::test]
+    async fn in_shadow_mode_a_step_back_the_capture_shows_late_moves_the_times_set_before_it_with_it() {
+        let (mut w, _rx, _dir) = watcher();
+        let ap: Mac = "02:00:00:00:00:01".parse().unwrap();
+        let radio = |band: &str| (Key::BusyChannel, Entity::Radio(ap, band.into()));
+        let base = std::time::Instant::now();
+        w.aps.started = 1000;
+        // The capture on the host's clock, 5 s behind it, checked every 30 s. An offline alert sent and a health
+        // alert cleared 30 s before the host's clock is set a minute back, and another cleared at the last check
+        // before it.
+        for now in (1030..=1300).step_by(STATUS_EVERY as usize) {
+            check_at(&mut w, base, now, now + 5, now - 1030);
+        }
+        w.aps.sent.insert(ap, vec![1280]);
+        w.cleared.insert(radio("na"), 1280);
+        w.cleared.insert(radio("ng"), 1300);
+        // The step comes 10 s after that check (the wall clock from 1315 to 1255), and the capture shows it 90 s
+        // later: until then the engine's time runs on as it was.
+        const BACK: Ts = -60;
+        for mono in [300, 330, 360] {
+            check_at(&mut w, base, 1030 + mono, 1035 + mono + BACK, mono);
+        }
+        assert_eq!((w.aps.started, w.aps.sent[&ap][0], w.cleared[&radio("na")]), (1000, 1280, 1280), "nothing moved while it is held");
+        // A health alert cleared on the capture's new time, then the check that finds the step.
+        w.cleared.insert((Key::ConnectFailures, Entity::Site), 1350);
+        check_at(&mut w, base, 1360, 1365, 390);
+        assert_eq!((w.aps.started, w.aps.sent[&ap][0]), (1000 + BACK, 1280 + BACK), "the start and the offline alert's time");
+        assert_eq!((w.cleared[&radio("na")], w.cleared[&radio("ng")]), (1280 + BACK, 1300 + BACK), "the cooldowns from before the step");
+        assert_eq!(w.cleared[&(Key::ConnectFailures, Entity::Site)], 1350, "one from after the capture showed it");
     }
 
     #[tokio::test]
