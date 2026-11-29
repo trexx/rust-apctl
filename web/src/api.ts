@@ -293,14 +293,15 @@ export interface EventPayloads {
   ap_event: { event_string?: string; msg?: string };
   radio_changed: { radio?: string | null; from?: RadioLevels; to?: RadioLevels };
   config_pushed: ConfigPushed;
-  /** `joined`: when the association began (older events lack it). */
-  client_connected: { essid?: string | null; radio?: string | null; channel?: number | null; signal?: number | null; new?: boolean; joined?: number };
+  /** `joined`: when the association began (older events lack it; null when the AP listed no uptime). */
+  client_connected: { essid?: string | null; radio?: string | null; channel?: number | null; signal?: number | null; new?: boolean; joined?: number | null };
   /** `last_seen`, `essid` and `radio`: where and when it was last listed (older events lack them). */
   client_disconnected: {
     reason?: "stale" | "ap_offline" | "not_seen" | "ap_forgotten" | null; connected_for?: number | null; last_signal?: number | null; last_seen?: number; essid?: string | null;
     radio?: string | null;
   };
-  client_roamed: { from?: RoamEndData; to?: RoamEndData; joined?: number };
+  /** `joined`: as a connect's. */
+  client_roamed: { from?: RoamEndData; to?: RoamEndData; joined?: number | null };
   client_renamed: { from?: string | null; to?: string | null };
   /** `mgmt_cfg` is missing from comparisons recorded before it was added. */
   dryrun_compared: { error?: string | null; matches?: boolean; system_cfg?: CfgChange; mgmt_cfg?: CfgChange };

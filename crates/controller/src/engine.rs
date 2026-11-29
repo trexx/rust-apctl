@@ -2370,10 +2370,12 @@ fn retry_pct(prev: &ClientSample, now: &ClientSample) -> Option<f64> {
 }
 
 /// When a listed client's association began on the wall clock: the listing's time less its
-/// uptime (the listing's time without one). The connection views pair a roam the listings
-/// show with the attempt the APs reported for it by this time (`connections::listed_roams`).
-fn joined(ts: Ts, c: &ClientSample) -> Ts {
-    ts - c.uptime.filter(|u| *u >= 0).unwrap_or(0).min(ts)
+/// uptime; none without one. The connection views read a roam the listings show only from an
+/// event with this time, and pair it with the attempt the APs reported for it by it
+/// (`connections::listed_roams`): without uptimes, two APs listing one client (one still
+/// listing it after it left) cannot be told apart, and the live view takes turns between them.
+fn joined(ts: Ts, c: &ClientSample) -> Option<Ts> {
+    c.uptime.filter(|u| *u >= 0).map(|u| ts - u.min(ts))
 }
 
 /// `new`: never seen before (not even in an earlier run).
@@ -2728,25 +2730,29 @@ mod tests {
     #[test]
     fn a_client_taking_turns_on_two_aps_roams_each_time_its_old_ap_listed_it_lately() {
         let mut h = harness();
-        // Both APs report every 10 s; the client is listed by the one `on` says, if any. It
-        // moves between them while listed, then is off for 200 s and back on the other AP,
-        // then off for 450 s and back on the first.
+        // Both APs report every 10 s; the client is listed by the one `on` says, if any, in an
+        // association that began then. It moves between them while listed, then is off for
+        // 200 s and back on the other AP, then off for 450 s and back on the first.
         let on = |t: Ts| match t {
-            0..100 | 400..460 | 1100.. => Some(AP1),
-            100..400 | 650..660 => Some(AP2),
+            0..100 => Some((AP1, 0)),
+            100..400 => Some((AP2, 100)),
+            400..460 => Some((AP1, 400)),
+            650..660 => Some((AP2, 650)),
+            1100.. => Some((AP1, 1100)),
             _ => None,
         };
         for t in (0..1200).step_by(10) {
             for ap in [AP1, AP2] {
-                let listed: &[(&str, &str)] = if on(t) == Some(ap) { &[(C1, if ap == AP1 { "b1" } else { "b2" })] } else { &[] };
-                h.engine.handle(Input::Inform { ts: t, payload: inform(ap, 1000 + t, listed) });
+                let sta: Vec<Value> = on(t).filter(|(a, _)| *a == ap).map(|(_, since)| json!({ "mac": C1, "signal": -60, "uptime": t - since })).into_iter().collect();
+                let vap = json!({ "bssid": if ap == AP1 { "b1" } else { "b2" }, "radio": "na", "channel": 36, "usage": "user", "sta_table": sta });
+                h.engine.handle(Input::Inform { ts: t, payload: json!({ "mac": ap, "uptime": 1000 + t, "vap_table": [vap] }) });
             }
             h.engine.handle(Input::Tick(t + 5));
         }
         let kinds: Vec<_> = events(&mut h).into_iter().filter(|(_, c)| c.is_some()).map(|(k, _)| k).collect();
         assert_eq!(kinds, ["client_connected", "client_roamed", "client_roamed", "client_disconnected", "client_connected", "client_disconnected", "client_connected"]);
-        // Each client event says when the association began (the listing's time, as these
-        // listings have no uptime), and a disconnect when the client was last listed.
+        // Each client event says when the association began (the listing's time less the
+        // client's uptime), and a disconnect when the client was last listed.
         assert_eq!(stored(&h, EventKind::ClientConnected).iter().map(|d| d["joined"].clone()).collect::<Vec<_>>(), [json!(0), json!(650), json!(1100)]);
         assert_eq!(stored(&h, EventKind::ClientDisconnected).iter().map(|d| d["last_seen"].clone()).collect::<Vec<_>>(), [json!(450), json!(650)]);
         // The roams: both moves while listed, and the return 200 s after it was last listed
@@ -2755,6 +2761,22 @@ mod tests {
         let seen: Vec<_> = roams.iter().map(|r| (r.ts, r.join_ts, r.from.ap.as_str(), r.to.ap.as_str(), r.success)).collect();
         assert_eq!(seen, [(100, 100, AP1, AP2, true), (400, 400, AP2, AP1, true), (650, 650, AP1, AP2, true)]);
         assert_eq!(h.store.read(Db::Config, |c| Ok(crate::connections::listed_roams(c, 0, 1200, None)?)).unwrap().len(), 3, "of every client");
+    }
+
+    #[test]
+    fn two_aps_listing_a_client_without_its_uptime_make_no_roams() {
+        let mut h = harness();
+        // For five minutes both APs list the client, without an uptime: the live view takes turns
+        // between them, and no event says when an association began.
+        for t in (0..300).step_by(10) {
+            h.engine.handle(Input::Inform { ts: t, payload: inform(AP1, 1000 + t, &[(C1, "b1")]) });
+            h.engine.handle(Input::Inform { ts: t + 5, payload: inform(AP2, 1000 + t, &[(C1, "b2")]) });
+            h.engine.handle(Input::Tick(t + 6));
+        }
+        let roamed = stored(&h, EventKind::ClientRoamed);
+        assert!(roamed.len() > 50 && roamed.iter().all(|d| d["joined"].is_null()), "{roamed:?}");
+        assert!(stored(&h, EventKind::ClientConnected).iter().all(|d| d["joined"].is_null()));
+        assert_eq!(h.store.read(Db::Config, |c| Ok(crate::connections::listed_roams(c, 0, 300, None)?)).unwrap().len(), 0);
     }
 
     #[test]
