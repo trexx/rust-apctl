@@ -330,6 +330,12 @@ pub(crate) fn generation(wifi_gen: &str, radio: &str) -> Option<&'static str> {
     })
 }
 
+/// How long after a client was last listed the official controller keeps the counters its next
+/// listing is stepped from (its last-known stats of a client expire 300 s after they were last
+/// read): a raw step of a client longer than that adds nothing to the retries by signal, nor its
+/// time ([`client_window`]), as the official's next listing of the client counts none.
+const CLIENT_STATS_KEPT: Ts = 300;
+
 /// The counters a client's steps are read for: [`CLIENT_COLS`], then [`Retries::COLS`].
 const STEP_COLS: [&str; 7] = ["tx_bytes", "rx_bytes", "mcast_tx_pkts", "mcast_rx_pkts", "tx_retries", "wifi_tx_attempts", "wifi_tx_dropped"];
 
@@ -364,7 +370,10 @@ pub(crate) fn client_rises(c: &Connection, tier: usize, from: Ts, to: Ts) -> any
 /// The same steps, with their seconds, are the retries by signal, as the official controller
 /// adds a client's up per inform: each step's TX retries, attempts and drops (those with
 /// attempt counters at both ends) and its seconds go to the AP, band and signal category
-/// ([`signal_category`]) of its later sample. And each sample in the window with a
+/// ([`signal_category`]) of its later sample. Its seconds are those since `from`, and rolled up
+/// at most the tier's step (a row says the client was there in its bucket); raw, a step over
+/// [`CLIENT_STATS_KEPT`], or one across a counter that went down (a new association), adds
+/// nothing, so a client away is not counted for its time away. And each sample in the window with a
 /// satisfaction and a Wi-Fi generation ([`generation`]) is one of its AP, band and generation's:
 /// the official averages its clients' satisfaction per inform so (a roll-up's sample is the
 /// client's average over the bucket, and counts once). A sample without an AP is in neither,
@@ -484,9 +493,13 @@ pub(crate) fn client_window(c: &Connection, tier: usize, from: Ts, to: Ts) -> an
                 for (sum, step) in on.sums.iter_mut().zip(&step) {
                     *sum += step.unwrap_or(0.0);
                 }
-                if let (Some(_), Some(radio), Some(signal)) = (ap_mac, radio, signal) {
+                // Raw, a step after the official's last counters of the client are gone, or across a
+                // counter that started again (a new association), is in none of the retries by signal.
+                let anew = tier == 0 && (ts - pt > CLIENT_STATS_KEPT || prev.iter().zip(now).any(|(p, v)| p.zip(v).is_some_and(|(p, v)| v < p)));
+                if !anew && let (Some(_), Some(radio), Some(signal)) = (ap_mac, radio, signal) {
                     let e = &mut on.band(radio).signal[SIGNAL_CATEGORIES.iter().position(|c| *c == signal_category(signal)).expect("a category")];
-                    e.secs += (ts - pt) as f64;
+                    // From the window's start on, and rolled up no more than the row's bucket: the client was there in it, not since its row before.
+                    e.secs += (ts - pt.max(from)).min(if tier == 0 { Ts::MAX } else { TIERS[tier].step }) as f64;
                     if let (Some(retries), Some(attempts)) = (step[4], step[5]) {
                         e.retries += Retries { retries, attempts, dropped: step[6].unwrap_or(0.0) };
                     }
@@ -1682,6 +1695,42 @@ mod tests {
         // One AP's: `b` had only the client without attempts.
         let b = quality(&w, Some("b"));
         assert_eq!(b["signal"].as_array().unwrap().iter().filter(|e| e["time_pct"] == json!(100.0)).map(|e| (e["radio"].clone(), e["tx_retry_pct"].clone())).collect::<Vec<_>>(), [(json!("all"), Value::Null), (json!("na"), Value::Null)]);
+    }
+
+    #[test]
+    fn a_clients_time_at_its_signal_is_only_the_time_it_was_listed_in_the_window() {
+        let t = TestStore::new("client-quality-time");
+        let c = t.db(Db::Metrics);
+        let row = |table: &str, mac: &str, ts: Ts, tx: f64| {
+            c.execute(
+                &format!("INSERT INTO {table} (mac, ts, ap_mac, radio, signal, tx_bytes, tx_retries, wifi_tx_attempts) VALUES (?1, ?2, 'a', 'na', -45.0, ?3, ?3 / 10, ?3)"),
+                rusqlite::params![mac, ts, tx],
+            )
+            .unwrap();
+        };
+        // The client-seconds at -45 dBm on `a`'s 5 GHz over [from, to], of the one client in it.
+        let secs = |tier: usize, from: Ts, to: Ts| client_window(&c, tier, from, to).unwrap().signal.get(&("a".to_string(), "na".to_string(), 50)).map(|e| e.secs);
+        // Gone 90 minutes and back on the same AP: the step across the absence adds nothing.
+        for (ts, tx) in [(1000, 100.0), (1030, 200.0), (1060, 300.0), (6460, 400.0), (6490, 500.0)] {
+            row("client_stats", "away", ts, tx);
+        }
+        assert_eq!(secs(0, 1000, 7000), Some(60.0 + 30.0));
+        // A new association (its counters started again) within 30 s: that step adds nothing either.
+        for (ts, tx) in [(11_000, 500.0), (11_030, 600.0), (11_060, 10.0), (11_090, 50.0)] {
+            row("client_stats", "anew", ts, tx);
+        }
+        assert_eq!(secs(0, 11_000, 12_000), Some(30.0 + 30.0));
+        // The window's first step counts from its start.
+        for (ts, tx) in [(15_950, 100.0), (16_010, 200.0)] {
+            row("client_stats", "early", ts, tx);
+        }
+        assert_eq!(secs(0, 16_000, 17_000), Some(10.0));
+        // Rolled up, no more than a bucket a step, and from the window's start.
+        c.execute("INSERT INTO rollup_state (name, upto) VALUES ('totals_since:client_stats_5m', 0)", []).unwrap();
+        for (ts, tx) in [(0, 100.0), (300, 200.0), (5700, 300.0)] {
+            row("client_stats_5m", "rolled", ts, tx);
+        }
+        assert_eq!(secs(1, 150, 9000), Some(150.0 + 300.0));
     }
 
     #[test]
