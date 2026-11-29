@@ -42,17 +42,16 @@ pub const FORGET_TIMEOUT: Ts = 2 * crate::active::MAX_INFORM_INTERVAL + 30;
 /// At most this many pending APs are listed (the official controller's default).
 const MAX_PENDING: usize = 100;
 /// At most this many of them from one address (an IPv6 /64): anyone can send
-/// informs with the factory key, under any MAC.
+/// informs with the factory key, under any MAC. A place is freed only when its AP
+/// is adopted or has gone quiet ([`PENDING_QUIET`]), never by a newer AP from the
+/// same address, so the list does not churn; the price is that a host faking informs
+/// can keep its own address's places (another AP behind the same NAT or /64 waits
+/// unlisted), though not other addresses' (see `fair_share`).
 const MAX_PENDING_PER_SOURCE: usize = 4;
 /// A pending AP not heard from for this long is no longer listed.
 const PENDING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 /// A pending AP not heard from for this long may give its place to a new one.
 const PENDING_QUIET: std::time::Duration = std::time::Duration::from_secs(120);
-/// A source holding all its places, none gone quiet, gives one to a new AP from it at most this
-/// often, since the last of them was taken (see `turn`): made-up APs informing more often than
-/// [`PENDING_QUIET`] cannot keep a real one behind the same address unlisted for good, and the
-/// places turn no faster than that.
-const PENDING_TURN: std::time::Duration = PENDING_QUIET;
 /// The longest string kept of a pending AP's inform (its model, hostname...).
 const MAX_PENDING_TEXT: usize = 64;
 
@@ -68,8 +67,6 @@ pub struct Pending {
     /// ([`PENDING_QUIET`], [`PENDING_TIMEOUT`]), as an adoption's time is: a jump of the wall
     /// clock (the host suspended, the clock set) neither drops it nor keeps it longer.
     pub heard: std::time::Instant,
-    /// When it took its place, by the monotonic clock (see [`PENDING_TURN`]).
-    pub listed: std::time::Instant,
     /// Where its informs come from (see `auth::sender`).
     pub source: IpAddr,
     /// Its last inform (as `pending_inform` keeps it), to build its record
@@ -285,11 +282,10 @@ pub fn pending_inform(payload: &Value) -> Value {
 /// monotonic one; true the first time it is listed. When its source's
 /// allowance or the list is full, a new AP makes room only by dropping one that
 /// has gone quiet (not heard from for [`PENDING_QUIET`]), the one heard from
-/// longest ago: of its source's, else of all; or, of its source's, as they turn
-/// (see `turn`); or, in a full list, one of a source that holds more than its
-/// share (see `fair_share`). Otherwise it stays unlisted (false: nothing to tell
-/// of) until a listed one is adopted, goes quiet or its place turns, so APs
-/// behind one address do not push each other out with every inform.
+/// longest ago: of its source's, else of all; or, in a full list, one of a source
+/// that holds more than its share (see `fair_share`). Otherwise it stays unlisted
+/// (false: nothing to tell of) until a listed one is adopted or goes quiet, so
+/// APs behind one address do not push each other out with every inform.
 pub fn note_pending(live: &mut Live, payload: Value, known: bool, now: Ts, at: std::time::Instant, source: IpAddr) -> bool {
     let Some(mac) = payload["mac"].as_str().and_then(|m| m.parse::<Mac>().ok()) else { return false };
     let source = crate::auth::sender(source);
@@ -298,7 +294,7 @@ pub fn note_pending(live: &mut Live, payload: Value, known: bool, now: Ts, at: s
     if new {
         let quiet = |of_source: bool| pending.values().filter(|p| !of_source || p.source == source).min_by_key(|p| p.heard).filter(|p| p.quiet(at) >= PENDING_QUIET).map(|p| p.mac);
         let full = if pending.values().filter(|p| p.source == source).count() >= MAX_PENDING_PER_SOURCE {
-            Some(quiet(true).or_else(|| turn(pending, source, known, at)))
+            Some(quiet(true))
         } else if pending.len() >= MAX_PENDING {
             Some(quiet(false).or_else(|| fair_share(pending, source)))
         } else {
@@ -310,22 +306,9 @@ pub fn note_pending(live: &mut Live, payload: Value, known: bool, now: Ts, at: s
             None => {}
         }
     }
-    let (first_seen, listed) = pending.get(&mac).map_or((now, at), |p| (p.first_seen, p.listed));
-    pending.insert(mac, Pending { mac, known, first_seen, heard: at, listed, source, payload: Arc::new(payload) });
+    let first_seen = pending.get(&mac).map_or(now, |p| p.first_seen);
+    pending.insert(mac, Pending { mac, known, first_seen, heard: at, source, payload: Arc::new(payload) });
     new
-}
-
-/// When `source` holds its [`MAX_PENDING_PER_SOURCE`] places and none has gone quiet, the place
-/// a new AP from it heard at `at` takes, the one heard from longest ago: of those the settings
-/// have no record of, at once, for an AP they have (`known`: reset, or it lost its key); else of
-/// all, once none of the source's places was taken within [`PENDING_TURN`]. So places held by
-/// APs informing every minute turn, slowly; an AP of the site's waits for no stranger; and APs
-/// the settings have, behind one address, do not push each other out.
-fn turn(pending: &BTreeMap<Mac, Pending>, source: IpAddr, known: bool, at: std::time::Instant) -> Option<Mac> {
-    let own = || pending.values().filter(|p| p.source == source);
-    let stalest = |strangers: bool| own().filter(|p| !strangers || !p.known).min_by_key(|p| p.heard).map(|p| p.mac);
-    let turned = || own().all(|p| at.saturating_duration_since(p.listed) >= PENDING_TURN);
-    known.then(|| stalest(true)).flatten().or_else(|| turned().then(|| stalest(false)).flatten())
 }
 
 /// In a full pending list with none gone quiet, the place a new AP from `source` takes: the
@@ -1133,26 +1116,20 @@ mod tests {
             assert_eq!(note(&mut live, ap(n), n as Ts, v6(n as u16)), n < 4, "{n}");
         }
         assert_eq!(listed(&live), ["02:00:00:00:00:00", "02:00:00:00:00:01", "02:00:00:00:00:02", "02:00:00:00:00:03"]);
-        // Six APs informing in turn every 10 s from one address: no new one is listed but as a place turns, every
-        // PENDING_TURN at most from the last taken (the fourth, at 3), to the next to inform, in the place of the one
-        // heard from longest ago.
-        let mut turned = Vec::new();
+        // Six APs informing in turn every 10 s from one address: the same four stay listed, nothing is new.
         for t in (10..300).step_by(10) {
             for n in 0..6 {
-                if note(&mut live, ap(n), t + n as Ts, v6(n as u16)) {
-                    turned.push((t + n as Ts, n));
-                }
+                assert!(!note(&mut live, ap(n), t + n as Ts, v6(n as u16)));
             }
         }
-        assert_eq!(turned, [(124, 4), (245, 5)]);
-        assert_eq!(listed(&live), ["02:00:00:00:00:02", "02:00:00:00:00:03", "02:00:00:00:00:04", "02:00:00:00:00:05"]);
-        assert_eq!(live.adoption.pending[&"02:00:00:00:00:02".parse().unwrap()].first_seen, 2, "listed since its first inform");
+        assert_eq!(listed(&live), ["02:00:00:00:00:00", "02:00:00:00:00:01", "02:00:00:00:00:02", "02:00:00:00:00:03"]);
+        assert_eq!(live.adoption.pending[&"02:00:00:00:00:00".parse().unwrap()].first_seen, 0, "listed since its first inform");
         // One adopted (or gone quiet for two minutes): the next to inform takes its place.
-        live.adoption.pending.remove(&"02:00:00:00:00:02".parse().unwrap());
-        assert!(note(&mut live, ap(0), 300, v6(0)));
-        assert!(!note(&mut live, ap(1), 301, v6(1)));
-        assert!(note(&mut live, ap(1), 293 + PENDING_QUIET.as_secs() as Ts, v6(1)), "the quietest has not informed since 293");
-        assert!(!live.adoption.pending.contains_key(&"02:00:00:00:00:03".parse().unwrap()));
+        live.adoption.pending.remove(&"02:00:00:00:00:00".parse().unwrap());
+        assert!(note(&mut live, ap(4), 300, v6(4)));
+        assert!(!note(&mut live, ap(5), 301, v6(5)));
+        assert!(note(&mut live, ap(5), 291 + PENDING_QUIET.as_secs() as Ts, v6(5)), "the quietest has not informed since 291");
+        assert!(!live.adoption.pending.contains_key(&"02:00:00:00:00:01".parse().unwrap()));
         // A full list makes room only by dropping one gone quiet, the one heard from longest ago.
         let mut live = Live::default();
         for n in 0..MAX_PENDING {
@@ -1162,82 +1139,6 @@ mod tests {
         assert!(note(&mut live, ap(MAX_PENDING), 5000, SRC));
         assert_eq!(live.adoption.pending.len(), MAX_PENDING);
         assert!(!live.adoption.pending.contains_key(&"02:00:00:00:00:00".parse().unwrap()));
-    }
-
-    #[test]
-    fn made_up_aps_cannot_keep_a_real_one_behind_their_address_unlisted_for_good() {
-        let mut live = Live::default();
-        let ap = |n: usize| {
-            let mut p = inform();
-            p["mac"] = json!(format!("02:00:00:00:00:{n:02x}"));
-            pending_inform(&p)
-        };
-        let v6 = |last: u16| IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, last));
-        let real: Mac = "02:00:00:00:00:09".parse().unwrap();
-        // Four made up from one /64, each informing every 60 s, then a real AP from it informing every 10 s from 305.
-        let (mut turns, mut out, mut longest_out) = (Vec::new(), None, 0);
-        for t in 0..3000 {
-            let fake = (t % 60 < 4).then_some((t % 60) as usize);
-            let from_real = t >= 305 && t % 10 == 5;
-            for n in fake.into_iter().chain(from_real.then_some(9)) {
-                if note(&mut live, ap(n), t, v6(n as u16 + 1)) {
-                    turns.push(t);
-                }
-            }
-            if from_real {
-                match (live.adoption.pending.contains_key(&real), out) {
-                    (true, Some(since)) => (out, longest_out) = (None, longest_out.max(t - since)),
-                    (false, None) => out = Some(t),
-                    _ => {}
-                }
-            }
-        }
-        // It is listed at its first inform: the four took their places over PENDING_TURN before.
-        assert_eq!(turns[..5], [0, 1, 2, 3, 305]);
-        // Its place turns with the others' (it can be the one heard from longest ago), but no turn comes within
-        // PENDING_TURN of the last, and it is never kept out longer than a turn and its own interval.
-        let turn = PENDING_TURN.as_secs() as Ts;
-        assert!(turns[4..].windows(2).all(|w| w[1] - w[0] >= turn), "{turns:?}");
-        assert!(turns.len() > 10, "{turns:?}");
-        assert!(longest_out <= turn + 10, "{longest_out}");
-    }
-
-    #[test]
-    fn an_ap_the_settings_have_takes_a_strangers_place_at_once_but_not_one_of_theirs() {
-        let mut live = Live::default();
-        let ap = |n: usize| {
-            let mut p = inform();
-            p["mac"] = json!(format!("02:00:00:00:00:{n:02x}"));
-            pending_inform(&p)
-        };
-        let has = |live: &Live, n: usize| live.adoption.pending.contains_key(&format!("02:00:00:00:00:{n:02x}").parse().unwrap());
-        // Four strangers from one address listed at 0..=3, keeping their places.
-        for n in 0..4 {
-            assert!(note(&mut live, ap(n), n as Ts, SRC));
-        }
-        // Six APs of the site's, reset, behind the same address, informing in turn every 20 s, 10 s after the strangers:
-        // the first four take the strangers' places at once, the one heard from longest ago each time, and the strangers
-        // none back.
-        let mut listed = Vec::new();
-        for t in (20..140).step_by(20) {
-            for n in 0..4 {
-                assert!(!note(&mut live, ap(n), t + n as Ts, SRC) || t == 20);
-            }
-            for n in 10..16 {
-                let at = t + n as Ts;
-                if note_pending(&mut live, ap(n), true, at, mono(at), SRC) {
-                    listed.push((at, n));
-                }
-            }
-        }
-        assert_eq!(listed, [(30, 10), (31, 11), (32, 12), (33, 13)]);
-        assert!((0..4).all(|n| !has(&live, n)) && (10..14).all(|n| has(&live, n)));
-        // The two left wait for a place to turn, as a stranger does: PENDING_TURN after the last was taken.
-        let turn = PENDING_TURN.as_secs() as Ts;
-        assert!(!note_pending(&mut live, ap(14), true, 33 + turn - 1, mono(33 + turn - 1), SRC));
-        assert!(note_pending(&mut live, ap(14), true, 33 + turn, mono(33 + turn), SRC));
-        assert!(!note_pending(&mut live, ap(15), true, 34 + turn, mono(34 + turn), SRC));
-        assert!(!has(&live, 10), "the one heard from longest ago");
     }
 
     #[test]
