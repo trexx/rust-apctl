@@ -49,18 +49,26 @@ test("a connected client's page has its TX retry rate", async ({ page }) => {
   await expect(page.getByText("TX retries (%)").first()).toBeVisible();
 });
 
-test("a roam the APs paired and the listings showed too is counted once", async ({
+test("a successful roam the APs paired and the listings showed too is counted once", async ({
   page,
 }) => {
   const r = await (await page.request.get("/api/roaming?range=7200")).json();
-  type Roam = { client: string; join_ts: number; to: { ap: string } };
-  // The demo's clients move at set hours: there may be none in these two.
+  type Roam = {
+    client: string;
+    join_ts: number;
+    to: { ap: string };
+    success: boolean;
+  };
+  // The demo's clients move at set hours: there may be none in these two. A
+  // move the APs paired as a failed roam is the listings' successful one too.
   const roams: Roam[] = r.roams;
   for (const [i, a] of roams.entries())
     for (const b of roams.slice(i + 1))
       expect(
         a.client === b.client &&
           a.to.ap === b.to.ap &&
+          a.success &&
+          b.success &&
           Math.abs(a.join_ts - b.join_ts) <= 15,
         `${a.client} to ${a.to.ap} at ${a.join_ts} and ${b.join_ts}`,
       ).toBe(false);

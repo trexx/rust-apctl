@@ -23,9 +23,10 @@
 //!   the same network in a newer association, while it was listed by the old one or no
 //!   more than [`LISTED_WITHIN`] after it last was (the live view's `client_roamed`, or
 //!   its `client_disconnected` and then `client_connected`). The official controller
-//!   records such a move as a successful roam when its reports paired none within 15 s;
-//!   so does apctl ([`listed_roams`]), when none of the reports' roams of the client to
-//!   that AP joined within [`SAME_ROAM`] of the association.
+//!   records such a move as a successful roam unless its reports paired a successful one
+//!   within 15 s (a failed one they paired stands beside it); so does apctl
+//!   ([`listed_roams`]), unless one of the reports' successful roams of the client to that
+//!   AP joined within [`SAME_ROAM`] of the association.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -633,14 +634,17 @@ pub fn listed_roams(c: &rusqlite::Connection, from: Ts, to: Ts, client: Option<&
 }
 
 /// The roams of a window (optionally one client's), oldest first: those the reports pair
-/// ([`roams`]), and those the listings show ([`listed_roams`]) that none of them is
-/// (no roam of the client to that AP joined within [`SAME_ROAM`] of the association).
+/// ([`roams`]), and those the listings show ([`listed_roams`]) that no successful one of
+/// them is (no successful roam of the client to that AP joined within [`SAME_ROAM`] of the
+/// association). As in the official controller, whose wait for its reports to confirm a move
+/// the listings showed ends only at a successful roam: a move the reports paired as failed is
+/// that failed roam and the listings' successful one.
 fn all_roams(c: &rusqlite::Connection, from: Ts, to: Ts, client: Option<&str>) -> rusqlite::Result<Vec<Roam>> {
     let mut out = roams(&roam_rows(c, from, to, client)?);
     let listed = listed_roams(c, from, to, client)?;
     let reported = out.len();
     for l in listed {
-        if !out[..reported].iter().any(|r| r.client == l.client && r.to.ap == l.to.ap && (r.join_ts - l.join_ts).abs() <= SAME_ROAM) {
+        if !out[..reported].iter().any(|r| r.success && r.client == l.client && r.to.ap == l.to.ap && (r.join_ts - l.join_ts).abs() <= SAME_ROAM) {
             out.push(l);
         }
     }
@@ -1414,6 +1418,27 @@ mod tests {
         event(10_545, "client_connected", a1, json!({ "essid": "Home", "radio": "na", "channel": 44, "signal": -60, "new": false, "joined": 10_541 }));
         let r = t.store.read(Db::Config, |c| Ok(listed_roams(c, 10_100, 11_000, None)?)).unwrap();
         assert_eq!(r.iter().map(|r| (r.ts, r.from.ap.as_str(), r.from.rssi, r.to.ap.as_str())).collect::<Vec<_>>(), [(10_130, a1, Some(-80.0), a2)]);
+    }
+
+    #[test]
+    fn a_move_the_reports_paired_as_a_failed_roam_is_the_listings_successful_roam_too() {
+        let t = TestStore::new("listed-roams-failed");
+        let c = t.db(Db::Config);
+        let (a1, a2, me) = ("02:00:00:00:00:a1", "02:00:00:00:00:a2", "02:00:00:00:10:01");
+        // The listings: on a2 from 1995, last listed on a1 at 1990. The reports: it left a1 at 1990 and joined a2 5 s later.
+        let data = json!({
+            "from": { "ap": a1, "radio": "na", "signal": -78, "essid": "Home", "last_seen": 1990, "joined": 1400 },
+            "to": { "ap": a2, "radio": "na", "signal": -60, "essid": "Home", "channel": 44 }, "joined": 1995,
+        });
+        c.execute("INSERT INTO events (ts, kind, device_mac, client_mac, data) VALUES (2000, 'client_roamed', ?1, ?2, ?3)", rusqlite::params![a2, me, data.to_string()]).unwrap();
+        let sql = "INSERT INTO connections (ts, ap_mac, client_mac, vap, essid, radio, event_type, detail) VALUES (?1, ?2, ?3, 'wifi1ap0', 'Home', 'na', ?4, ?5)";
+        c.execute(sql, rusqlite::params![1990, a1, me, "sta_leave", json!({ "avg_rssi": -80 }).to_string()]).unwrap();
+        c.execute(sql, rusqlite::params![1995, a2, me, "association", json!({ "auth_rssi": -60 }).to_string()]).unwrap();
+        let roams = t.store.read(Db::Config, |c| Ok(all_roams(c, 0, 5000, None)?)).unwrap();
+        let seen: Vec<_> = roams.iter().map(|r| (r.ts, r.join_ts, r.from.ap.as_str(), r.to.ap.as_str(), r.success, r.gap_s)).collect();
+        assert_eq!(seen, [(1995, 1995, a1, a2, false, Some(5)), (2000, 1995, a1, a2, true, None)]);
+        let f = t.store.read(Db::Config, |c| roaming_figures(c, roams)).unwrap();
+        assert_eq!((&f.total["roams"], &f.total["successes"]), (&json!(2), &json!(1)));
     }
 
     #[tokio::test]
