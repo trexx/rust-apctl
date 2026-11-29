@@ -252,7 +252,7 @@ macro_rules! counters {
 }
 
 // `syslog_dropped`: datagrams not taken (the engine's queue was full), and lines of
-// taken ones not stored (past `SYSLOG_LINES_MAX`, or with the writer behind: see `Engine::datagram`).
+// taken ones not stored (past `SYSLOG_LINES_MAX`, or plain ones with the writer behind: see `Engine::datagram`).
 counters!(informs, notifications, log_errors, replies, config_pushes, decode_errors, logs, events, syslog_dropped);
 
 fn bump(counter: &AtomicU64) {
@@ -1621,14 +1621,16 @@ impl Engine {
                 // The writer's queue has no bound, and syslog is the one input any host on the
                 // network can send without limit. Once the writer's backlog has stayed over
                 // `store::BACKLOG_LIMIT` for `store::SHED_AFTER` (`Writer::shedding`, asked once
-                // per datagram: a moment's maintenance loses nothing), the lines of a datagram
-                // the listener received are dropped and counted, unread (no event is made of
-                // them), so that the queue stays for the metrics, events and settings, which are
-                // never dropped. A datagram from the capture is always kept, as its informs are:
-                // it is what the APs sent the other controller, no flood, and the capture comes
-                // at its source's pace (a replay's as fast as the engine takes it, which can keep
-                // the writer over the limit while it lasts: its lines are no less its record).
-                if !captured && self.writer.shedding() {
+                // per plain datagram: a moment's maintenance loses nothing), the lines of a plain
+                // datagram the listener received are dropped and counted, unread (no event is
+                // made of them), so that the queue stays for the metrics, events and settings,
+                // which are never dropped. A datagram opened with an AP's key is always kept: no
+                // host without the key can send one, so a flood of plain ones does not silence
+                // the APs. So is a datagram from the capture, as its informs are: it is what the
+                // APs sent the other controller, no flood, and the capture comes at its source's
+                // pace (a replay's as fast as the engine takes it, which can keep the writer over
+                // the limit while it lasts: its lines are no less its record).
+                if !captured && mac.is_none() && self.writer.shedding() {
                     self.drop_lines(lines.count() as u64);
                     return;
                 }
@@ -1898,7 +1900,7 @@ impl Engine {
         // At most once a minute by the monotonic clock (a replay ticks in its own time), however many were dropped.
         let (dropped, said) = &mut self.lines_dropped;
         if *dropped > 0 && said.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(60)) {
-            tracing::warn!("dropped {dropped} syslog line(s): past the {SYSLOG_LINES_MAX} taken from one datagram, or while the database writer had been over {} writes behind for {} s", store::BACKLOG_LIMIT, store::SHED_AFTER.as_secs());
+            tracing::warn!("dropped {dropped} syslog line(s): past the {SYSLOG_LINES_MAX} taken from one datagram, or plain ones while the database writer had been over {} writes behind for {} s", store::BACKLOG_LIMIT, store::SHED_AFTER.as_secs());
             (*dropped, *said) = (0, Some(std::time::Instant::now()));
         }
         for e in self.logevents.tick(now) {
@@ -3980,16 +3982,19 @@ mod tests {
     }
 
     #[test]
-    fn the_listeners_log_lines_are_dropped_once_the_writer_has_stayed_far_behind_and_nothing_else_is() {
-        let mut h = harness();
+    fn the_listeners_plain_log_lines_are_dropped_once_the_writer_has_stayed_far_behind_and_nothing_else_is() {
+        let mut keys = KeyStore::default();
+        keys.insert_syslog(AP1, &hex::encode([7u8; 32])).unwrap();
+        let mut h = harness_with(keys);
         // A writer that takes nothing off its queue (a volume that hangs).
         let (writer, _kept) = store::capture();
         h.engine.writer = writer.clone();
         let count = |h: &Harness, c: fn(&Counters) -> &AtomicU64| c(&h.live.read().unwrap().counters).load(Ordering::Relaxed);
-        // A line that makes an event, of a client of its own each time, received by the listener or from the capture.
+        // A line that makes an event, of a client of its own each time.
+        let text = |ts: Ts| format!("<14>stamgr: kick-sta-on 6c:ac:c2:00:00:{ts:02} wifi1ap1 (reason:Low RSSI rssi:19)");
+        // In plain text, received by the listener or from the capture.
         let datagram = |h: &mut Harness, ts: Ts, captured: bool| {
-            let text = format!("<14>stamgr: kick-sta-on 6c:ac:c2:00:00:0{ts} wifi1ap1 (reason:Low RSSI rssi:19)");
-            h.engine.handle(Input::Datagram { ts, src_ip: "192.0.2.7".into(), payload: text.into_bytes(), captured });
+            h.engine.handle(Input::Datagram { ts, src_ip: "192.0.2.7".into(), payload: text(ts).into_bytes(), captured });
         };
         let kick = |h: &mut Harness, ts: Ts| datagram(h, ts, false);
         for _ in 0..store::BACKLOG_LIMIT - 2 {
@@ -4013,17 +4018,21 @@ mod tests {
         let lines = "<14>stamgr: one\n\n<14>stamgr: two\n<14>stamgr: three";
         h.engine.handle(Input::Datagram { ts: 6, src_ip: "192.0.2.7".into(), payload: lines.into(), captured: false });
         assert_eq!((writer.backlog(), count(&h, |c| &c.logs), count(&h, |c| &c.events), count(&h, |c| &c.syslog_dropped)), (store::BACKLOG_LIMIT + 4, 3, 3, 5));
-        // A line from the capture is kept, and its event made.
-        datagram(&mut h, 7, true);
+        // A datagram an AP's key opens (no host without the key can send one) is kept, and its event made.
+        let payload = crate::syslog::tests::seal([1; 8], [7; 32], &text(7));
+        h.engine.handle(Input::Datagram { ts: 7, src_ip: "192.0.2.7".into(), payload, captured: false });
         assert_eq!((writer.backlog(), count(&h, |c| &c.logs), count(&h, |c| &c.events), count(&h, |c| &c.syslog_dropped)), (store::BACKLOG_LIMIT + 6, 4, 4, 5));
+        // So is a line from the capture.
+        datagram(&mut h, 8, true);
+        assert_eq!((writer.backlog(), count(&h, |c| &c.logs), count(&h, |c| &c.events), count(&h, |c| &c.syslog_dropped)), (store::BACKLOG_LIMIT + 8, 5, 5, 5));
         // Everything else is still queued: an inform's rows and events.
-        h.engine.handle(Input::Inform { ts: 8, payload: inform(AP1, 1000, &[(C1, "b1")]) });
-        assert!(writer.backlog() > store::BACKLOG_LIMIT + 10, "{}", writer.backlog());
-        assert_eq!(count(&h, |c| &c.events), 6, "ap_seen and client_connected");
-        // The writer catches up: lines are stored again.
+        h.engine.handle(Input::Inform { ts: 9, payload: inform(AP1, 1000, &[(C1, "b1")]) });
+        assert!(writer.backlog() > store::BACKLOG_LIMIT + 12, "{}", writer.backlog());
+        assert_eq!(count(&h, |c| &c.events), 7, "ap_seen and client_connected");
+        // The writer catches up: plain lines are stored again.
         writer.taken(writer.backlog() - store::BACKLOG_LIMIT);
-        kick(&mut h, 9);
-        assert_eq!((count(&h, |c| &c.logs), count(&h, |c| &c.syslog_dropped)), (5, 5));
+        kick(&mut h, 10);
+        assert_eq!((count(&h, |c| &c.logs), count(&h, |c| &c.syslog_dropped)), (6, 5));
     }
 
     #[test]
