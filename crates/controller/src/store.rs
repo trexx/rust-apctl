@@ -476,7 +476,7 @@ pub const VAP: Table = Table {
 pub const CLIENT: Table = Table {
     name: "client_stats",
     keys: &["mac"],
-    texts: &["ap_mac", "bssid", "essid", "radio"],
+    texts: &["ap_mac", "bssid", "essid", "radio", "wifi_gen"],
     settings: &["channel"],
     gauges: &["signal", "noise", "tx_rate", "rx_rate", "satisfaction", "latency_avg"],
     counters: &["tx_bytes", "rx_bytes", "tx_packets", "rx_packets", "tx_retries", "mcast_tx_pkts", "mcast_rx_pkts", "wifi_tx_attempts", "wifi_tx_dropped"],

@@ -2149,7 +2149,8 @@ impl Engine {
                 table: &store::CLIENT,
                 ts,
                 values: vec![
-                    Sql::Text(c.mac.to_string()), mac(), Sql::Text(c.bssid.clone()), c.essid.clone().into(), c.radio.clone().into(), c.channel.into(),
+                    Sql::Text(c.mac.to_string()), mac(), Sql::Text(c.bssid.clone()), c.essid.clone().into(), c.radio.clone().into(), c.wifi_gen.map(str::to_string).into(),
+                    c.channel.into(),
                     c.signal.into(), c.noise.into(), c.tx_rate.into(), c.rx_rate.into(), c.satisfaction.into(), c.latency_avg.into(),
                     c.tx_bytes.into(), c.rx_bytes.into(), c.tx_packets.into(), c.rx_packets.into(), c.tx_retries.into(),
                     t.map(|t| t.tx_pkts).into(), t.map(|t| t.rx_pkts).into(), c.wifi_tx_attempts.into(), c.wifi_tx_dropped.into(),

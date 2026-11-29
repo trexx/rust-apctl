@@ -170,6 +170,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/roaming", get(crate::connections::roaming))
         .route("/api/site/density", get(crate::insights::density))
         .route("/api/site/retries", get(crate::insights::retries))
+        .route("/api/site/client-quality", get(crate::insights::client_quality))
         .route("/api/site/multicast", get(crate::insights::multicast))
         .route("/api/rf/radios", get(crate::insights::radios))
         .route("/api/rf/neighbors", get(crate::insights::neighbors))
