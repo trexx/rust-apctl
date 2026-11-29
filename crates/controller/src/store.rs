@@ -759,10 +759,11 @@ fn mono_ms() -> u64 {
 }
 
 /// Queued writes past which the writer is too far behind for more syslog: the
-/// engine stores no log line the listener received once the backlog has stayed
-/// over it for [`SHED_AFTER`] (see `Engine::datagram`; a capture's are kept),
-/// so the queue, which has no bound of its own, is not filled by the one input
-/// any host on the network can send without limit. Some 30 MB of log rows.
+/// engine stores no plain log line the listener received once the backlog has
+/// stayed over it for [`SHED_AFTER`] (see `Engine::datagram`; the lines an AP's
+/// key opened and a capture's are kept), so the queue, which has no bound of its
+/// own, is not filled by the one input any host on the network can send without
+/// limit. Some 30 MB of log rows.
 pub const BACKLOG_LIMIT: usize = 100_000;
 
 /// How long the backlog stays over [`BACKLOG_LIMIT`] before [`Writer::behind`]
@@ -834,7 +835,7 @@ impl Writer {
     }
 
     /// True once the backlog has stayed over [`BACKLOG_LIMIT`] for [`SHED_AFTER`]: the
-    /// engine then drops the listener's syslog.
+    /// engine then drops the listener's plain (unencrypted) syslog.
     pub fn shedding(&self) -> bool {
         self.health.over_for(mono_ms(), SHED_AFTER)
     }
@@ -945,8 +946,8 @@ fn maintenance_due(start: Instant, last: Option<Instant>) -> Instant {
 /// handlers must never block on the disk, and the writer drains a second's
 /// worth of writes per commit, far more than the APs produce. Its backlog is
 /// counted instead (`Health::backlog`): past [`BACKLOG_LIMIT`] for [`SHED_AFTER`]
-/// the engine queues no more syslog lines from the listener, and /healthz reports
-/// one that stays there for [`BEHIND_AFTER`].
+/// the engine queues no more plain syslog lines from the listener, and /healthz
+/// reports one that stays there for [`BEHIND_AFTER`].
 ///
 /// A batch is committed once its first write is [`BATCH`] old, at 5000 writes,
 /// or for a Flush: any write is committed within about a second of being queued
