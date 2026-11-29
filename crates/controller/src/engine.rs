@@ -1761,15 +1761,18 @@ impl Engine {
     }
 
     /// The time on the clock that counts a suspend ([`crate::clock::Boot`]) at which the
-    /// wall clock read `ts`, an input's time (moved by `on_clock` if it was read before a
-    /// jump), by this input's reading of the clocks (see `read_clock`): when an inform was
-    /// received, however long it waited, a suspend it waited across included (`slept`). A
-    /// capture replayed maps onto it the same way, by the wall clock now: its times keep
-    /// their spacing, and its last ones meet the live feed's. A time ahead of the reading is
-    /// taken as now.
+    /// engine's clock read `ts`, an inform's time (moved by `on_clock` if it was read before a
+    /// jump), by this input's reading of the clocks (see `read_clock`): when the inform was
+    /// received, however long it waited, a suspend it waited across included (`slept`). How
+    /// long it waited is measured on the engine's clock, the wall clock less the capture's lag
+    /// at the reading in shadow mode, so a step of the host's clock that a capture on another's
+    /// does not show (`Found::Alone`) moves no association start, and a capture ahead of the
+    /// host's clock is no wait of 0 for every inform. A capture replayed (no lag) maps onto it
+    /// by the wall clock now: its times keep their spacing, and its last ones meet the live
+    /// feed's. A time ahead of the engine's at the reading is taken as now.
     fn boot_of(&self, ts: Ts) -> Option<crate::clock::Boot> {
         let read = self.last_read?;
-        let waited = read.wall - ts;
+        let waited = read.wall - self.lag.unwrap_or(0) - ts;
         Some(read.boot - std::time::Duration::from_secs(u64::try_from(waited).unwrap_or(0)) - self.slept)
     }
 
@@ -2915,6 +2918,57 @@ mod tests {
         sent = rate_updates(&h);
         feed(&mut h, (7360, 7360), 7200, AP2, Some(7360 - 1880));
         sent.extend(rate_updates(&h));
+        assert_eq!((events(&mut h), on(&h), sent), (vec![], AP2.to_string(), vec![]));
+    }
+
+    #[test]
+    fn in_shadow_mode_a_step_of_the_hosts_clock_that_a_capture_on_another_does_not_show_moves_no_association_start() {
+        let mut h = harness();
+        h.live.write().unwrap().state = Some(Arc::new(json!({
+            "usergroup": [{ "_id": "slow", "name": "Slow", "qos_rate_max_down": 2000, "qos_rate_max_up": 500 }],
+            "wlanconf": [{ "name": "Home" }],
+            "clients": [{ "mac": C1, "usergroup_id": "slow" }],
+        })));
+        let clocks = Clocks::on(&mut h.engine, 10_000);
+        // The client as an AP lists it (not listed when None) in an inform of the capture's time `real` seconds into the
+        // run, received as it was made; the capture is on another host's clock, the host's own `step` ahead of it.
+        let feed = |h: &mut Harness, real: Ts, step: Ts, ap: &str, uptime: Option<Ts>| {
+            clocks.set(10_000 + real + step, real as u64);
+            clocks.capture(10_000 + real);
+            let sta: Vec<Value> = uptime.into_iter().map(|u| json!({ "mac": C1, "signal": -60, "uptime": u })).collect();
+            let vap = json!({ "bssid": format!("{ap}-b"), "essid": "Home", "radio": "na", "channel": 36, "usage": "user", "sta_table": sta });
+            h.engine.handle(Input::Inform { ts: 10_000 + real, payload: json!({ "mac": ap, "uptime": 1000 + real, "vap_table": [vap] }) });
+        };
+        let mut limits = crate::ratelimit::Limits::default();
+        let mut rate_updates = |h: &Harness| -> Vec<Mac> { crate::ratelimit::due(&h.live.read().unwrap(), &mut limits).into_iter().map(|(ap, _)| ap).collect() };
+        let on = |h: &Harness| h.live.read().unwrap().clients[&C1.parse().unwrap()].sample.ap_mac.to_string();
+        // On AP1 since 500 s before the run.
+        for real in (0..100).step_by(10) {
+            feed(&mut h, real, 0, AP1, Some(500 + real));
+            feed(&mut h, real + 5, 0, AP2, None);
+        }
+        assert_eq!(events(&mut h), [("ap_seen", None), ("client_connected", Some(C1.into())), ("ap_seen", None)]);
+        assert_eq!(rate_updates(&h), [AP1.parse::<Mac>().unwrap()]);
+        // The host's clock steps an hour ahead at 100, the capture's does not; the client goes to AP2 at 102. AP2's
+        // listing is a roam at once, though AP1 has not let go of it yet and lists the older association.
+        feed(&mut h, 105, 3600, AP2, Some(3));
+        assert_eq!((events(&mut h), on(&h), rate_updates(&h)), (vec![("client_roamed", Some(C1.into()))], AP2.to_string(), vec![AP2.parse().unwrap()]));
+        let mut sent = Vec::new();
+        for real in (110..200).step_by(10) {
+            feed(&mut h, real, 3600, AP1, Some(500 + real));
+            sent.extend(rate_updates(&h));
+            feed(&mut h, real + 5, 3600, AP2, Some(real + 5 - 102));
+            sent.extend(rate_updates(&h));
+        }
+        assert_eq!((events(&mut h), on(&h), sent), (vec![], AP2.to_string(), vec![]));
+        // It steps an hour back at 200: AP1's listings of the older association still do not take the client back.
+        sent = Vec::new();
+        for real in (200..300).step_by(10) {
+            feed(&mut h, real, 0, AP1, Some(500 + real));
+            sent.extend(rate_updates(&h));
+            feed(&mut h, real + 5, 0, AP2, Some(real + 5 - 102));
+            sent.extend(rate_updates(&h));
+        }
         assert_eq!((events(&mut h), on(&h), sent), (vec![], AP2.to_string(), vec![]));
     }
 
