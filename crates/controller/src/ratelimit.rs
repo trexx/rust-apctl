@@ -25,7 +25,7 @@ use crate::settings::{MadeFrom, doc_mac, docs, id_of};
 struct Sent {
     ap: Mac,
     essid: String,
-    /// The band it was on then.
+    /// The band it was last seen on (the one it had then, or a later listing's).
     radio: Option<String>,
     /// (down, up) kbps.
     limit: (i64, i64),
@@ -183,6 +183,7 @@ pub(crate) fn due(live: &Live, l: &mut Limits) -> Vec<(Mac, Value)> {
         if same_place && before.is_some_and(|b| b.limit == limit) {
             if let Some(b) = l.sent.get_mut(client) {
                 b.seen = assoc.or(b.seen);
+                b.radio = radio.clone().or(b.radio.take());
             }
             continue;
         }
@@ -368,6 +369,24 @@ mod tests {
         assert_eq!(sample(&mut live, 900), 0, "the same association");
         assert_eq!(sample(&mut live, 5), 1, "a new one on the same band");
         assert_eq!(sample(&mut live, 300), 0);
+    }
+
+    #[test]
+    fn a_band_first_listed_after_the_limit_was_sent_tells_a_later_change() {
+        let mut live = live(Some("slow"));
+        let mut sent = Limits::default();
+        // Sent from a listing without band or uptime; then listings give the band, still without uptime.
+        let mut listed = |live: &mut Live, radio: Option<&str>| {
+            let s = std::sync::Arc::make_mut(&mut live.clients.get_mut(&C.parse().unwrap()).unwrap().sample);
+            (s.uptime, s.ap_uptime, s.radio) = (None, None, radio.map(Into::into));
+            tick(live, &mut sent);
+            sent_to(live, AP1).len()
+        };
+        assert_eq!(listed(&mut live, None), 1);
+        assert_eq!(listed(&mut live, Some("na")), 0, "the band is learnt");
+        assert_eq!(listed(&mut live, None), 0, "a listing without it keeps the one known");
+        assert_eq!(listed(&mut live, Some("ng")), 1, "a change of band");
+        assert_eq!(listed(&mut live, Some("ng")), 0);
     }
 
     #[test]
