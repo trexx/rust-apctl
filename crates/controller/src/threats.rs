@@ -1314,11 +1314,11 @@ mod tests {
         let mut live = Live::default();
         for (mac, hostname) in [("3c:55:76:00:00:01", None), ("3c:55:76:00:00:02", Some("laptop")), ("3c:55:76:00:00:03", None)] {
             let sample = crate::model::ClientSample { mac: mac.parse().unwrap(), hostname: hostname.map(Into::into), ..Default::default() };
-            live.put_client(ClientView { sample: Arc::new(sample), connected: true, first_seen: 0, last_seen: 0, assoc_start: None });
+            live.put_client(ClientView { sample: Arc::new(sample), connected: true, first_seen: 0, last_seen: 0, assoc_start: None, tx_retry_pct: None });
         }
         // Gone since the stored list was read: as the list has it (here: not at all).
         let gone = crate::model::ClientSample { mac: "3c:55:76:00:00:05".parse().unwrap(), hostname: Some("gone".into()), ..Default::default() };
-        live.put_client(ClientView { sample: Arc::new(gone), connected: false, first_seen: 0, last_seen: 0, assoc_start: None });
+        live.put_client(ClientView { sample: Arc::new(gone), connected: false, first_seen: 0, last_seen: 0, assoc_start: None, tx_retry_pct: None });
         live.aliases.insert("3c:55:76:00:00:04".parse().unwrap(), Alias { alias: Some("tablet".into()), note: None });
         live.aliases.insert("3c:55:76:00:00:02".parse().unwrap(), Alias { alias: Some("my laptop".into()), note: None });
         let got = live_clients(&live, &stored);

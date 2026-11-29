@@ -479,7 +479,7 @@ pub const CLIENT: Table = Table {
     texts: &["ap_mac", "bssid", "essid", "radio"],
     settings: &["channel"],
     gauges: &["signal", "noise", "tx_rate", "rx_rate", "satisfaction", "latency_avg"],
-    counters: &["tx_bytes", "rx_bytes", "tx_packets", "rx_packets", "tx_retries", "mcast_tx_pkts", "mcast_rx_pkts"],
+    counters: &["tx_bytes", "rx_bytes", "tx_packets", "rx_packets", "tx_retries", "mcast_tx_pkts", "mcast_rx_pkts", "wifi_tx_attempts", "wifi_tx_dropped"],
     raw_per: Some("ap_mac"),
 };
 /// Multicast and broadcast per AP and traffic type, as packet rates: `tx`
@@ -1732,15 +1732,24 @@ mod tests {
         assert_eq!(s.fields["rx_bytes"], vec![None, Some(1000.0)]);
     }
 
-    /// A client's sample: the AP it is on, its signal and its byte counters.
+    /// A client's sample: the AP it is on, its signal and its byte counters, and TX
+    /// attempts and drops that count with the bytes ([`TX_COUNTS`]).
     fn client_row(mac: &str, ts: Ts, ap: &str, signal: f64, bytes: [f64; 2]) -> Write {
         let mut values = vec![Value::Null; CLIENT.width()];
         let at = |name: &str| CLIENT.columns().iter().position(|c| *c == name).unwrap() - usize::from(name != "mac");
-        for (name, v) in [("mac", Value::Text(mac.into())), ("ap_mac", Value::Text(ap.into())), ("signal", Value::Real(signal)), ("tx_bytes", Value::Real(bytes[0])), ("rx_bytes", Value::Real(bytes[1]))] {
+        let counts = [(bytes[0] / 1000.0).floor(), (bytes[1] / 10_000.0).floor()];
+        for (name, v) in [("mac", Value::Text(mac.into())), ("ap_mac", Value::Text(ap.into())), ("signal", Value::Real(signal)), ("tx_bytes", Value::Real(bytes[0])), ("rx_bytes", Value::Real(bytes[1]))]
+            .into_iter()
+            .chain(TX_COUNTS.into_iter().zip(counts.map(Value::Real)))
+        {
             values[at(name)] = v;
         }
         Write::Metric { table: &CLIENT, ts, values }
     }
+
+    /// The byte counters of the roll-up tests' clients, and the TX counters that go with them.
+    const BYTES: [&str; 2] = ["tx_bytes", "rx_bytes"];
+    const TX_COUNTS: [&str; 2] = ["wifi_tx_attempts", "wifi_tx_dropped"];
 
     /// When the roll-up tests' clients start reporting, and for how long.
     const RUN: (Ts, Ts) = (1_800_000_000, 8 * 3600);
@@ -1845,8 +1854,13 @@ mod tests {
     /// The clients' samples in a tier: on the raw tier per client and AP (`mac ap_mac`),
     /// as a raw counter is kept (`raw_per`).
     fn client_samples(conns: &Conns, tier: usize) -> crate::series::Loaded {
+        client_counters(conns, tier, &BYTES)
+    }
+
+    /// The same, of two other counters.
+    fn client_counters(conns: &Conns, tier: usize, cols: &'static [&'static str; 2]) -> crate::series::Loaded {
         let key = if tier == 0 { "mac || ' ' || ap_mac" } else { "mac" };
-        let spec = crate::series::Spec { table: "client_stats", key, extra: &[], cols: &["tx_bytes", "rx_bytes"], only: None };
+        let spec = crate::series::Spec { table: "client_stats", key, extra: &[], cols, only: None };
         crate::series::load(&conns[Db::Metrics as usize], spec, tier, RUN.0, RUN.0 + RUN.1).unwrap()
     }
 
@@ -1855,8 +1869,13 @@ mod tests {
     /// nor on the raw tier those to a new association ([`new_associations`]).
     /// The fixtures' counters are never missing, so a step from or to a sample without one panics.
     fn risen(conns: &Conns, tier: usize, but: impl Fn(&str, Ts) -> bool) -> BTreeMap<(String, Ts), [f64; 2]> {
+        risen_in(conns, tier, &BYTES, but)
+    }
+
+    /// The same, of two other counters.
+    fn risen_in(conns: &Conns, tier: usize, cols: &'static [&'static str; 2], but: impl Fn(&str, Ts) -> bool) -> BTreeMap<(String, Ts), [f64; 2]> {
         let new = if tier == 0 { new_associations(conns) } else { Default::default() };
-        per_client(risen_of(&client_samples(conns, tier), false, |key, ts| but(client_of(key), ts) || new.contains(&(client_of(key).to_string(), ts))))
+        per_client(risen_of(&client_counters(conns, tier, cols), false, |key, ts| but(client_of(key), ts) || new.contains(&(client_of(key).to_string(), ts))))
     }
 
     /// The same, of clients whose counters are missing at times: such a step counts nothing, as in the views.
@@ -1939,12 +1958,19 @@ mod tests {
     /// The roll-up tiers lose no more of a counter's rise than the raw tier does:
     /// per client and hour all three count the same, but for a bucket the views
     /// have nothing to count from (a client's first, or its first after two hours away).
+    /// So for the bytes and for the TX attempts and drops.
     fn assert_tiers_agree(conns: &Conns, hours: std::ops::Range<Ts>) {
-        let raw = risen(conns, 0, |_, _| false);
+        assert_tiers_agree_on(conns, hours.clone(), &BYTES, 1_000_000.0);
+        assert_tiers_agree_on(conns, hours, &TX_COUNTS, 1000.0);
+    }
+
+    /// [`assert_tiers_agree`] for two counters, of which the first rises by more than `least` an hour.
+    fn assert_tiers_agree_on(conns: &Conns, hours: std::ops::Range<Ts>, cols: &'static [&'static str; 2], least: f64) {
+        let raw = risen_in(conns, 0, cols, |_, _| false);
         for (tier, step) in [(1, 300), (2, 3600)] {
             let first = first_buckets(conns, tier);
-            let mut expected = risen(conns, 0, |mac, ts| first.contains(&(mac.to_string(), ts - ts % step)));
-            let mut got = risen(conns, tier, |_, _| false);
+            let mut expected = risen_in(conns, 0, cols, |mac, ts| first.contains(&(mac.to_string(), ts - ts % step)));
+            let mut got = risen_in(conns, tier, cols, |_, _| false);
             for sums in [&mut expected, &mut got] {
                 sums.retain(|(_, hour), _| hours.contains(hour));
             }
@@ -1956,7 +1982,7 @@ mod tests {
             for hour in hours.clone().filter(|h| *h > 0) {
                 for mac in ["steady", "restarts", "roamer", "twice"] {
                     let key = (mac.to_string(), hour);
-                    assert!(got[&key] == raw[&key] && got[&key][0] > 1_000_000.0, "{mac} in hour {hour} on {}: {:?}, raw {:?}", TIERS[tier].name, got[&key], raw[&key]);
+                    assert!(got[&key] == raw[&key] && got[&key][0] > least, "{cols:?} of {mac} in hour {hour} on {}: {:?}, raw {:?}", TIERS[tier].name, got[&key], raw[&key]);
                 }
             }
         }

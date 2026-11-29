@@ -229,6 +229,9 @@ pub struct ClientView {
     /// view restored from the database). See `left_out`.
     #[serde(skip)]
     pub assoc_start: Option<crate::clock::Boot>,
+    /// The TX retry rate between its AP's last two listings of it, as a percentage to
+    /// a tenth ([`retry_pct`]); none before a second listing of the association.
+    pub tx_retry_pct: Option<f64>,
 }
 
 /// Declares `Counters` with one atomic per name, serialised as plain numbers.
@@ -682,7 +685,7 @@ impl Engine {
                     let sample = ClientSample { mac, ap_mac, hostname: r.get(1)?, ip: r.get(2)?, bssid: r.get::<_, Option<String>>(6)?.unwrap_or_default(), essid: r.get(7)?, radio: r.get(8)?, ..Default::default() };
                     Ok(Some(ClientView {
                         sample: Arc::new(sample), connected: r.get::<_, i64>(9)? != 0, first_seen: r.get::<_, Option<i64>>(3)?.unwrap_or(0),
-                        last_seen: r.get::<_, Option<i64>>(4)?.unwrap_or(0), assoc_start: None,
+                        last_seen: r.get::<_, Option<i64>>(4)?.unwrap_or(0), assoc_start: None, tx_retry_pct: None,
                     }))
                 })?
                 .filter_map(Result::transpose)
@@ -984,11 +987,11 @@ impl Engine {
                 continue;
             }
             live.connected.insert(c.mac);
-            let view = ClientView { sample: c.clone(), connected: true, first_seen: ts, last_seen: ts, assoc_start };
+            let view = ClientView { sample: c.clone(), connected: true, first_seen: ts, last_seen: ts, assoc_start, tx_retry_pct: None };
             let old = match live.clients.entry(c.mac) {
                 Entry::Occupied(mut e) => {
-                    let first_seen = e.get().first_seen;
-                    Some(std::mem::replace(e.get_mut(), ClientView { first_seen, ..view }))
+                    let (first_seen, tx_retry_pct) = (e.get().first_seen, retry_pct(&e.get().sample, c));
+                    Some(std::mem::replace(e.get_mut(), ClientView { first_seen, tx_retry_pct, ..view }))
                 }
                 Entry::Vacant(e) => {
                     e.insert(view);
@@ -2149,7 +2152,7 @@ impl Engine {
                     Sql::Text(c.mac.to_string()), mac(), Sql::Text(c.bssid.clone()), c.essid.clone().into(), c.radio.clone().into(), c.channel.into(),
                     c.signal.into(), c.noise.into(), c.tx_rate.into(), c.rx_rate.into(), c.satisfaction.into(), c.latency_avg.into(),
                     c.tx_bytes.into(), c.rx_bytes.into(), c.tx_packets.into(), c.rx_packets.into(), c.tx_retries.into(),
-                    t.map(|t| t.tx_pkts).into(), t.map(|t| t.rx_pkts).into(),
+                    t.map(|t| t.tx_pkts).into(), t.map(|t| t.rx_pkts).into(), c.wifi_tx_attempts.into(), c.wifi_tx_dropped.into(),
                 ],
             });
             let Some(m) = m else { continue };
@@ -2346,6 +2349,23 @@ fn left_out(v: &ClientView, c: &ClientSample, listed: Option<crate::clock::Boot>
     let (Some(live), Some(listed)) = (v.assoc_start, listed) else { return false };
     let still_listed = || v.connected && devices.get(&v.sample.ap_mac).is_some_and(|d| d.online && d.last_full_inform <= v.last_seen);
     v.sample.ap_mac != c.ap_mac && (listed + ASSOC_SLACK < live || (listed <= live + ASSOC_SLACK && still_listed()))
+}
+
+/// The TX retry rate of a client over the step between two listings of it, by the rule
+/// of every retry rate (`insights::Retries`), as a percentage to a tenth, as the official
+/// controller gives a client's: none across a move to another AP or a new association
+/// (an uptime or a counter that went down), nor without attempt counters or anything sent.
+fn retry_pct(prev: &ClientSample, now: &ClientSample) -> Option<f64> {
+    if prev.ap_mac != now.ap_mac || prev.uptime.zip(now.uptime).is_some_and(|(p, n)| n < p) {
+        return None;
+    }
+    let step = |p: Option<i64>, n: Option<i64>| p.zip(n).filter(|(p, n)| n >= p).map(|(p, n)| (n - p) as f64);
+    let r = crate::insights::Retries {
+        retries: step(prev.tx_retries, now.tx_retries)?,
+        attempts: step(prev.wifi_tx_attempts, now.wifi_tx_attempts)?,
+        dropped: if now.wifi_tx_dropped.is_some() { step(prev.wifi_tx_dropped, now.wifi_tx_dropped)? } else { 0.0 },
+    };
+    r.pct().map(|p| (p * 10.0).round() / 10.0)
 }
 
 /// When a listed client's association began on the wall clock: the listing's time less its
@@ -2675,6 +2695,33 @@ mod tests {
         h.engine.handle(Input::Tick(20 + CLIENT_GRACE_SECS + 1));
         assert_eq!(events(&mut h), vec![("client_disconnected", Some(C1.into()))]);
         assert!(!h.live.read().unwrap().clients[&C1.parse().unwrap()].connected);
+    }
+
+    #[test]
+    fn a_clients_retry_rate_is_of_the_step_between_two_listings_of_one_association() {
+        let at = |ap: &str, uptime, [retries, attempts, dropped]: [Option<i64>; 3]| ClientSample {
+            ap_mac: ap.parse().unwrap(), uptime: Some(uptime), tx_retries: retries, wifi_tx_attempts: attempts, wifi_tx_dropped: dropped, ..Default::default()
+        };
+        let prev = at(AP1, 100, [Some(1000), Some(9000), Some(10)]);
+        // 50 retries of 50 + 440 + 10 transmissions; as the AP's rate, to a tenth.
+        assert_eq!(retry_pct(&prev, &at(AP1, 110, [Some(1050), Some(9440), Some(20)])), Some(10.0));
+        assert_eq!(retry_pct(&prev, &at(AP1, 110, [Some(1001), Some(9002), Some(10)])), Some(33.3));
+        // No drops counted: none sent.
+        assert_eq!(retry_pct(&at(AP1, 100, [Some(0), Some(0), None]), &at(AP1, 110, [Some(1), Some(3), None])), Some(25.0));
+        // On another AP, a new association, a counter that started again, nothing sent, or no attempts: none.
+        for now in [at(AP2, 110, [Some(1050), Some(9440), Some(20)]), at(AP1, 5, [Some(1050), Some(9440), Some(20)]), at(AP1, 110, [Some(3), Some(9440), Some(20)])] {
+            assert_eq!(retry_pct(&prev, &now), None, "{now:?}");
+        }
+        assert_eq!(retry_pct(&prev, &at(AP1, 110, [Some(1000), Some(9000), Some(10)])), None);
+        assert_eq!(retry_pct(&prev, &at(AP1, 110, [Some(1050), None, Some(20)])), None);
+        // The live view keeps the rate of its last two listings.
+        let mut h = harness();
+        for (ts, retries, attempts) in [(0, 100, 1000), (10, 130, 1270)] {
+            let sta = json!({ "mac": C1, "signal": -60, "uptime": 50 + ts, "tx_retries": retries, "wifi_tx_attempts": attempts, "wifi_tx_dropped": 0 });
+            let vap = json!({ "bssid": "b1", "radio": "na", "channel": 36, "usage": "user", "sta_table": [sta] });
+            h.engine.handle(Input::Inform { ts, payload: json!({ "mac": AP1, "uptime": 1000 + ts, "vap_table": [vap] }) });
+            assert_eq!(h.live.read().unwrap().clients[&C1.parse().unwrap()].tx_retry_pct, (ts > 0).then_some(10.0));
+        }
     }
 
     #[test]

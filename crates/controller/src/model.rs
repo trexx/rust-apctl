@@ -252,8 +252,14 @@ pub struct ClientSample {
     pub tx_packets: Option<i64>,
     #[serde(skip_serializing)]
     pub rx_packets: Option<i64>,
+    /// TX retries, attempts and drops: what a TX retry rate is worked out from
+    /// (`insights::Retries`).
     #[serde(skip_serializing)]
     pub tx_retries: Option<i64>,
+    #[serde(skip_serializing)]
+    pub wifi_tx_attempts: Option<i64>,
+    #[serde(skip_serializing)]
+    pub wifi_tx_dropped: Option<i64>,
     /// Seconds connected to this AP.
     pub uptime: Option<i64>,
     /// The AP's uptime in the inform that listed the client: less `uptime`, when the
@@ -497,6 +503,8 @@ pub fn parse_with_scans(ts: Ts, p: &Value) -> anyhow::Result<(Snapshot, Scans)> 
                 tx_packets: int(&s["tx_packets"]),
                 rx_packets: int(&s["rx_packets"]),
                 tx_retries: int(&s["tx_retries"]),
+                wifi_tx_attempts: int(&s["wifi_tx_attempts"]),
+                wifi_tx_dropped: int(&s["wifi_tx_dropped"]),
                 uptime: int(&s["uptime"]),
                 ap_uptime,
                 satisfaction: int(&s["satisfaction"]),

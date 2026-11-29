@@ -616,7 +616,7 @@ struct ListedView<'a> {
 impl<'a> ListedView<'a> {
     fn new(view: &'a ClientView) -> ListedView<'a> {
         // In full, so that a field added to the view is a compile error here rather than missing from the list.
-        let ClientView { sample, connected, first_seen: _, last_seen, assoc_start: _ } = view;
+        let ClientView { sample, connected, first_seen: _, last_seen, assoc_start: _, tx_retry_pct: _ } = view;
         ListedView { sample: ListedSample(sample), connected: *connected, last_seen: *last_seen }
     }
 }
@@ -638,7 +638,7 @@ impl Serialize for ListedSample<'_> {
         }
         only!(
             mac, ap_mac, essid, radio, channel, hostname, ip, signal, tx_rate, rx_rate, uptime, wifi_gen, nss;
-            not multicast, tx_packets, rx_packets, bssid, noise, tx_bytes, rx_bytes, tx_retries, ap_uptime, satisfaction, latency_avg
+            not multicast, tx_packets, rx_packets, bssid, noise, tx_bytes, rx_bytes, tx_retries, wifi_tx_attempts, wifi_tx_dropped, ap_uptime, satisfaction, latency_avg
         )
     }
 }
@@ -1464,7 +1464,7 @@ pub(crate) mod tests {
         assert_eq!(keys(&clients[0]), "alias,ap_name,connected,last_seen,note,sample", "no manufacturer, controls or first_seen: those are the page's");
         assert_eq!(get_json(&app, "/api/clients?connected=true").await, json!([clients[0]]), "only the connected one, the same row");
         let one = get_json(&app, "/api/clients/02:00:00:00:01:01").await;
-        assert_eq!(keys(&one), "alias,blocked,connected,first_seen,last_seen,locked_to,note,peers,sample,usergroup_id,vendor", "no ap_name, as before");
+        assert_eq!(keys(&one), "alias,blocked,connected,first_seen,last_seen,locked_to,note,peers,sample,tx_retry_pct,usergroup_id,vendor", "no ap_name, as before");
         // The page's sample has what the page reads; the list's, only what the lists read.
         let mut page_sample = one["sample"].clone();
         assert_eq!(keys(&page_sample), "ap_mac,channel,essid,hostname,ip,mac,multicast,noise,nss,radio,rx_bytes,rx_rate,satisfaction,signal,tx_bytes,tx_rate,uptime,wifi_gen");
