@@ -229,8 +229,8 @@ pub struct ClientView {
     /// view restored from the database). See `left_out`.
     #[serde(skip)]
     pub assoc_start: Option<crate::clock::Boot>,
-    /// The TX retry rate between its AP's last two listings of it, as a percentage to
-    /// a tenth ([`retry_pct`]); none before a second listing of the association.
+    /// The TX retry rate between its AP's last two listings of it that sent something, as a
+    /// percentage to a tenth ([`retry_pct`]); none before a second listing of the association.
     pub tx_retry_pct: Option<f64>,
 }
 
@@ -990,7 +990,7 @@ impl Engine {
             let view = ClientView { sample: c.clone(), connected: true, first_seen: ts, last_seen: ts, assoc_start, tx_retry_pct: None };
             let old = match live.clients.entry(c.mac) {
                 Entry::Occupied(mut e) => {
-                    let (first_seen, tx_retry_pct) = (e.get().first_seen, retry_pct(&e.get().sample, c));
+                    let (first_seen, tx_retry_pct) = (e.get().first_seen, retry_pct(&e.get().sample, c, e.get().tx_retry_pct));
                     Some(std::mem::replace(e.get_mut(), ClientView { first_seen, tx_retry_pct, ..view }))
                 }
                 Entry::Vacant(e) => {
@@ -1016,7 +1016,10 @@ impl Engine {
                         Some(connected_event(ts, &c, false))
                     } else if p.ap_mac != c.ap_mac || p.bssid != c.bssid {
                         Some(Event::client_on(ts, EventKind::ClientRoamed, c.ap_mac, c.mac, json!({
-                            "from": { "ap": p.ap_mac, "radio": p.radio, "signal": p.signal, "essid": p.essid },
+                            "from": {
+                                "ap": p.ap_mac, "radio": p.radio, "signal": p.signal, "essid": p.essid, "last_seen": view.last_seen,
+                                "joined": view.assoc_start.and(joined(view.last_seen, p)),
+                            },
                             "to": { "ap": c.ap_mac, "radio": c.radio, "signal": c.signal, "essid": c.essid, "channel": c.channel },
                             "joined": joined(ts, &c),
                         })))
@@ -2355,8 +2358,9 @@ fn left_out(v: &ClientView, c: &ClientSample, listed: Option<crate::clock::Boot>
 /// The TX retry rate of a client over the step between two listings of it, by the rule
 /// of every retry rate (`insights::Retries`), as a percentage to a tenth, as the official
 /// controller gives a client's: none across a move to another AP or a new association
-/// (an uptime or a counter that went down), nor without attempt counters or anything sent.
-fn retry_pct(prev: &ClientSample, now: &ClientSample) -> Option<f64> {
+/// (an uptime or a counter that went down), nor without attempt counters. A step that sent
+/// nothing keeps `last`, the rate the association had (the official says 0 for it).
+fn retry_pct(prev: &ClientSample, now: &ClientSample, last: Option<f64>) -> Option<f64> {
     if prev.ap_mac != now.ap_mac || prev.uptime.zip(now.uptime).is_some_and(|(p, n)| n < p) {
         return None;
     }
@@ -2366,14 +2370,16 @@ fn retry_pct(prev: &ClientSample, now: &ClientSample) -> Option<f64> {
         attempts: step(prev.wifi_tx_attempts, now.wifi_tx_attempts)?,
         dropped: if now.wifi_tx_dropped.is_some() { step(prev.wifi_tx_dropped, now.wifi_tx_dropped)? } else { 0.0 },
     };
-    r.pct().map(|p| (p * 10.0).round() / 10.0)
+    r.pct().map(|p| (p * 10.0).round() / 10.0).or(last)
 }
 
 /// When a listed client's association began on the wall clock: the listing's time less its
-/// uptime (the listing's time without one). The connection views pair a roam the listings
-/// show with the attempt the APs reported for it by this time (`connections::listed_roams`).
-fn joined(ts: Ts, c: &ClientSample) -> Ts {
-    ts - c.uptime.filter(|u| *u >= 0).unwrap_or(0).min(ts)
+/// uptime; none without one. The connection views read a roam the listings show only from an
+/// event with this time, and pair it with the attempt the APs reported for it by it
+/// (`connections::listed_roams`): without uptimes, two APs listing one client (one still
+/// listing it after it left) cannot be told apart, and the live view takes turns between them.
+fn joined(ts: Ts, c: &ClientSample) -> Option<Ts> {
+    c.uptime.filter(|u| *u >= 0).map(|u| ts - u.min(ts))
 }
 
 /// `new`: never seen before (not even in an earlier run).
@@ -2705,48 +2711,56 @@ mod tests {
         };
         let prev = at(AP1, 100, [Some(1000), Some(9000), Some(10)]);
         // 50 retries of 50 + 440 + 10 transmissions; as the AP's rate, to a tenth.
-        assert_eq!(retry_pct(&prev, &at(AP1, 110, [Some(1050), Some(9440), Some(20)])), Some(10.0));
-        assert_eq!(retry_pct(&prev, &at(AP1, 110, [Some(1001), Some(9002), Some(10)])), Some(33.3));
+        assert_eq!(retry_pct(&prev, &at(AP1, 110, [Some(1050), Some(9440), Some(20)]), Some(4.0)), Some(10.0));
+        assert_eq!(retry_pct(&prev, &at(AP1, 110, [Some(1001), Some(9002), Some(10)]), None), Some(33.3));
         // No drops counted: none sent.
-        assert_eq!(retry_pct(&at(AP1, 100, [Some(0), Some(0), None]), &at(AP1, 110, [Some(1), Some(3), None])), Some(25.0));
-        // On another AP, a new association, a counter that started again, nothing sent, or no attempts: none.
-        for now in [at(AP2, 110, [Some(1050), Some(9440), Some(20)]), at(AP1, 5, [Some(1050), Some(9440), Some(20)]), at(AP1, 110, [Some(3), Some(9440), Some(20)])] {
-            assert_eq!(retry_pct(&prev, &now), None, "{now:?}");
+        assert_eq!(retry_pct(&at(AP1, 100, [Some(0), Some(0), None]), &at(AP1, 110, [Some(1), Some(3), None]), None), Some(25.0));
+        // On another AP, a new association, a counter that started again, or no attempts: none, whatever the rate was.
+        for now in [
+            at(AP2, 110, [Some(1050), Some(9440), Some(20)]), at(AP1, 5, [Some(1050), Some(9440), Some(20)]), at(AP1, 110, [Some(3), Some(9440), Some(20)]),
+            at(AP1, 110, [Some(1050), None, Some(20)]),
+        ] {
+            assert_eq!(retry_pct(&prev, &now, Some(4.0)), None, "{now:?}");
         }
-        assert_eq!(retry_pct(&prev, &at(AP1, 110, [Some(1000), Some(9000), Some(10)])), None);
-        assert_eq!(retry_pct(&prev, &at(AP1, 110, [Some(1050), None, Some(20)])), None);
-        // The live view keeps the rate of its last two listings.
+        // Nothing sent: the rate the association had.
+        assert_eq!(retry_pct(&prev, &at(AP1, 110, [Some(1000), Some(9000), Some(10)]), Some(4.0)), Some(4.0));
+        assert_eq!(retry_pct(&prev, &at(AP1, 110, [Some(1000), Some(9000), Some(10)]), None), None);
+        // The live view keeps the rate of its last two listings, and while the client sends nothing the one before.
         let mut h = harness();
-        for (ts, retries, attempts) in [(0, 100, 1000), (10, 130, 1270)] {
-            let sta = json!({ "mac": C1, "signal": -60, "uptime": 50 + ts, "tx_retries": retries, "wifi_tx_attempts": attempts, "wifi_tx_dropped": 0 });
+        for (ts, uptime, retries, attempts, rate) in [(0, 50, 100, 1000, None), (10, 60, 130, 1270, Some(10.0)), (20, 70, 130, 1270, Some(10.0)), (30, 5, 0, 10, None)] {
+            let sta = json!({ "mac": C1, "signal": -60, "uptime": uptime, "tx_retries": retries, "wifi_tx_attempts": attempts, "wifi_tx_dropped": 0 });
             let vap = json!({ "bssid": "b1", "radio": "na", "channel": 36, "usage": "user", "sta_table": [sta] });
             h.engine.handle(Input::Inform { ts, payload: json!({ "mac": AP1, "uptime": 1000 + ts, "vap_table": [vap] }) });
-            assert_eq!(h.live.read().unwrap().clients[&C1.parse().unwrap()].tx_retry_pct, (ts > 0).then_some(10.0));
+            assert_eq!(h.live.read().unwrap().clients[&C1.parse().unwrap()].tx_retry_pct, rate, "at {ts}");
         }
     }
 
     #[test]
     fn a_client_taking_turns_on_two_aps_roams_each_time_its_old_ap_listed_it_lately() {
         let mut h = harness();
-        // Both APs report every 10 s; the client is listed by the one `on` says, if any. It
-        // moves between them while listed, then is off for 200 s and back on the other AP,
-        // then off for 450 s and back on the first.
+        // Both APs report every 10 s; the client is listed by the one `on` says, if any, in an
+        // association that began then. It moves between them while listed, then is off for
+        // 200 s and back on the other AP, then off for 450 s and back on the first.
         let on = |t: Ts| match t {
-            0..100 | 400..460 | 1100.. => Some(AP1),
-            100..400 | 650..660 => Some(AP2),
+            0..100 => Some((AP1, 0)),
+            100..400 => Some((AP2, 100)),
+            400..460 => Some((AP1, 400)),
+            650..660 => Some((AP2, 650)),
+            1100.. => Some((AP1, 1100)),
             _ => None,
         };
         for t in (0..1200).step_by(10) {
             for ap in [AP1, AP2] {
-                let listed: &[(&str, &str)] = if on(t) == Some(ap) { &[(C1, if ap == AP1 { "b1" } else { "b2" })] } else { &[] };
-                h.engine.handle(Input::Inform { ts: t, payload: inform(ap, 1000 + t, listed) });
+                let sta: Vec<Value> = on(t).filter(|(a, _)| *a == ap).map(|(_, since)| json!({ "mac": C1, "signal": -60, "uptime": t - since })).into_iter().collect();
+                let vap = json!({ "bssid": if ap == AP1 { "b1" } else { "b2" }, "radio": "na", "channel": 36, "usage": "user", "sta_table": sta });
+                h.engine.handle(Input::Inform { ts: t, payload: json!({ "mac": ap, "uptime": 1000 + t, "vap_table": [vap] }) });
             }
             h.engine.handle(Input::Tick(t + 5));
         }
         let kinds: Vec<_> = events(&mut h).into_iter().filter(|(_, c)| c.is_some()).map(|(k, _)| k).collect();
         assert_eq!(kinds, ["client_connected", "client_roamed", "client_roamed", "client_disconnected", "client_connected", "client_disconnected", "client_connected"]);
-        // Each client event says when the association began (the listing's time, as these
-        // listings have no uptime), and a disconnect when the client was last listed.
+        // Each client event says when the association began (the listing's time less the
+        // client's uptime), and a disconnect when the client was last listed.
         assert_eq!(stored(&h, EventKind::ClientConnected).iter().map(|d| d["joined"].clone()).collect::<Vec<_>>(), [json!(0), json!(650), json!(1100)]);
         assert_eq!(stored(&h, EventKind::ClientDisconnected).iter().map(|d| d["last_seen"].clone()).collect::<Vec<_>>(), [json!(450), json!(650)]);
         // The roams: both moves while listed, and the return 200 s after it was last listed
@@ -2755,6 +2769,60 @@ mod tests {
         let seen: Vec<_> = roams.iter().map(|r| (r.ts, r.join_ts, r.from.ap.as_str(), r.to.ap.as_str(), r.success)).collect();
         assert_eq!(seen, [(100, 100, AP1, AP2, true), (400, 400, AP2, AP1, true), (650, 650, AP1, AP2, true)]);
         assert_eq!(h.store.read(Db::Config, |c| Ok(crate::connections::listed_roams(c, 0, 1200, None)?)).unwrap().len(), 3, "of every client");
+    }
+
+    #[test]
+    fn two_aps_listing_a_client_without_its_uptime_make_no_roams() {
+        let mut h = harness();
+        // For five minutes both APs list the client, without an uptime: the live view takes turns
+        // between them, and no event says when an association began.
+        for t in (0..300).step_by(10) {
+            h.engine.handle(Input::Inform { ts: t, payload: inform(AP1, 1000 + t, &[(C1, "b1")]) });
+            h.engine.handle(Input::Inform { ts: t + 5, payload: inform(AP2, 1000 + t, &[(C1, "b2")]) });
+            h.engine.handle(Input::Tick(t + 6));
+        }
+        let roamed = stored(&h, EventKind::ClientRoamed);
+        assert!(roamed.len() > 50 && roamed.iter().all(|d| d["joined"].is_null()), "{roamed:?}");
+        assert!(stored(&h, EventKind::ClientConnected).iter().all(|d| d["joined"].is_null()));
+        assert_eq!(h.store.read(Db::Config, |c| Ok(crate::connections::listed_roams(c, 0, 300, None)?)).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn after_a_restart_two_aps_listing_a_client_make_no_roam_until_it_moves() {
+        // `ap`'s inform at `ts`, listing the client in an association that began at `joined`.
+        let listing = |ap: &str, bssid: &str, ts: Ts, joined: Ts| {
+            let vap = json!({ "bssid": bssid, "essid": "Home", "radio": "na", "channel": 36, "usage": "user", "sta_table": [{ "mac": C1, "signal": -60, "uptime": ts - joined }] });
+            Input::Inform { ts, payload: json!({ "mac": ap, "uptime": 1000 + ts, "vap_table": [vap] }) }
+        };
+        // On AP1 (associated at -2800) when apctl stopped; it went to AP2 at 400, while apctl was
+        // stopped, and AP1 still lists the old association. Either AP may report first after the start.
+        for ap2_first in [true, false] {
+            let mut h = harness();
+            h.engine.handle(Input::Tick(0));
+            h.engine.handle(listing(AP1, "b1", 0, -2800));
+            let mut h = h.restarted();
+            for t in (1000..1300).step_by(10) {
+                h.engine.handle(Input::Tick(t));
+                let (a1, a2) = (Ts::from(ap2_first), Ts::from(!ap2_first));
+                let (a1, a2) = (listing(AP1, "b1", t + a1, -2800), listing(AP2, "b2", t + a2, 400));
+                for i in if ap2_first { [a2, a1] } else { [a1, a2] } {
+                    h.engine.handle(i);
+                }
+            }
+            // One roam event: AP2's listing moves the view restored on AP1 (AP2 first), or AP1's of this run.
+            let roamed = stored(&h, EventKind::ClientRoamed);
+            assert_eq!(roamed.len(), 1, "{roamed:?}");
+            // Back on AP1 at 1300, in a new association, while AP2 lists the old one on: a roam.
+            for t in (1300..1400).step_by(10) {
+                h.engine.handle(Input::Tick(t));
+                h.engine.handle(listing(AP1, "b1", t, 1300));
+                h.engine.handle(listing(AP2, "b2", t + 1, 400));
+            }
+            flushed(&h.writer);
+            let roams = h.store.read(Db::Config, |c| Ok(crate::connections::listed_roams(c, 0, 1400, None)?)).unwrap();
+            let seen: Vec<_> = roams.iter().map(|r| (r.ts, r.join_ts, r.from.ap.as_str(), r.to.ap.as_str())).collect();
+            assert_eq!(seen, [(1300, 1300, AP2, AP1)], "AP2 first: {ap2_first}");
+        }
     }
 
     #[test]

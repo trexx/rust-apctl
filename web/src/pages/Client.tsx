@@ -205,7 +205,7 @@ function ClientPage({ mac }: { mac: string }) {
                 "—"
               )
             }
-            sub="of transmissions, since its AP's last report"
+            sub="of transmissions, over its AP's last reports"
           />
           <Stat
             label={c.connected ? "Session" : "Last session"}

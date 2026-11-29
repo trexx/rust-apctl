@@ -95,7 +95,7 @@ export type GroupMember = { mac: Mac; name: string };
 export interface ClientDetail extends ListedClientView {
   sample: ClientSample;
   first_seen: number;
-  /** TX retries as a share of all transmissions between its AP's last two listings of it (to a tenth); null before a second listing, or with nothing sent. */
+  /** TX retries as a share of all transmissions between its AP's last two listings of it that sent something (to a tenth); null before the association's first such step. */
   tx_retry_pct: number | null;
   vendor: string | null;
   alias: string | null;
@@ -293,14 +293,15 @@ export interface EventPayloads {
   ap_event: { event_string?: string; msg?: string };
   radio_changed: { radio?: string | null; from?: RadioLevels; to?: RadioLevels };
   config_pushed: ConfigPushed;
-  /** `joined`: when the association began (older events lack it). */
-  client_connected: { essid?: string | null; radio?: string | null; channel?: number | null; signal?: number | null; new?: boolean; joined?: number };
+  /** `joined`: when the association began (older events lack it; null when the AP listed no uptime). */
+  client_connected: { essid?: string | null; radio?: string | null; channel?: number | null; signal?: number | null; new?: boolean; joined?: number | null };
   /** `last_seen`, `essid` and `radio`: where and when it was last listed (older events lack them). */
   client_disconnected: {
     reason?: "stale" | "ap_offline" | "not_seen" | "ap_forgotten" | null; connected_for?: number | null; last_signal?: number | null; last_seen?: number; essid?: string | null;
     radio?: string | null;
   };
-  client_roamed: { from?: RoamEndData; to?: RoamEndData; joined?: number };
+  /** `joined`: as a connect's; `from.last_seen` and `from.joined`: when the old AP last listed it, and its association there began (null for one restored at a start). */
+  client_roamed: { from?: RoamEndData & { last_seen?: number; joined?: number | null }; to?: RoamEndData; joined?: number | null };
   client_renamed: { from?: string | null; to?: string | null };
   /** `mgmt_cfg` is missing from comparisons recorded before it was added. */
   dryrun_compared: { error?: string | null; matches?: boolean; system_cfg?: CfgChange; mgmt_cfg?: CfgChange };
