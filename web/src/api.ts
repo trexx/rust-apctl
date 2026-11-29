@@ -95,6 +95,8 @@ export type GroupMember = { mac: Mac; name: string };
 export interface ClientDetail extends ListedClientView {
   sample: ClientSample;
   first_seen: number;
+  /** TX retries as a share of all transmissions between its AP's last two listings of it (to a tenth); null before a second listing, or with nothing sent. */
+  tx_retry_pct: number | null;
   vendor: string | null;
   alias: string | null;
   note: string | null;
@@ -238,7 +240,7 @@ interface RadioLevels {
 }
 
 /** One end of a roam as its event records it: the connection log's fields, and the signal. */
-type RoamEndData = Partial<Pick<RoamEnd, "ap" | "radio">> & { signal?: number | null };
+type RoamEndData = Partial<Pick<RoamEnd, "ap" | "radio" | "essid" | "channel">> & { signal?: number | null };
 
 /** A config push's payload, also the shape of a settings preview's per-AP entry. */
 export interface ConfigPushed {
@@ -291,9 +293,14 @@ export interface EventPayloads {
   ap_event: { event_string?: string; msg?: string };
   radio_changed: { radio?: string | null; from?: RadioLevels; to?: RadioLevels };
   config_pushed: ConfigPushed;
-  client_connected: { essid?: string | null; radio?: string | null; channel?: number | null; signal?: number | null; new?: boolean };
-  client_disconnected: { reason?: "stale" | "ap_offline" | "not_seen" | "ap_forgotten" | null; connected_for?: number | null; last_signal?: number | null };
-  client_roamed: { from?: RoamEndData; to?: RoamEndData };
+  /** `joined`: when the association began (older events lack it). */
+  client_connected: { essid?: string | null; radio?: string | null; channel?: number | null; signal?: number | null; new?: boolean; joined?: number };
+  /** `last_seen`, `essid` and `radio`: where and when it was last listed (older events lack them). */
+  client_disconnected: {
+    reason?: "stale" | "ap_offline" | "not_seen" | "ap_forgotten" | null; connected_for?: number | null; last_signal?: number | null; last_seen?: number; essid?: string | null;
+    radio?: string | null;
+  };
+  client_roamed: { from?: RoamEndData; to?: RoamEndData; joined?: number };
   client_renamed: { from?: string | null; to?: string | null };
   /** `mgmt_cfg` is missing from comparisons recorded before it was added. */
   dryrun_compared: { error?: string | null; matches?: boolean; system_cfg?: CfgChange; mgmt_cfg?: CfgChange };
@@ -456,6 +463,7 @@ export const keys = {
   siteTop: family<[span: TimeSpan, mac: Mac | undefined]>("site-top"),
   connectivity: family<[span: TimeSpan]>("connectivity"),
   retries: family<[span: TimeSpan]>("retries"),
+  clientQuality: family<[span: TimeSpan, mac: Mac | undefined]>("client-quality"),
   density: family<[span: TimeSpan]>("density"),
   connections: family<[span: TimeSpan, opts: object]>("connections"),
   roaming: family<[span: TimeSpan]>("roaming"),
@@ -598,6 +606,30 @@ export interface RadioRetries {
   name: string | null;
   radio: string;
   tx_retry_pct: number;
+}
+
+/** A band ("all" for every band) and signal category: the share of client time in it and the TX retry rate there (null without attempt counters). */
+export interface SignalRetries {
+  radio: string;
+  /** The upper edge of the 10 dB band below 0 dBm: 40 is above −40 dBm, 90 is −80 dBm and weaker. */
+  category: 40 | 50 | 60 | 70 | 80 | 90;
+  time_pct: number;
+  tx_retry_pct: number | null;
+}
+
+/** A band ("all" for every band) and Wi-Fi generation: its clients and their average satisfaction. */
+export interface GenerationSatisfaction {
+  radio: string;
+  generation: "WIFI_4" | "WIFI_5" | "WIFI_6" | "WIFI_7";
+  clients: number;
+  satisfaction: number;
+}
+
+export interface ClientQuality {
+  /** Each band's six categories, strongest first, for the bands clients were on. */
+  signal: SignalRetries[];
+  /** Newest first, those with clients. */
+  generations: GenerationSatisfaction[];
 }
 
 export interface DensityAp {
@@ -796,6 +828,10 @@ export const useSiteTop = (span: TimeSpan, mac?: Mac) =>
 export const useConnectivity = (span: TimeSpan) => useSpanQuery<{ bands: Record<string, Connectivity> }>(keys.connectivity, span, [], "/api/site/connectivity");
 
 export const useRetries = (span: TimeSpan) => useSpanQuery<RadioRetries[]>(keys.retries, span, [], "/api/site/retries", {}, { metrics: true });
+
+/** The clients' TX retries by signal and satisfaction by Wi-Fi generation, site-wide or of one AP (`mac`). */
+export const useClientQuality = (span: TimeSpan, mac?: Mac) =>
+  useSpanQuery<ClientQuality, [Mac | undefined]>(keys.clientQuality, span, [mac], "/api/site/client-quality", { mac }, { metrics: true });
 
 export const useDensity = (span: TimeSpan) => useSpanQuery<{ aps: DensityAp[] }>(keys.density, span, [], "/api/site/density", {}, { metrics: true });
 

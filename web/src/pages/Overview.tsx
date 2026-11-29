@@ -29,6 +29,7 @@ import {
   uplinkText,
   useNow,
 } from "../format";
+import { ClientQuality } from "../components/insights/ClientQuality";
 import { Connectivity } from "../components/insights/Connectivity";
 import { DeploymentDensity } from "../components/insights/DeploymentDensity";
 import { MulticastPanel } from "../components/insights/Multicast";
@@ -169,6 +170,9 @@ export function Overview() {
         <RetryBuckets />
         <Connectivity />
         <DeploymentDensity />
+      </div>
+      <div className="grid1">
+        <ClientQuality />
       </div>
       <div className="grid1">
         <TopTalkers />
