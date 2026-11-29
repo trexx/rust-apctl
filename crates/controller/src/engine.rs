@@ -229,8 +229,8 @@ pub struct ClientView {
     /// view restored from the database). See `left_out`.
     #[serde(skip)]
     pub assoc_start: Option<crate::clock::Boot>,
-    /// The TX retry rate between its AP's last two listings of it, as a percentage to
-    /// a tenth ([`retry_pct`]); none before a second listing of the association.
+    /// The TX retry rate between its AP's last two listings of it that sent something, as a
+    /// percentage to a tenth ([`retry_pct`]); none before a second listing of the association.
     pub tx_retry_pct: Option<f64>,
 }
 
@@ -990,7 +990,7 @@ impl Engine {
             let view = ClientView { sample: c.clone(), connected: true, first_seen: ts, last_seen: ts, assoc_start, tx_retry_pct: None };
             let old = match live.clients.entry(c.mac) {
                 Entry::Occupied(mut e) => {
-                    let (first_seen, tx_retry_pct) = (e.get().first_seen, retry_pct(&e.get().sample, c));
+                    let (first_seen, tx_retry_pct) = (e.get().first_seen, retry_pct(&e.get().sample, c, e.get().tx_retry_pct));
                     Some(std::mem::replace(e.get_mut(), ClientView { first_seen, tx_retry_pct, ..view }))
                 }
                 Entry::Vacant(e) => {
@@ -2358,8 +2358,9 @@ fn left_out(v: &ClientView, c: &ClientSample, listed: Option<crate::clock::Boot>
 /// The TX retry rate of a client over the step between two listings of it, by the rule
 /// of every retry rate (`insights::Retries`), as a percentage to a tenth, as the official
 /// controller gives a client's: none across a move to another AP or a new association
-/// (an uptime or a counter that went down), nor without attempt counters or anything sent.
-fn retry_pct(prev: &ClientSample, now: &ClientSample) -> Option<f64> {
+/// (an uptime or a counter that went down), nor without attempt counters. A step that sent
+/// nothing keeps `last`, the rate the association had (the official says 0 for it).
+fn retry_pct(prev: &ClientSample, now: &ClientSample, last: Option<f64>) -> Option<f64> {
     if prev.ap_mac != now.ap_mac || prev.uptime.zip(now.uptime).is_some_and(|(p, n)| n < p) {
         return None;
     }
@@ -2369,7 +2370,7 @@ fn retry_pct(prev: &ClientSample, now: &ClientSample) -> Option<f64> {
         attempts: step(prev.wifi_tx_attempts, now.wifi_tx_attempts)?,
         dropped: if now.wifi_tx_dropped.is_some() { step(prev.wifi_tx_dropped, now.wifi_tx_dropped)? } else { 0.0 },
     };
-    r.pct().map(|p| (p * 10.0).round() / 10.0)
+    r.pct().map(|p| (p * 10.0).round() / 10.0).or(last)
 }
 
 /// When a listed client's association began on the wall clock: the listing's time less its
@@ -2710,23 +2711,27 @@ mod tests {
         };
         let prev = at(AP1, 100, [Some(1000), Some(9000), Some(10)]);
         // 50 retries of 50 + 440 + 10 transmissions; as the AP's rate, to a tenth.
-        assert_eq!(retry_pct(&prev, &at(AP1, 110, [Some(1050), Some(9440), Some(20)])), Some(10.0));
-        assert_eq!(retry_pct(&prev, &at(AP1, 110, [Some(1001), Some(9002), Some(10)])), Some(33.3));
+        assert_eq!(retry_pct(&prev, &at(AP1, 110, [Some(1050), Some(9440), Some(20)]), Some(4.0)), Some(10.0));
+        assert_eq!(retry_pct(&prev, &at(AP1, 110, [Some(1001), Some(9002), Some(10)]), None), Some(33.3));
         // No drops counted: none sent.
-        assert_eq!(retry_pct(&at(AP1, 100, [Some(0), Some(0), None]), &at(AP1, 110, [Some(1), Some(3), None])), Some(25.0));
-        // On another AP, a new association, a counter that started again, nothing sent, or no attempts: none.
-        for now in [at(AP2, 110, [Some(1050), Some(9440), Some(20)]), at(AP1, 5, [Some(1050), Some(9440), Some(20)]), at(AP1, 110, [Some(3), Some(9440), Some(20)])] {
-            assert_eq!(retry_pct(&prev, &now), None, "{now:?}");
+        assert_eq!(retry_pct(&at(AP1, 100, [Some(0), Some(0), None]), &at(AP1, 110, [Some(1), Some(3), None]), None), Some(25.0));
+        // On another AP, a new association, a counter that started again, or no attempts: none, whatever the rate was.
+        for now in [
+            at(AP2, 110, [Some(1050), Some(9440), Some(20)]), at(AP1, 5, [Some(1050), Some(9440), Some(20)]), at(AP1, 110, [Some(3), Some(9440), Some(20)]),
+            at(AP1, 110, [Some(1050), None, Some(20)]),
+        ] {
+            assert_eq!(retry_pct(&prev, &now, Some(4.0)), None, "{now:?}");
         }
-        assert_eq!(retry_pct(&prev, &at(AP1, 110, [Some(1000), Some(9000), Some(10)])), None);
-        assert_eq!(retry_pct(&prev, &at(AP1, 110, [Some(1050), None, Some(20)])), None);
-        // The live view keeps the rate of its last two listings.
+        // Nothing sent: the rate the association had.
+        assert_eq!(retry_pct(&prev, &at(AP1, 110, [Some(1000), Some(9000), Some(10)]), Some(4.0)), Some(4.0));
+        assert_eq!(retry_pct(&prev, &at(AP1, 110, [Some(1000), Some(9000), Some(10)]), None), None);
+        // The live view keeps the rate of its last two listings, and while the client sends nothing the one before.
         let mut h = harness();
-        for (ts, retries, attempts) in [(0, 100, 1000), (10, 130, 1270)] {
-            let sta = json!({ "mac": C1, "signal": -60, "uptime": 50 + ts, "tx_retries": retries, "wifi_tx_attempts": attempts, "wifi_tx_dropped": 0 });
+        for (ts, uptime, retries, attempts, rate) in [(0, 50, 100, 1000, None), (10, 60, 130, 1270, Some(10.0)), (20, 70, 130, 1270, Some(10.0)), (30, 5, 0, 10, None)] {
+            let sta = json!({ "mac": C1, "signal": -60, "uptime": uptime, "tx_retries": retries, "wifi_tx_attempts": attempts, "wifi_tx_dropped": 0 });
             let vap = json!({ "bssid": "b1", "radio": "na", "channel": 36, "usage": "user", "sta_table": [sta] });
             h.engine.handle(Input::Inform { ts, payload: json!({ "mac": AP1, "uptime": 1000 + ts, "vap_table": [vap] }) });
-            assert_eq!(h.live.read().unwrap().clients[&C1.parse().unwrap()].tx_retry_pct, (ts > 0).then_some(10.0));
+            assert_eq!(h.live.read().unwrap().clients[&C1.parse().unwrap()].tx_retry_pct, rate, "at {ts}");
         }
     }
 
