@@ -145,7 +145,9 @@ impl Delta<'_> {
 
 /// How much a counter went up from `prev` to `cur`. A counter that went down
 /// (restarted) counts nothing, as in the official controller, which takes the
-/// new value as its next baseline.
+/// new value as its next baseline, for a client's counters as for an AP's, an
+/// SSID's and a radio's. So a client's new association loses what it counted
+/// before its first report, one report's interval at most.
 pub(crate) fn increase(prev: f64, cur: f64) -> f64 {
     (cur - prev).max(0.0)
 }

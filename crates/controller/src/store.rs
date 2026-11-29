@@ -2156,6 +2156,33 @@ mod tests {
         assert_eq!(AWAY_SECS, 300);
     }
 
+    /// A client on `ap1` from 5 GB, 1 MB a report, for the run's first hour; then a new association
+    /// there, its counter from 2 MB at the hour's first report to 50 MB, 2 MB a report.
+    fn reassociated() -> Vec<Write> {
+        let old = (0..3600).step_by(30).map(|t| (t, 5e9 + 1e6 * (t / 30) as f64));
+        let new = (3600..=4320).step_by(30).map(|t| (t, 2e6 + 2e6 * ((t - 3600) / 30) as f64));
+        old.chain(new).map(|(t, tx)| client_row("again", RUN.0 + t, "ap1", -50.0, [tx, tx / 2.0])).collect()
+    }
+
+    #[test]
+    fn a_reassociated_clients_first_report_counts_nothing_on_every_tier_as_in_the_official_controller() {
+        let (_dir, mut conns) = with_rows("totals-reassociated", reassociated());
+        maintenance(&mut conns, RUN.0 + RUN.1 + ROLLUP_GRACE_SECS, false);
+        let (_dir, last) = with_rows("totals-reassociated-last", reassociated());
+        roll_up_last_values(&last, RUN.1);
+        let sum = |conns: &Conns, tier, from| crate::insights::client_rises(&conns[Db::Metrics as usize], tier, RUN.0 + from, RUN.0 + 7199).unwrap()["again"].iter().map(|(_, sums)| sums[0]).sum::<f64>();
+        // The step down to the new association's first report counts nothing, which is the official's rule:
+        // of its 50 MB, the 48 MB after that report on each tier; so the reassociation costs that first
+        // report's interval, not a bucket. The raw tier also has the 119 MB before it.
+        for (tier, of) in TIERS.iter().enumerate() {
+            assert_eq!(sum(&conns, tier, 3600), 48e6, "{}", of.name);
+        }
+        assert_eq!(sum(&conns, 0, 0), 119e6 + 48e6);
+        // Rows rolled up as each bucket's last values (before the running totals) lost the bucket
+        // up to the last value after the step down: 18 MB of the 48 on the 5m tier, all of it on the 1h tier.
+        assert_eq!((sum(&last, 1, 3600), sum(&last, 2, 3600)), (30e6, 0.0));
+    }
+
     #[test]
     fn a_client_back_on_its_ap_in_the_window_counts_its_first_step_as_its_chart_and_the_roll_ups_do() {
         let (_dir, mut conns) = with_clients("totals-back-in-window");
