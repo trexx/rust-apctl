@@ -1013,8 +1013,9 @@ impl Engine {
                         Some(connected_event(ts, &c, false))
                     } else if p.ap_mac != c.ap_mac || p.bssid != c.bssid {
                         Some(Event::client_on(ts, EventKind::ClientRoamed, c.ap_mac, c.mac, json!({
-                            "from": { "ap": p.ap_mac, "radio": p.radio, "signal": p.signal },
-                            "to": { "ap": c.ap_mac, "radio": c.radio, "signal": c.signal },
+                            "from": { "ap": p.ap_mac, "radio": p.radio, "signal": p.signal, "essid": p.essid },
+                            "to": { "ap": c.ap_mac, "radio": c.radio, "signal": c.signal, "essid": c.essid, "channel": c.channel },
+                            "joined": joined(ts, &c),
                         })))
                     } else {
                         None
@@ -2347,9 +2348,17 @@ fn left_out(v: &ClientView, c: &ClientSample, listed: Option<crate::clock::Boot>
     v.sample.ap_mac != c.ap_mac && (listed + ASSOC_SLACK < live || (listed <= live + ASSOC_SLACK && still_listed()))
 }
 
+/// When a listed client's association began on the wall clock: the listing's time less its
+/// uptime (the listing's time without one). The connection views pair a roam the listings
+/// show with the attempt the APs reported for it by this time (`connections::listed_roams`).
+fn joined(ts: Ts, c: &ClientSample) -> Ts {
+    ts - c.uptime.filter(|u| *u >= 0).unwrap_or(0).min(ts)
+}
+
 /// `new`: never seen before (not even in an earlier run).
 fn connected_event(ts: Ts, c: &ClientSample, new: bool) -> Event {
-    Event::client_on(ts, EventKind::ClientConnected, c.ap_mac, c.mac, json!({ "essid": c.essid, "radio": c.radio, "channel": c.channel, "signal": c.signal, "new": new }))
+    let data = json!({ "essid": c.essid, "radio": c.radio, "channel": c.channel, "signal": c.signal, "new": new, "joined": joined(ts, c) });
+    Event::client_on(ts, EventKind::ClientConnected, c.ap_mac, c.mac, data)
 }
 
 /// Marks a client disconnected, in the live view and the database, and
@@ -2362,7 +2371,10 @@ fn disconnect(writer: &Writer, ts: Ts, mac: Mac, c: &mut ClientView, reason: &st
         "UPDATE clients SET connected = 0, last_seen = MAX(COALESCE(last_seen, ?2), ?2) WHERE mac = ?1",
         vec![Sql::Text(mac.to_string()), Sql::Integer(c.last_seen)],
     );
-    Event::client_on(ts, EventKind::ClientDisconnected, c.sample.ap_mac, mac, json!({ "reason": reason, "connected_for": c.sample.uptime, "last_signal": c.sample.signal }))
+    let data = json!({
+        "reason": reason, "connected_for": c.sample.uptime, "last_signal": c.sample.signal, "last_seen": c.last_seen, "essid": c.sample.essid, "radio": c.sample.radio,
+    });
+    Event::client_on(ts, EventKind::ClientDisconnected, c.sample.ap_mac, mac, data)
 }
 
 /// A process-restart notification's `exit_status` as a number: the AP may send
@@ -2648,7 +2660,7 @@ mod tests {
         assert_eq!(events(&mut h), vec![("client_roamed", Some(C1.into()))]);
         // Each end is the AP, band and signal (what the event's text shows).
         let roam = &stored(&h, EventKind::ClientRoamed)[0];
-        assert_eq!(roam["to"], json!({ "ap": AP2, "radio": "na", "signal": -60 }));
+        assert_eq!(roam["to"], json!({ "ap": AP2, "radio": "na", "signal": -60, "essid": null, "channel": 36 }));
         assert_eq!(roam["from"]["ap"], AP1);
 
         // Leaves entirely: disconnect only after the grace period and a full list from its AP.
@@ -2663,6 +2675,38 @@ mod tests {
         h.engine.handle(Input::Tick(20 + CLIENT_GRACE_SECS + 1));
         assert_eq!(events(&mut h), vec![("client_disconnected", Some(C1.into()))]);
         assert!(!h.live.read().unwrap().clients[&C1.parse().unwrap()].connected);
+    }
+
+    #[test]
+    fn a_client_taking_turns_on_two_aps_roams_each_time_its_old_ap_listed_it_lately() {
+        let mut h = harness();
+        // Both APs report every 10 s; the client is listed by the one `on` says, if any. It
+        // moves between them while listed, then is off for 200 s and back on the other AP,
+        // then off for 450 s and back on the first.
+        let on = |t: Ts| match t {
+            0..100 | 400..460 | 1100.. => Some(AP1),
+            100..400 | 650..660 => Some(AP2),
+            _ => None,
+        };
+        for t in (0..1200).step_by(10) {
+            for ap in [AP1, AP2] {
+                let listed: &[(&str, &str)] = if on(t) == Some(ap) { &[(C1, if ap == AP1 { "b1" } else { "b2" })] } else { &[] };
+                h.engine.handle(Input::Inform { ts: t, payload: inform(ap, 1000 + t, listed) });
+            }
+            h.engine.handle(Input::Tick(t + 5));
+        }
+        let kinds: Vec<_> = events(&mut h).into_iter().filter(|(_, c)| c.is_some()).map(|(k, _)| k).collect();
+        assert_eq!(kinds, ["client_connected", "client_roamed", "client_roamed", "client_disconnected", "client_connected", "client_disconnected", "client_connected"]);
+        // Each client event says when the association began (the listing's time, as these
+        // listings have no uptime), and a disconnect when the client was last listed.
+        assert_eq!(stored(&h, EventKind::ClientConnected).iter().map(|d| d["joined"].clone()).collect::<Vec<_>>(), [json!(0), json!(650), json!(1100)]);
+        assert_eq!(stored(&h, EventKind::ClientDisconnected).iter().map(|d| d["last_seen"].clone()).collect::<Vec<_>>(), [json!(450), json!(650)]);
+        // The roams: both moves while listed, and the return 200 s after it was last listed
+        // on AP1; not the one 450 s after its last listing on AP2.
+        let roams = h.store.read(Db::Config, |c| Ok(crate::connections::listed_roams(c, 0, 1200, Some(C1))?)).unwrap();
+        let seen: Vec<_> = roams.iter().map(|r| (r.ts, r.join_ts, r.from.ap.as_str(), r.to.ap.as_str(), r.success)).collect();
+        assert_eq!(seen, [(100, 100, AP1, AP2, true), (400, 400, AP2, AP1, true), (650, 650, AP1, AP2, true)]);
+        assert_eq!(h.store.read(Db::Config, |c| Ok(crate::connections::listed_roams(c, 0, 1200, None)?)).unwrap().len(), 3, "of every client");
     }
 
     #[test]
@@ -3914,7 +3958,7 @@ mod tests {
         h.engine.handle(Input::Tick(7201 + limit));
         assert_eq!(events(&mut h), [("ap_offline", None), ("client_disconnected", Some(C1.into()))]);
         let gone = stored(&h, EventKind::ClientDisconnected).remove(0);
-        assert_eq!((&gone["reason"], gone.as_object().map(|d| d.len())), (&json!("ap_offline"), Some(3)), "reason, connected_for and last_signal only: {gone}");
+        assert_eq!((&gone["reason"], gone.as_object().map(|d| d.len())), (&json!("ap_offline"), Some(6)), "reason, connected_for, last_signal, last_seen, essid and radio only: {gone}");
         // A client of an AP that is not known at all (e.g. forgotten): it goes an hour into the run.
         let mut h = harness();
         h.engine.handle(Input::Inform { ts: 0, payload: inform(AP1, 1000, &[(C1, "b1")]) });
