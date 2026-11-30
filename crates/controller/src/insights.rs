@@ -388,7 +388,9 @@ pub(crate) fn client_rises(c: &Connection, tier: usize, from: Ts, to: Ts) -> any
 /// sample counts only when no other AP that listed the client in the last `store::AWAY_SECS`
 /// began its listing later. Without the uptime, a listing's start is its first sample after a
 /// gap over that or a counter of the association that went down (a new one), so the AP the client went
-/// to is the one that began listing it last. (A roll-up's row is of one AP already.)
+/// to is the one that began listing it last; one under way when the read began (its AP's sample of
+/// the client before the first read is within `AWAY_SECS` of it) began before any that began in
+/// the read. (A roll-up's row is of one AP already.)
 pub(crate) fn client_window(c: &Connection, tier: usize, from: Ts, to: Ts) -> anyhow::Result<ClientWindow> {
     const N: usize = STEP_COLS.len();
     /// A sample's time and counters.
@@ -402,7 +404,7 @@ pub(crate) fn client_window(c: &Connection, tier: usize, from: Ts, to: Ts) -> an
         generations: [(f64, usize); GENERATIONS.len()],
     }
     /// A client on one AP: its latest sample there, its sums so far, its [`Band`]s, and raw,
-    /// when the AP's current listing of it began (`Ts::MIN`: before the read, or rolled up).
+    /// when the AP's current listing of it began (`Ts::MIN`: under way when the read began, or rolled up).
     struct On {
         ap: String,
         last: Option<Sample>,
@@ -468,7 +470,9 @@ pub(crate) fn client_window(c: &Connection, tier: usize, from: Ts, to: Ts) -> an
             Ok((r.get::<_, Ts>(0)?, then))
         };
         let table = || format!("{}{}", store::CLIENT.name, TIERS[tier].suffix);
-        if per_ap && on.last.is_none() && ts >= from {
+        // Raw, an AP's first sample of the client in the read's first `AWAY_SECS` is looked for one before too: whether its
+        // listing was under way when the read began.
+        if per_ap && on.last.is_none() && (ts >= from || tier == 0 && ts < read_from + store::AWAY_SECS) {
             let stmt = match &mut before {
                 Some(stmt) => stmt,
                 None => before.insert(c.prepare_cached(&store::CLIENT.before_sql(&table()))?),
@@ -484,10 +488,10 @@ pub(crate) fn client_window(c: &Connection, tier: usize, from: Ts, to: Ts) -> an
         }
         // Whether a counter of the association went down since `prev`: it started again.
         let restarted = |prev: &[Option<f64>; N]| association.iter().any(|&k| prev[k].zip(now[k]).is_some_and(|(p, v)| v < p));
-        // Raw, the AP's listing of the client begins again after a gap over `AWAY_SECS` or at a new
-        // association; one under way when the read began started at an unknown time.
+        // Raw, the AP's listing of the client begins at its first sample, after a gap over `AWAY_SECS`, or at a new
+        // association; one under way when the read began (a sample of it within `AWAY_SECS` before) began at an unknown time.
         if tier == 0 && on.last.is_none_or(|(pt, prev)| ts - pt > store::AWAY_SECS || restarted(&prev)) {
-            on.since = if on.last.is_none() && ts < read_from + store::AWAY_SECS { Ts::MIN } else { ts };
+            on.since = ts;
         }
         let since = on.since;
         // An AP that lists the client in an older association than another AP still listing it is not where the client is.
@@ -1806,6 +1810,44 @@ mod tests {
         assert_eq!((signal("a1", 70), samples("a1")), (Some(9.0 * 30.0 + 4.0 * 30.0), Some(10 + 5)));
         assert_eq!((signal("a2", 50), samples("a2")), (Some(19.0 * 30.0), Some(20)));
         assert_eq!(w.signal.len(), 2);
+    }
+
+    #[test]
+    fn a_listing_that_began_inside_the_read_is_newer_than_one_under_way_at_its_start() {
+        let t = TestStore::new("client-quality-read-start");
+        let c = t.db(Db::Metrics);
+        let row = |mac: &str, ts: Ts, ap: &str, signal: f64, tx: f64| {
+            c.execute(
+                "INSERT INTO client_stats (mac, ts, ap_mac, radio, signal, satisfaction, wifi_gen, tx_bytes, tx_retries, wifi_tx_attempts) VALUES (?1, ?2, ?3, 'na', ?4, 80, 'ax', ?5, ?5 / 10, ?5)",
+                rusqlite::params![mac, ts, ap, signal, tx],
+            )
+            .unwrap();
+        };
+        let (from, to) = (10_000, 10_500);
+        let read_from = from - look_behind(0) - store::AWAY_SECS;
+        // Each client on `a1` at -65 dBm since long before the read, every 30 s, and on `a2` at -45 dBm from `moved` on,
+        // `a1` listing the old association 10 minutes on (into the window), its counters standing still: `c` moved 100 s
+        // after the read began, `d` 5 s after, before `a1`'s first sample of it in the read.
+        for (mac, first, moved) in [("c", 8005, read_from + 100), ("d", 8015, read_from + 5)] {
+            let (mut ts, mut tx) = (first, 0.0);
+            while ts < moved {
+                tx += 100.0;
+                row(mac, ts, "a1", -65.0, tx);
+                ts += 30;
+            }
+            while ts < moved + 600 {
+                row(mac, ts, "a1", -65.0, tx);
+                ts += 30;
+            }
+            for k in 0..=(to - moved) / 30 {
+                row(mac, moved + 30 * k, "a2", -45.0, 100.0 * (k + 1) as f64);
+            }
+        }
+        let w = client_window(&c, 0, from, to).unwrap();
+        // `a1`'s samples in the window add nothing; `a2`'s steps from the window's start (10 s and 5 s, then 16 of 30 s each) do.
+        assert_eq!(w.signal.keys().collect::<Vec<_>>(), [&("a2".to_string(), "na".to_string(), 50)]);
+        assert_eq!(w.signal.values().next().map(|e| e.secs), Some(10.0 + 5.0 + 2.0 * 16.0 * 30.0));
+        assert_eq!(w.generations.iter().map(|(k, g)| (k.0.as_str(), g.n)).collect::<Vec<_>>(), [("a2", 34)]);
     }
 
     #[test]
