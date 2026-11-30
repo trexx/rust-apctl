@@ -51,6 +51,39 @@ test("a connected client's page has its TX retry rate", async ({ page }) => {
   ).toBeVisible();
 });
 
+test("a client's retry chart is at 0 where it sent nothing, as its retry rate is", async ({
+  page,
+}) => {
+  const mac = await connectedClient(page.request);
+  // Its counters standing still over the whole range: every step's rates are 0.
+  await page.route("**/api/series/client?*", (route) => {
+    const q = new URL(route.request().url()).searchParams;
+    const [from, to] = [Number(q.get("from")), Number(q.get("to"))];
+    const ts = Array.from({ length: 50 }, (_, i) =>
+      Math.round(from + ((to - from) * (i + 1)) / 50),
+    );
+    const counters = ["tx_retries", "wifi_tx_attempts", "wifi_tx_dropped"];
+    const fields = Object.fromEntries(
+      q
+        .get("fields")!
+        .split(",")
+        .map((f) => [f, ts.map(() => (counters.includes(f) ? 0 : null))]),
+    );
+    return route.fulfill({ json: { tier: "raw", ts, fields } });
+  });
+  await page.goto(`/clients/${mac}`);
+  const chart = page.locator(".chart").filter({
+    has: page.locator(".chart-title", { hasText: "TX retry rate" }),
+  });
+  const plot = chart.locator(".u-over");
+  await expect(plot).toBeVisible();
+  const box = (await plot.boundingBox())!;
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await expect(chart.getByRole("button", { name: /TX retries/ })).toContainText(
+    "0.0%",
+  );
+});
+
 test("a successful roam the APs paired and the listings showed too is counted once", async ({
   page,
 }) => {

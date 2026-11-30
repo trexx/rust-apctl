@@ -51,8 +51,9 @@ import type { GroupMember, Multicast } from "../api";
 
 /**
  * TX retries as a share of all transmissions at each point, from the rates of
- * retries, attempts and drops (no drops counted: none): null where attempts
- * are missing (data from before they were kept) or nothing was sent.
+ * retries, attempts and drops (no drops counted: none), as the server's rate:
+ * 0 where nothing was sent, null only where the retry or attempt counters are
+ * missing (data from before attempts were kept).
  */
 function retryPct(
   retries: (number | null)[],
@@ -63,7 +64,7 @@ function retryPct(
     const a = attempts[i];
     if (r === null || a === null || a === undefined) return null;
     const all = r + a + (dropped[i] ?? 0);
-    return all > 0 ? (100 * r) / all : null;
+    return all > 0 ? (100 * r) / all : 0;
   });
 }
 
