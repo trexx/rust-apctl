@@ -288,15 +288,6 @@ function ClientPage({ mac }: { mac: string }) {
                 format={tenths}
                 series={[
                   {
-                    label: "TX retries (%)",
-                    values: retryPct(
-                      f.tx_retries,
-                      f.wifi_tx_attempts,
-                      f.wifi_tx_dropped,
-                    ),
-                    color: COLORS.red,
-                  },
-                  {
                     label: "TX retries/s",
                     values: f.tx_retries,
                     color: COLORS.orange,
@@ -305,6 +296,25 @@ function ClientPage({ mac }: { mac: string }) {
                     label: "Latency (ms)",
                     values: f.latency_avg,
                     color: COLORS.teal,
+                  },
+                ]}
+              />
+              <Chart
+                title="TX retry rate"
+                ts={ts}
+                height={130}
+                maxGap={SERIES_GAP}
+                min={0}
+                format={(v) => `${tenths(v)}%`}
+                series={[
+                  {
+                    label: "TX retries",
+                    values: retryPct(
+                      f.tx_retries,
+                      f.wifi_tx_attempts,
+                      f.wifi_tx_dropped,
+                    ),
+                    color: COLORS.red,
                   },
                 ]}
               />
