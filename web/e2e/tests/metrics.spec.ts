@@ -73,3 +73,29 @@ test("a successful roam the APs paired and the listings showed too is counted on
         `${a.client} to ${a.to.ap} at ${a.join_ts} and ${b.join_ts}`,
       ).toBe(false);
 });
+
+test("the signal table says so when no client had time at a signal", async ({
+  page,
+}) => {
+  // A range whose clients were each listed once: generations, but no time.
+  await page.route("**/api/site/client-quality?*", (route) =>
+    route.fulfill({
+      json: {
+        signal: [],
+        generations: [
+          { radio: "all", generation: "WIFI_6", clients: 1, satisfaction: 90 },
+        ],
+      },
+    }),
+  );
+  await page.goto("/?range=7200");
+  const panel = page
+    .locator(".panel")
+    .filter({ hasText: "Clients by signal and Wi-Fi generation" });
+  await expect(panel.getByRole("cell", { name: "Wi-Fi 6" })).toBeVisible();
+  await expect(
+    panel.getByRole("cell", {
+      name: "No client was listed with a signal for any time in this range.",
+    }),
+  ).toBeVisible();
+});
