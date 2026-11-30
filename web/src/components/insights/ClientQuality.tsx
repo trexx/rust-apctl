@@ -69,6 +69,14 @@ export function ClientQuality({ mac }: { mac?: string }) {
                     </td>
                   </tr>
                 ))}
+                {signal.length === 0 && (
+                  <tr>
+                    <td colSpan={3} className="muted small">
+                      No client was listed with a signal for any time in this
+                      range.
+                    </td>
+                  </tr>
+                )}
               </tbody>
             </table>
             <table className="table">
