@@ -45,10 +45,14 @@ const MAX_WINDOW: Ts = 400 * 86400;
 /// ending no later than now (`to`, default now; from `from`, or `range`
 /// seconds back from its end); and the storage tier to read it from.
 pub fn window(q: &RangeQuery) -> (Ts, Ts, usize) {
-    let now = clock::now_ts();
+    window_at(q, clock::now_ts())
+}
+
+/// [`window`] as of `now`, for a caller that decides more by the same moment (whether the window ends now).
+pub(crate) fn window_at(q: &RangeQuery, now: Ts) -> (Ts, Ts, usize) {
     let to = q.to.unwrap_or(now).clamp(0, now);
     let from = q.from.map(|f| f.min(to.saturating_sub(600)));
-    bounded(from, Some(to), q.range.unwrap_or(86400).clamp(600, MAX_WINDOW))
+    bounded_at(from, Some(to), q.range.unwrap_or(86400).clamp(600, MAX_WINDOW), now)
 }
 
 /// A window ending no later than now (`to`, default now) and starting at
@@ -56,7 +60,11 @@ pub fn window(q: &RangeQuery) -> (Ts, Ts, usize) {
 /// it); and the storage tier to read it from. A `from` after `to` is kept:
 /// the window is empty.
 pub(crate) fn bounded(from: Option<Ts>, to: Option<Ts>, range: Ts) -> (Ts, Ts, usize) {
-    let now = clock::now_ts();
+    bounded_at(from, to, range, clock::now_ts())
+}
+
+/// [`bounded`] as of `now`.
+fn bounded_at(from: Option<Ts>, to: Option<Ts>, range: Ts, now: Ts) -> (Ts, Ts, usize) {
     let to = to.unwrap_or(now).clamp(0, now);
     let from = from.unwrap_or(to.saturating_sub(range)).max(to.saturating_sub(MAX_WINDOW));
     (from, to, store::tier_for(from, to, now))
@@ -385,6 +393,12 @@ impl Memo {
         self.lock().iter().filter(|(k, _)| k.view == view).map(|(_, (_, ttl, _))| *ttl).collect()
     }
 
+    /// How long ago each read of `view` kept was made, in no order (a slot still empty has none).
+    #[cfg(test)]
+    pub(crate) fn ages(&self, view: &str) -> Vec<std::time::Duration> {
+        self.lock().iter().filter(|(k, _)| k.view == view).filter_map(|(_, (_, _, slot))| Some(slot.get()?.0.elapsed())).collect()
+    }
+
     /// Makes each read of `view` kept (and its slot) `by` older, as if it had been made that much earlier.
     #[cfg(test)]
     pub(crate) fn age(&self, view: &str, by: std::time::Duration) {
@@ -437,6 +451,19 @@ pub(crate) async fn memo_read_in<T: Send + Sync + 'static>(
     tier: usize,
     f: impl FnOnce(&Connection) -> anyhow::Result<T> + Send + 'static,
 ) -> Result<std::sync::Arc<T>, ApiError> {
+    memo_with(s, view, q, bucket, tier, || read(&s.store, db, f)).await
+}
+
+/// [`memo_read_in`] for a read that `init` makes, which may be more than one [`read`]: it is called only when no read kept
+/// is reused, so what it asks for (another view's memoised read, as `/api/roaming`'s settled part) is asked only then.
+pub(crate) async fn memo_with<T: Send + Sync + 'static, F: Future<Output = Result<T, ApiError>>>(
+    s: &AppState,
+    view: &'static str,
+    q: &RangeQuery,
+    bucket: Ts,
+    tier: usize,
+    init: impl FnOnce() -> F,
+) -> Result<std::sync::Arc<T>, ApiError> {
     let RangeQuery { range, from, to, ref band, mac } = *q;
     let key = MemoKey { view, read: std::any::TypeId::of::<T>(), range, from, to, band: band.clone(), mac, bucket };
     let ttl = std::time::Duration::from_secs(TIERS[tier].memo_secs);
@@ -459,7 +486,7 @@ pub(crate) async fn memo_read_in<T: Send + Sync + 'static>(
     };
     let (_, v) = slot
         .get_or_try_init(|| async {
-            let v: std::sync::Arc<dyn std::any::Any + Send + Sync> = std::sync::Arc::new(read(&s.store, db, f).await?);
+            let v: std::sync::Arc<dyn std::any::Any + Send + Sync> = std::sync::Arc::new(init().await?);
             Ok::<_, ApiError>((std::time::Instant::now(), v))
         })
         .await?;

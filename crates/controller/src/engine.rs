@@ -2839,10 +2839,10 @@ mod tests {
         assert_eq!(stored(&h, EventKind::ClientDisconnected).iter().map(|d| d["last_seen"].clone()).collect::<Vec<_>>(), [json!(450), json!(650)]);
         // The roams: both moves while listed, and the return 200 s after it was last listed
         // on AP1; not the one 450 s after its last listing on AP2.
-        let roams = h.store.read(Db::Config, |c| Ok(crate::connections::listed_roams(c, 0, 1200, Some(C1))?)).unwrap();
+        let roams = h.store.read(Db::Config, |c| Ok(crate::connections::listed_roams(c, crate::connections::Window::ended(0, 1200), Some(C1))?)).unwrap();
         let seen: Vec<_> = roams.iter().map(|r| (r.ts, r.join_ts, r.from.ap.as_str(), r.to.ap.as_str(), r.success)).collect();
         assert_eq!(seen, [(100, 100, AP1, AP2, true), (400, 400, AP2, AP1, true), (650, 650, AP1, AP2, true)]);
-        assert_eq!(h.store.read(Db::Config, |c| Ok(crate::connections::listed_roams(c, 0, 1200, None)?)).unwrap().len(), 3, "of every client");
+        assert_eq!(h.store.read(Db::Config, |c| Ok(crate::connections::listed_roams(c, crate::connections::Window::ended(0, 1200), None)?)).unwrap().len(), 3, "of every client");
     }
 
     #[test]
@@ -2858,7 +2858,7 @@ mod tests {
         let roamed = stored(&h, EventKind::ClientRoamed);
         assert!(roamed.len() > 50 && roamed.iter().all(|d| d["joined"].is_null()), "{roamed:?}");
         assert!(stored(&h, EventKind::ClientConnected).iter().all(|d| d["joined"].is_null()));
-        assert_eq!(h.store.read(Db::Config, |c| Ok(crate::connections::listed_roams(c, 0, 300, None)?)).unwrap().len(), 0);
+        assert_eq!(h.store.read(Db::Config, |c| Ok(crate::connections::listed_roams(c, crate::connections::Window::ended(0, 300), None)?)).unwrap().len(), 0);
     }
 
     #[test]
@@ -2893,7 +2893,7 @@ mod tests {
                 h.engine.handle(listing(AP2, "b2", t + 1, 400));
             }
             flushed(&h.writer);
-            let roams = h.store.read(Db::Config, |c| Ok(crate::connections::listed_roams(c, 0, 1400, None)?)).unwrap();
+            let roams = h.store.read(Db::Config, |c| Ok(crate::connections::listed_roams(c, crate::connections::Window::ended(0, 1400), None)?)).unwrap();
             let seen: Vec<_> = roams.iter().map(|r| (r.ts, r.join_ts, r.from.ap.as_str(), r.to.ap.as_str())).collect();
             assert_eq!(seen, [(1300, 1300, AP2, AP1)], "AP2 first: {ap2_first}");
         }
@@ -2924,7 +2924,7 @@ mod tests {
             flushed(&h.writer);
             let gone = stored(&h, EventKind::ClientDisconnected);
             assert_eq!((gone.len(), &gone[0]["reason"], &gone[0]["joined"]), (1, &json!("not_seen"), &if restart { Value::Null } else { json!(900) }), "{gone:?}");
-            let roams = h.store.read(Db::Config, |c| Ok(crate::connections::listed_roams(c, 0, 1200, None)?)).unwrap();
+            let roams = h.store.read(Db::Config, |c| Ok(crate::connections::listed_roams(c, crate::connections::Window::ended(0, 1200), None)?)).unwrap();
             let seen: Vec<_> = roams.iter().map(|r| (r.ts, r.join_ts, r.from.ap.as_str(), r.to.ap.as_str())).collect();
             assert_eq!(seen, if restart { vec![] } else { vec![(1080, 1080, AP1, AP2)] }, "restarted: {restart}");
         }

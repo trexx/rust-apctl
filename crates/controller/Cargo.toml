@@ -20,7 +20,7 @@ getrandom.workspace = true
 hex.workspace = true
 inform.workspace = true
 regex.workspace = true
-rusqlite = { version = "0.43.0", features = ["bundled"] }
+rusqlite.workspace = true
 russh = { version = "0.65", default-features = false, features = ["ring", "rsa"] }
 rust-embed = { version = "8.13.0", features = ["mime-guess"] }
 serde = { workspace = true, features = ["derive", "rc"] }
@@ -47,7 +47,7 @@ path = "src/main.rs"
 
 [dev-dependencies]
 # Traced, so that a test can count the statements a read runs.
-rusqlite = { version = "0.43.0", features = ["trace"] }
+rusqlite = { workspace = true, features = ["trace"] }
 tokio = { workspace = true, features = ["test-util"] }
 tower = { version = "0.5.3", features = ["util"] }
 wire = { workspace = true, features = ["test-util"] }
