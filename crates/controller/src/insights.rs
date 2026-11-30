@@ -377,7 +377,9 @@ pub(crate) fn client_rises(c: &Connection, tier: usize, from: Ts, to: Ts) -> any
 /// adds a client's up per inform: each step's TX retries, attempts and drops (those with
 /// attempt counters at both ends) and its seconds go to the AP, band and signal category
 /// ([`signal_category`]) of its later sample. Its seconds are those since `from`, and rolled up
-/// at most the tier's step (a row says the client was there in its bucket); raw, a step over
+/// at most the tier's step (a row says the client was there in its bucket); its retries, attempts
+/// and drops are the whole step's, the first step's too, as the official adds an inform's whole
+/// delta to the stats of the interval the inform is in and reads a window's whole intervals. Raw, a step over
 /// [`CLIENT_STATS_KEPT`], or one across a counter of the association that went down (a new one:
 /// [`ASSOCIATION_COLS`]), adds nothing, so a client away is not counted for its time away. And each sample in the window with a
 /// satisfaction and a Wi-Fi generation ([`generation`]) is one of its AP, band and generation's:
@@ -556,6 +558,7 @@ pub(crate) fn client_window(c: &Connection, tier: usize, from: Ts, to: Ts) -> an
                     let e = &mut on.band(radio).signal[SIGNAL_CATEGORIES.iter().position(|c| *c == signal_category(signal)).expect("a category")];
                     // From the window's start on, and rolled up no more than the row's bucket: the client was there in it, not since its row before.
                     e.secs += (ts - pt.max(from)).min(if tier == 0 { Ts::MAX } else { TIERS[tier].step }) as f64;
+                    // The whole step's, as the official's whole delta of an inform is in the window that has the inform.
                     if let (Some(retries), Some(attempts)) = (step[4], step[5]) {
                         e.retries += Retries { retries, attempts, dropped: step[6].unwrap_or(0.0) };
                     }
@@ -1781,6 +1784,9 @@ mod tests {
             row("client_stats", "early", ts, tx);
         }
         assert_eq!(secs(0, 16_000, 17_000), Some(10.0));
+        // Its retries and attempts are the whole step's (not a sixth), as the official's whole delta of an inform is in the window that has it.
+        let r = client_window(&c, 0, 16_000, 17_000).unwrap().signal[&("a".to_string(), "na".to_string(), 50)].retries;
+        assert_eq!((r.retries, r.attempts, r.dropped), (10.0, 100.0, 0.0));
         // A multicast type no longer listed (the multicast totals went down) is no new association: every step counts.
         for (ts, tx, mcast) in [(21_000, 100.0, 50.0), (21_030, 200.0, 60.0), (21_060, 300.0, 5.0), (21_090, 400.0, 8.0)] {
             row("client_stats", "mcast", ts, tx);
