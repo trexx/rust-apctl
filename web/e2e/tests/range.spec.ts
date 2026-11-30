@@ -47,58 +47,70 @@ test("a zoom into a few seconds of a chart becomes ten minutes", async ({
   expect(to - from).toBe(600);
 });
 
-// A range picked to end now is sent as a live range (`range=`), whose end the
-// server's clock decides, so a browser clock a few seconds behind leaves out
-// none of what came in since: the roams of the last seconds among them.
-const live = (page: Page) => {
+// A range picked to end now is sent without an end (`from=` alone), whose
+// end the server's clock decides, so a browser clock a few seconds behind
+// leaves out none of what came in since: the roams of the last seconds among
+// them. Its start stays where it was picked.
+const sinceOf = (page: Page) => {
   const q = new URL(page.url()).searchParams;
-  return { range: Number(q.get("range")), to: q.get("to") };
+  return {
+    from: Number(q.get("from")),
+    to: q.get("to"),
+    range: q.get("range"),
+  };
 };
 
-/** The next request to `path` of a live range: `range=` and no `to=`. */
-const liveRequest = (page: Page, path: string) =>
+/** The next request to `path` from `from` until now: `from=` and no `to=` or `range=`. */
+const untilNowRequest = (page: Page, path: string, from: number) =>
   page.waitForRequest((r) => {
     const u = new URL(r.url());
     return (
       u.pathname === path &&
-      u.searchParams.has("range") &&
-      !u.searchParams.has("to")
+      u.searchParams.get("from") === String(from) &&
+      !u.searchParams.has("to") &&
+      !u.searchParams.has("range")
     );
   });
 
-test("Today, and a custom range left ending now, are live", async ({
+test("Today, and a custom range left ending now, run from their start until now", async ({
   page,
 }) => {
   await page.goto("/radios?tab=roaming&range=3600");
   await page.waitForLoadState("networkidle");
   const dialog = page.getByRole("dialog", { name: "Custom time range" });
-  // Today: from midnight in the browser's time zone, then on with the clock.
-  let asked = liveRequest(page, "/api/roaming");
-  await page.getByTitle("Pick dates and times").click();
+  const toggle = page.getByTitle("Pick dates and times");
+  // Today: from midnight in the browser's time zone (Europe/London).
+  const midnight = await page.evaluate(
+    () => new Date().setHours(0, 0, 0, 0) / 1000,
+  );
+  let asked = untilNowRequest(page, "/api/roaming", midnight);
+  await toggle.click();
   await dialog.getByRole("button", { name: "Today" }).click();
   await asked;
-  const since = await page.evaluate(
-    () => (Date.now() - new Date().setHours(0, 0, 0, 0)) / 1000,
-  );
-  expect(live(page).to).toBeNull();
-  expect(Math.abs(live(page).range - Math.max(since, 600))).toBeLessThan(30);
-  // Two hours, to the minute, ending where the picker put the end: now.
-  asked = liveRequest(page, "/api/roaming");
-  await page.getByTitle("Pick dates and times").click();
-  const twoHoursAgo = await page.evaluate(() => {
+  expect(sinceOf(page)).toEqual({ from: midnight, to: null, range: null });
+  await expect(toggle).toHaveText("Today");
+  // Two hours back, to the minute, with the end left where the picker put it: now.
+  const local = await page.evaluate(() => {
     const d = new Date(Date.now() - 7200_000);
     const p = (n: number) => String(n).padStart(2, "0");
     return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
   });
-  await dialog.getByLabel("From").fill(twoHoursAgo);
+  const from = await page.evaluate((v) => new Date(v).getTime() / 1000, local);
+  asked = untilNowRequest(page, "/api/roaming", from);
+  await toggle.click();
+  await dialog.getByLabel("From").fill(local);
   await dialog.getByRole("button", { name: "Apply" }).click();
   await asked;
-  expect(live(page).to).toBeNull();
-  expect(live(page).range).toBeGreaterThanOrEqual(7200);
-  expect(live(page).range).toBeLessThan(7200 + 90);
+  expect(sinceOf(page)).toEqual({ from, to: null, range: null });
+  await expect(toggle).toHaveText(/^From .* to now$/);
+  // A reload keeps it.
+  await page.reload();
+  await expect(toggle).toHaveText(/^From .* to now$/);
 });
 
-test("a zoom to the end of a live chart stays live", async ({ page }) => {
+test("a zoom to the end of a live chart runs from where it starts until now", async ({
+  page,
+}) => {
   await page.goto(`/devices/${demo.aps.livingRoom}?range=3600`);
   const chart = page.locator(".u-over").first();
   await expect(chart).toBeVisible();
@@ -109,7 +121,8 @@ test("a zoom to the end of a live chart stays live", async ({ page }) => {
   await page.mouse.down();
   await page.mouse.move(box.x + box.width + 40, y, { steps: 5 });
   await page.mouse.up();
-  await expect.poll(() => live(page).range).not.toBe(3600);
-  expect(live(page).to).toBeNull();
-  expect(Math.abs(live(page).range - 1800)).toBeLessThan(120);
+  await expect.poll(() => sinceOf(page).range).toBeNull();
+  const { from, to } = sinceOf(page);
+  expect(to).toBeNull();
+  expect(Math.abs(Date.now() / 1000 - 1800 - from)).toBeLessThan(120);
 });

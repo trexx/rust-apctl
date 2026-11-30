@@ -59,30 +59,26 @@ const MAX_AGE = 400 * 86400;
 /** The shortest window the server answers for (series.rs `window`): a shorter one it widens, so the page does too. */
 const MIN_WINDOW = 600;
 
-/** `s` made at least `MIN_WINDOW` long, as the server makes it: a fixed window starts earlier. */
+/** `s` made at least `MIN_WINDOW` long, as the server makes it: a fixed window starts earlier. (A range until now is as long
+ *  as the clock makes it: `spanBounds` starts a short one earlier.) */
 const atLeastMinWindow = (s: TimeSpan): TimeSpan =>
   isFixed(s)
     ? { from: Math.min(s.from, s.to - MIN_WINDOW), to: s.to }
-    : { last: Math.max(s.last, MIN_WINDOW) };
+    : "since" in s
+      ? s
+      : { last: Math.max(s.last, MIN_WINDOW) };
 
 /** How far before now, by the browser's clock, a window may end and still mean "now". */
 const NOW_SLACK = 60;
 
-/** The live range from `from` to now, its start moving with the clock from then on. */
-const untilNow = (from: number): TimeSpan => ({
-  last: Math.floor(Date.now() / 1000) - from,
-});
-
 /**
- * `s`, or the live range of its length where it is a fixed window ending at
- * about now (`NOW_SLACK`): so the server, whose clock decides where a live
- * range ends, has it end now, and a browser clock a few seconds behind
- * doesn't leave out what came in since.
+ * `s`, or the range from its start until now where it is a fixed window
+ * ending at about now (`NOW_SLACK`): so the server, whose clock decides where
+ * a live range ends, has it end now, and a browser clock a few seconds behind
+ * doesn't leave out what came in since. Its start stays where it was picked.
  */
 const liveIfNow = (s: TimeSpan): TimeSpan =>
-  isFixed(s) && s.to >= Date.now() / 1000 - NOW_SLACK
-    ? { last: s.to - s.from }
-    : s;
+  isFixed(s) && s.to >= Date.now() / 1000 - NOW_SLACK ? { since: s.from } : s;
 
 /** The first day of the week in the browser's locale (1 = Monday … 7 = Sunday), Monday where it can't tell. */
 function firstDayOfWeek(): number {
@@ -97,10 +93,10 @@ function firstDayOfWeek(): number {
   }
 }
 
-/** The page's time span, kept in the URL (`?range=` or `?from=&to=`) so reloads,
- *  links and the Back button keep it; a zoom or a range shorter than ten minutes
- *  is widened to ten (`atLeastMinWindow`), and one set to end at about now is
- *  live (`liveIfNow`). */
+/** The page's time span, kept in the URL (`?range=`, `?from=` until now, or
+ *  `?from=&to=`) so reloads, links and the Back button keep it; a zoom or a
+ *  range shorter than ten minutes is widened to ten (`atLeastMinWindow`), and
+ *  one set to end at about now ends now (`liveIfNow`). */
 export function useTimeSpan(
   defaultLast: number,
 ): [TimeSpan, (s: TimeSpan) => void] {
@@ -112,20 +108,24 @@ export function useTimeSpan(
   const span = atLeastMinWindow(
     from > 0 && to > from
       ? { from, to }
-      : range > 0
-        ? { last: range }
-        : { last: defaultLast },
+      : from > 0 && !params.has("to")
+        ? { since: from }
+        : range > 0
+          ? { last: range }
+          : { last: defaultLast },
   );
   const set = (wanted: TimeSpan) => {
     const s = atLeastMinWindow(liveIfNow(wanted));
     setUrl(
       isFixed(s)
         ? { range: null, from: String(s.from), to: String(s.to) }
-        : {
-            range: s.last !== defaultLast ? String(s.last) : null,
-            from: null,
-            to: null,
-          },
+        : "since" in s
+          ? { range: null, from: String(s.since), to: null }
+          : {
+              range: s.last !== defaultLast ? String(s.last) : null,
+              from: null,
+              to: null,
+            },
     );
   };
   return [span, set];
@@ -148,7 +148,7 @@ function CustomRange({
   const f = fromLocalInput(from);
   const t = fromLocalInput(to);
   // An end in the minute the picker opened in (the field shows minutes), or
-  // later, is now: the range is live (`untilNow`), however long it stays open.
+  // later, is now: the range runs until now, however long the picker stays open.
   const toNow = t !== null && t >= Math.floor(now / 60) * 60;
   const error =
     f === null || t === null
@@ -178,7 +178,7 @@ function CustomRange({
       <div className="range-quick">
         <button
           className="btn small"
-          onClick={() => onApply(untilNow(midnight(0)))}
+          onClick={() => onApply({ since: midnight(0) })}
         >
           Today
         </button>
@@ -190,7 +190,7 @@ function CustomRange({
         </button>
         <button
           className="btn small"
-          onClick={() => onApply(untilNow(weekStart()))}
+          onClick={() => onApply({ since: weekStart() })}
         >
           This week so far
         </button>
@@ -229,7 +229,7 @@ function CustomRange({
           onClick={() =>
             f !== null &&
             t !== null &&
-            onApply(toNow ? untilNow(f) : { from: f, to: t })
+            onApply(toNow ? { since: f } : { from: f, to: t })
           }
         >
           Apply
@@ -286,12 +286,17 @@ export function RangePicker({
     setOpen(false);
   };
   const fixed = isFixed(value);
-  const preset = !fixed && RANGES.some((r) => r.seconds === value.last);
+  const last = "last" in value ? value.last : null;
+  const preset = RANGES.some((r) => r.seconds === last);
   const text = spanText(value);
   // A live window's start moves with the clock: read in render, React
   // Compiler would keep the first one, so the step reads it when pressed.
   const now = useNow();
-  const start = fixed ? value.from : now - value.last;
+  const start = fixed
+    ? value.from
+    : "since" in value
+      ? value.since
+      : now - value.last;
   // Step a whole window back or forward; reaching the present goes live
   // again. At the oldest data kept the window stops, at its length: cutting
   // only its start left none at all, and an empty window shows live data.
@@ -300,7 +305,8 @@ export function RangePicker({
     const len = to - from;
     const at = Math.floor(Date.now() / 1000);
     const f = Math.max(from + dir * len, at - MAX_AGE);
-    pick(liveIfNow({ from: f, to: f + len }));
+    if (f + len >= at - NOW_SLACK) pick({ last: len });
+    else pick({ from: f, to: f + len });
   };
   return (
     <div className="range-picker" ref={box}>
@@ -325,7 +331,7 @@ export function RangePicker({
       <Segmented
         label="Time range"
         options={RANGE_OPTIONS}
-        value={fixed ? null : value.last}
+        value={last}
         onChange={(last) => pick({ last })}
       >
         <button

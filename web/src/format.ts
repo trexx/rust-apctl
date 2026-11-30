@@ -258,8 +258,16 @@ function spanLabel(from: number, to: number): string {
   return `${dayMinute(f)} – ${f.toDateString() === t.toDateString() ? minuteFmt.format(t) : dayMinute(t)}`;
 }
 
-/** "last 24h", "last 6h", "last 7d", "last 1h 30m", or the fixed window. */
-export const spanText = (span: TimeSpan): string => ("from" in span ? spanLabel(span.from, span.to) : `last ${duration(span.last).replace(/^1d 0h$/, "24h").replace(/ 0[hm]$/, "")}`);
+/** "today" from this day's midnight on, else "from 13 Oct 06:00 to now". */
+function sinceLabel(since: number): string {
+  const midnight = new Date();
+  midnight.setHours(0, 0, 0, 0);
+  return since * 1000 === midnight.getTime() ? "today" : `from ${dayMinute(new Date(since * 1000))} to now`;
+}
+
+/** "last 24h", "last 6h", "last 7d", "last 1h 30m", a range until now, or the fixed window. */
+export const spanText = (span: TimeSpan): string =>
+  "from" in span ? spanLabel(span.from, span.to) : "since" in span ? sinceLabel(span.since) : `last ${duration(span.last).replace(/^1d 0h$/, "24h").replace(/ 0[hm]$/, "")}`;
 
 /** Value for an <input type="datetime-local"> in the browser's time zone. */
 export function toLocalInput(ts: number): string {

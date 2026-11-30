@@ -1949,6 +1949,23 @@ mod tests {
     }
 
     #[test]
+    fn a_window_from_a_moment_with_no_end_ends_now() {
+        // The web's range until now ("Today"): `from` alone, as `/api/connections` and `/api/roaming` (with its default
+        // `range`) ask, and the series and insights read it (`window_at`).
+        let now = 1_000_000;
+        for range in [None, Some(2 * 86400)] {
+            let q = RangeQuery { range, from: Some(now - 7200), ..Default::default() };
+            let (w, _) = Window::of(&q, now);
+            assert_eq!((w.from, w.to, w.live), (now - 7200, now, true), "{range:?}");
+            let (from, to, _) = window_at(&q, now);
+            assert_eq!((from, to), (now - 7200, now));
+            // A window that started under ten minutes ago starts ten minutes back.
+            let (w, _) = Window::of(&RangeQuery { range, from: Some(now - 60), ..Default::default() }, now);
+            assert_eq!((w.from, w.to, w.live), (now - 600, now, true));
+        }
+    }
+
+    #[test]
     fn a_roam_joined_at_the_end_of_a_window_is_listed_with_its_join_in_one_window() {
         let t = TestStore::new("roam-join-edge");
         let c = t.db(Db::Config);

@@ -19,7 +19,7 @@ use crate::store::{self, Db, TIERS};
 pub struct RangeQuery {
     /// Seconds back from now (default one day).
     pub range: Option<Ts>,
-    /// An explicit window instead of `range` (Unix seconds).
+    /// An explicit window instead of `range` (Unix seconds); without `to`, one ending now (the web's range until now).
     pub from: Option<Ts>,
     pub to: Option<Ts>,
     /// `ng`, `na` or `6e`; all bands when absent.
