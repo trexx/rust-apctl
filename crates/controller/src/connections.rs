@@ -1789,7 +1789,7 @@ mod tests {
         };
         // At its join.
         let roam = (at + 10, at + 10, a1.to_string(), a2.to_string());
-        assert_eq!(seen(at - 1000, at + 4000), [roam.clone()]);
+        assert_eq!(seen(at - 1000, at + 4000), std::slice::from_ref(&roam));
         // A window of its join does not read that far after it: the one that holds `LISTED_LATE` before the listing has it.
         let edge = at + 3600 - LISTED_LATE;
         assert_eq!((seen(at - 1000, edge - 1), seen(edge, at + 4000)), (vec![], vec![roam]));
