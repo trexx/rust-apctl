@@ -167,3 +167,47 @@ test("the signal table says so when no client had time at a signal", async ({
     }),
   ).toBeVisible();
 });
+
+test("the band picker of the clients by signal offers the bands the answer has, 6 GHz too", async ({
+  page,
+}) => {
+  const row = (radio: string, category: number, tx_retry_pct: number) => ({
+    radio,
+    category,
+    time_pct: 50,
+    tx_retry_pct,
+  });
+  await page.route("**/api/site/client-quality?*", (route) =>
+    route.fulfill({
+      json: {
+        signal: [
+          row("all", 40, 1),
+          row("all", 50, 2),
+          row("ng", 40, 1),
+          row("ng", 50, 3),
+          row("6e", 40, 4),
+          row("6e", 50, 5),
+        ],
+        generations: [
+          { radio: "all", generation: "WIFI_7", clients: 2, satisfaction: 95 },
+          { radio: "6e", generation: "WIFI_7", clients: 1, satisfaction: 99 },
+        ],
+      },
+    }),
+  );
+  await page.goto("/?range=7200");
+  const panel = page
+    .locator(".panel")
+    .filter({ hasText: "Clients by signal and Wi-Fi generation" });
+  const picker = panel.getByRole("group", { name: "Band" });
+  await expect(picker.getByRole("button")).toHaveText([
+    "All radios",
+    "2.4 GHz",
+    "6 GHz",
+  ]);
+  await picker.getByRole("button", { name: "6 GHz" }).click();
+  await expect(
+    panel.locator("table").first().locator("tbody tr td:last-child"),
+  ).toHaveText(["4.0%", "5.0%"]);
+  await expect(panel.getByRole("cell", { name: "99" })).toBeVisible();
+});

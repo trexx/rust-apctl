@@ -34,6 +34,10 @@ export function ClientQuality({ mac }: { mac?: string }) {
       q={q}
       span={span}
       title="Clients by signal and Wi-Fi generation"
+      radios={(d) => [
+        ...d.signal.map((s) => s.radio),
+        ...d.generations.map((g) => g.radio),
+      ]}
     >
       {(data, band) => {
         const signal = data.signal.filter((s) => s.radio === band);
