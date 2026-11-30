@@ -2360,7 +2360,8 @@ fn left_out(v: &ClientView, c: &ClientSample, listed: Option<crate::clock::Boot>
 /// of an association that began at `start` (`ClientView::assoc_start`), by the rule of every
 /// retry rate (`insights::Retries`), as a percentage to a tenth, as the official controller
 /// gives a client's: none from a view that was let go (disconnected), across a move to another
-/// AP or a new association (a start over [`ASSOC_SLACK`] from the view's; without both starts,
+/// AP or to another BSSID of one (when both listings name one), or a new association (a start
+/// over [`ASSOC_SLACK`] from the view's; without both starts,
 /// an uptime that went down; or a counter that went down), nor without attempt counters; without
 /// a drop counter on either side, the step's drops count none. A step that sent nothing is 0 %, as
 /// the official controller gives it (its rate of nothing is 0).
@@ -2370,7 +2371,8 @@ fn retry_pct(v: &ClientView, now: &ClientSample, start: Option<crate::clock::Boo
         (Some(a), Some(b)) => b + ASSOC_SLACK < a || a + ASSOC_SLACK < b,
         _ => prev.uptime.zip(now.uptime).is_some_and(|(p, n)| n < p),
     };
-    if !v.connected || prev.ap_mac != now.ap_mac || anew {
+    let moved = prev.ap_mac != now.ap_mac || (!prev.bssid.is_empty() && !now.bssid.is_empty() && prev.bssid != now.bssid);
+    if !v.connected || moved || anew {
         return None;
     }
     let step = |p: Option<i64>, n: Option<i64>| p.zip(n).filter(|(p, n)| n >= p).map(|(p, n)| (n - p) as f64);
@@ -2733,7 +2735,9 @@ mod tests {
         };
         // The live view of a listing on AP1 at `t0`, uptime 100, its rate `last`.
         let view = |[retries, attempts, dropped]: [Option<i64>; 3], last: Option<f64>| ClientView {
-            sample: Arc::new(ClientSample { ap_mac: AP1.parse().unwrap(), uptime: Some(100), tx_retries: retries, wifi_tx_attempts: attempts, wifi_tx_dropped: dropped, ..Default::default() }),
+            sample: Arc::new(ClientSample {
+                ap_mac: AP1.parse().unwrap(), bssid: "b1".into(), uptime: Some(100), tx_retries: retries, wifi_tx_attempts: attempts, wifi_tx_dropped: dropped, ..Default::default()
+            }),
             connected: true, first_seen: 0, last_seen: 0, assoc_start: Some(t0 - secs(100)), tx_retry_pct: last,
         };
         let rate = |v: &ClientView, (now, start): (ClientSample, Option<crate::clock::Boot>)| retry_pct(v, &now, start);
@@ -2747,14 +2751,20 @@ mod tests {
         assert_eq!(rate(&view([Some(0), Some(0), Some(20)], None), at(AP1, 10, 110, [Some(1), Some(3), None])), Some(25.0));
         // Within the slack of the view's start (an AP's uptimes may be read a little early): the same association.
         assert_eq!(rate(&view(prev, Some(4.0)), at(AP1, 10, 118, sent)), Some(10.0));
-        // On another AP, a new association (one that began an hour after the view's, though its uptime is higher; one
+        // A listing on a BSSID of AP1 within the slack of the view's start (the view's is b1): the same one, or one not named, gives the rate.
+        let on = |bssid: &str| {
+            let (s, start) = at(AP1, 10, 110, sent);
+            (ClientSample { bssid: bssid.into(), ..s }, start)
+        };
+        assert_eq!((rate(&view(prev, None), on("b1")), rate(&view(prev, None), on(""))), (Some(10.0), Some(10.0)));
+        // On another AP or another BSSID of AP1, a new association (one that began an hour after the view's, though its uptime is higher; one
         // that began before it; an uptime that went down, without the start), a counter that started again, or no
         // attempts: none, whatever the rate was.
         let mut down = at(AP1, 10, 5, sent);
         down.1 = None;
         for now in [
             at(AP2, 10, 110, sent), at(AP1, 3600, 200, sent), at(AP1, 10, 140, sent), at(AP1, 10, 5, sent), down, at(AP1, 10, 110, [Some(3), Some(9440), Some(20)]),
-            at(AP1, 10, 110, [Some(1050), None, Some(20)]),
+            at(AP1, 10, 110, [Some(1050), None, Some(20)]), on("b2"),
         ] {
             assert_eq!(rate(&view(prev, Some(4.0)), now.clone()), None, "{now:?}");
         }
