@@ -50,19 +50,25 @@ import { ClientActions } from "../components/Actions";
 import type { GroupMember, Multicast } from "../api";
 
 /**
- * TX retries as a share of all transmissions at each point, from the rates of
- * retries, attempts and drops (no drops counted: none), as the server's rate:
- * 0 where nothing was sent, null only where the retry or attempt counters are
- * missing (data from before attempts were kept).
+ * TX retries as a share of all transmissions at each point of `ts`, from the
+ * rates of retries, attempts and drops (no drops counted: none), as the
+ * server's rate: 0 where nothing was sent, null where the counters started
+ * again (`restarted`: a new association, whose step's rates are 0) or the
+ * retry or attempt counters are missing (data from before attempts were kept).
  */
 function retryPct(
+  ts: number[],
+  restarted: number[],
   retries: (number | null)[],
   attempts: (number | null)[],
   dropped: (number | null)[],
 ): (number | null)[] {
+  const anew = new Set(restarted);
   return retries.map((r, i) => {
     const a = attempts[i];
     if (r === null || a === null || a === undefined) return null;
+    // Its rates are 0, but what it sent is not known.
+    if (anew.has(ts[i]!)) return null;
     const all = r + a + (dropped[i] ?? 0);
     return all > 0 ? (100 * r) / all : 0;
   });
@@ -217,7 +223,7 @@ function ClientPage({ mac }: { mac: string }) {
       )}
 
       <QueryState q={series}>
-        {({ tier, ts, fields: f }) => (
+        {({ tier, ts, fields: f, restarted }) => (
           <div className="grid2">
             <div className="panel">
               <Chart
@@ -311,6 +317,8 @@ function ClientPage({ mac }: { mac: string }) {
                   {
                     label: "TX retries",
                     values: retryPct(
+                      ts,
+                      restarted,
                       f.tx_retries,
                       f.wifi_tx_attempts,
                       f.wifi_tx_dropped,

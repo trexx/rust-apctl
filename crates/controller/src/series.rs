@@ -149,6 +149,11 @@ impl Delta<'_> {
     pub fn rate(&self, col: usize) -> Option<f64> {
         self.inc(col).map(|d| d / self.dt)
     }
+
+    /// Whether a counter went down over the interval: it started again, and [`increase`] counts nothing.
+    pub fn fell(&self, col: usize) -> bool {
+        self.cur[col].zip(self.prev[col]).is_some_and(|(c, p)| c < p)
+    }
 }
 
 /// How much a counter went up from `prev` to `cur`. A counter that went down

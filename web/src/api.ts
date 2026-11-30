@@ -199,6 +199,8 @@ export interface Series<F extends string> {
   tier: "raw" | "5m" | "1h";
   ts: number[];
   fields: Record<F, (number | null)[]>;
+  /** The times (of `ts`) whose step the counters started again over (a client's new association, or a counter asked for that went down): their rates there are 0, as the official controller counts nothing; a share of counters (a retry rate) has none there. */
+  restarted: number[];
 }
 
 export interface AppEvent {
@@ -1246,7 +1248,7 @@ function appendSeries<F extends string>(prev: Series<F>, add: Series<F>, from: n
   const start = keep < 0 ? prev.ts.length : keep;
   const fields = {} as Series<F>["fields"];
   for (const [f, values] of Object.entries(prev.fields) as [F, (number | null)[]][]) fields[f] = [...values.slice(start), ...add.fields[f]];
-  return { ...prev, ts: [...prev.ts.slice(start), ...add.ts], fields };
+  return { ...prev, ts: [...prev.ts.slice(start), ...add.ts], fields, restarted: [...prev.restarted.filter((t) => t >= from), ...add.restarted] };
 }
 
 /**

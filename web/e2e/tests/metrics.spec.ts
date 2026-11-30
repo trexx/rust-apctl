@@ -69,7 +69,7 @@ test("a client's retry chart is at 0 where it sent nothing, as its retry rate is
         .split(",")
         .map((f) => [f, ts.map(() => (counters.includes(f) ? 0 : null))]),
     );
-    return route.fulfill({ json: { tier: "raw", ts, fields } });
+    return route.fulfill({ json: { tier: "raw", ts, fields, restarted: [] } });
   });
   await page.goto(`/clients/${mac}`);
   const chart = page.locator(".chart").filter({
@@ -82,6 +82,43 @@ test("a client's retry chart is at 0 where it sent nothing, as its retry rate is
   await expect(chart.getByRole("button", { name: /TX retries/ })).toContainText(
     "0.0%",
   );
+});
+
+test("a client's retry chart has a gap where its counters started again, as at a roam", async ({
+  page,
+}) => {
+  const mac = await connectedClient(page.request);
+  // Its counters standing still, so every step's rates are 0, and the middle
+  // half of the steps marked as of a new association.
+  await page.route("**/api/series/client?*", (route) => {
+    const q = new URL(route.request().url()).searchParams;
+    const [from, to] = [Number(q.get("from")), Number(q.get("to"))];
+    const ts = Array.from({ length: 50 }, (_, i) =>
+      Math.round(from + ((to - from) * (i + 1)) / 50),
+    );
+    const counters = ["tx_retries", "wifi_tx_attempts", "wifi_tx_dropped"];
+    const fields = Object.fromEntries(
+      q
+        .get("fields")!
+        .split(",")
+        .map((f) => [f, ts.map(() => (counters.includes(f) ? 0 : null))]),
+    );
+    const restarted = ts.slice(12, 38);
+    return route.fulfill({ json: { tier: "raw", ts, fields, restarted } });
+  });
+  await page.goto(`/clients/${mac}`);
+  const chart = page.locator(".chart").filter({
+    has: page.locator(".chart-title", { hasText: "TX retry rate" }),
+  });
+  const plot = chart.locator(".u-over");
+  await expect(plot).toBeVisible();
+  const box = (await plot.boundingBox())!;
+  const key = chart.getByRole("button", { name: /TX retries/ });
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await expect(key).toContainText("—");
+  // Before the restart, nothing sent: 0.
+  await page.mouse.move(box.x + 2, box.y + box.height / 2);
+  await expect(key).toContainText("0.0%");
 });
 
 test("a successful roam the APs paired and the listings showed too is counted once", async ({
