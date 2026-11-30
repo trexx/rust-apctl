@@ -53,8 +53,9 @@ import type { GroupMember, Multicast } from "../api";
  * TX retries as a share of all transmissions at each point of `ts`, from the
  * rates of retries, attempts and drops (no drops counted: none), as the
  * server's rate: 0 where nothing was sent, null where the counters started
- * again (`restarted`: a new association, whose step's rates are 0) or the
- * retry or attempt counters are missing (data from before attempts were kept).
+ * again (`restarted`: a new association or a retry counter that went down,
+ * whose step's rates are 0) or the retry or attempt counters are missing (data
+ * from before attempts were kept).
  */
 function retryPct(
   ts: number[],

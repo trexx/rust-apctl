@@ -95,7 +95,7 @@ export type GroupMember = { mac: Mac; name: string };
 export interface ClientDetail extends ListedClientView {
   sample: ClientSample;
   first_seen: number;
-  /** TX retries as a share of all transmissions between its AP's last two listings of it (to a tenth; 0 when nothing was sent between them); null before the association's second listing. */
+  /** TX retries as a share of all transmissions between its AP's last two listings of it (to a tenth; 0 when nothing was sent between them; the one before when both came in one second); null before the association's second listing. */
   tx_retry_pct: number | null;
   vendor: string | null;
   alias: string | null;
@@ -199,7 +199,7 @@ export interface Series<F extends string> {
   tier: "raw" | "5m" | "1h";
   ts: number[];
   fields: Record<F, (number | null)[]>;
-  /** The times (of `ts`) whose step the counters started again over (a client's new association, or a counter asked for that went down): their rates there are 0, as the official controller counts nothing; a share of counters (a retry rate) has none there. */
+  /** The times (of `ts`) whose step a TX retry rate has none over, its counters having started again (a client's new association, or a retry, attempt or drop counter asked for that went down): counters' rates there are 0, as the official controller counts nothing; another counter that went down (bytes) marks nothing. */
   restarted: number[];
 }
 
