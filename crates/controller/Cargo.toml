@@ -46,6 +46,8 @@ name = "apctl"
 path = "src/main.rs"
 
 [dev-dependencies]
+# Traced, so that a test can count the statements a read runs.
+rusqlite = { version = "0.43.0", features = ["trace"] }
 tokio = { workspace = true, features = ["test-util"] }
 tower = { version = "0.5.3", features = ["util"] }
 wire = { workspace = true, features = ["test-util"] }
