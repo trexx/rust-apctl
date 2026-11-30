@@ -959,6 +959,8 @@ struct SeriesQuery {
     key: String,
     /// The numbers wanted, comma-separated (e.g. `cpu,mem`): every one if not given.
     fields: Option<String>,
+    /// Seconds back from the window's end, where there is no `from` (an hour by default): the web's live charts send it without `to`, so the window ends at the server's now.
+    range: Option<Ts>,
     from: Option<Ts>,
     to: Option<Ts>,
 }
@@ -972,7 +974,7 @@ async fn series(State(s): State<AppState>, Path(table): Path<String>, Query(q): 
     }
     let only = q.fields.as_deref().map(|f| t.numbers_named(f)).transpose().map_err(|f| ApiError::bad(format!("{table} has no field {f}")))?;
     // An hour by default. No shortest window: a live chart asks for what is newer than its last sample.
-    let (from, to, tier) = crate::series::bounded(q.from, q.to, 3600);
+    let (from, to, tier) = crate::series::bounded(q.from, q.to, q.range.unwrap_or(3600));
     Ok(Json(read(&s.store, Db::Metrics, move |c| store::series(c, t, &keys, only.as_deref(), from, to, tier)).await?))
 }
 
@@ -1655,6 +1657,26 @@ pub(crate) mod tests {
             let got = get_json(&app, &format!("/api/series/radio_stats?key={key},na&fields=cu_total")).await;
             assert_eq!(got["ts"], json!([at]), "{key}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_series_without_an_end_ends_now_and_its_range_reaches_back_from_there() {
+        let (s, _engine, _dir) = state();
+        let now = clock::now_ts();
+        for ago in [7200, 1800, 60] {
+            s.writer.exec(Db::Metrics, "INSERT INTO radio_stats (mac, radio, ts, cu_total) VALUES ('02:00:00:00:00:0a', 'na', ?1, 40)", vec![Sql::Integer(now - ago)]);
+        }
+        flushed(&s.writer);
+        let app = router(s);
+        let ts = |q: &str| {
+            let app = app.clone();
+            let url = format!("/api/series/radio_stats?key=02:00:00:00:00:0a,na&fields=cu_total{q}");
+            async move { get_json(&app, &url).await["ts"].clone() }
+        };
+        assert_eq!(ts("").await, json!([now - 1800, now - 60]), "an hour by default");
+        assert_eq!(ts("&range=7300").await, json!([now - 7200, now - 1800, now - 60]));
+        assert_eq!(ts("&range=600").await, json!([now - 60]));
+        assert_eq!(ts(&format!("&range=600&from={}", now - 1800)).await, json!([now - 1800, now - 60]), "a start wins over a range");
     }
 
     #[tokio::test]

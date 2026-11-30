@@ -9,7 +9,7 @@ import {
 import type { CSSProperties } from "react";
 import uPlot from "uplot";
 import "uplot/dist/uPlot.min.css";
-import { spanBounds } from "../api";
+import { isFixed, spanBounds } from "../api";
 import type { TimeSpan } from "../api";
 import { dayTime, typicalStep } from "../format";
 import { SpanContext, ZoomContext } from "./span";
@@ -280,9 +280,15 @@ export function Plot({
         x: {
           time: true,
           // The selected window, so charts line up and missing data shows as a gap.
+          // A live one ends at the server's now: on to its newest sample where the
+          // browser's clock is behind.
           range: (_u, lo, hi) => {
             const span = spanNow();
-            return span ? spanBounds(span) : [lo, hi];
+            if (!span) return [lo, hi];
+            const [from, to] = spanBounds(span);
+            const end =
+              !isFixed(span) && Number.isFinite(hi) ? Math.max(to, hi) : to;
+            return [from, end];
           },
         },
         y: {

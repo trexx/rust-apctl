@@ -1265,9 +1265,11 @@ function appendSeries<F extends string>(prev: Series<F>, add: Series<F>, from: n
 }
 
 /**
- * Time-series for one entity over a time span: only the columns `fields` names (the charts draw). A live chart of raw samples
- * (up to 6 hours) asks only for what is newer than its last sample, unless it was cached before the live socket last reconnected
- * or its last sample is later than the browser's now (a clock stepped back), when it is fetched whole.
+ * Time-series for one entity over a time span: only the columns `fields` names (the charts draw). A live span is asked without an
+ * end, so the server's clock ends it, and a browser clock behind the server's cuts none of its newest samples: the last N seconds
+ * as `range` (the server's N seconds, so a 6 h window is read from the raw tier whatever the browser's clock), one from a moment
+ * by its start. A live chart of raw samples (up to 6 hours) then asks only for what is newer than its last sample, unless it was
+ * cached before the live socket last reconnected or its last sample is before the span's start, when it is fetched whole.
  */
 export function useSeries<F extends string>(table: string, key: string, span: TimeSpan, fields: readonly F[]) {
   const qc = useQueryClient();
@@ -1277,15 +1279,15 @@ export function useSeries<F extends string>(table: string, key: string, span: Ti
     queryKey,
     queryFn: async ({ signal }) => {
       const [from, to] = spanBounds(span);
-      const url = (from: number) => `/api/series/${table}${qs({ key, fields: only, from, to })}`;
+      const url = (window: { from?: number; to?: number; range?: number }) => `/api/series/${table}${qs({ key, fields: only, ...window })}`;
       const cached = isFixed(span) ? undefined : qc.getQueryState<Series<F>>(queryKey);
       const prev = cached && cached.dataUpdatedAt > liveResetAt ? cached.data : undefined;
       const last = prev?.tier === "raw" ? prev.ts.at(-1) : undefined;
-      if (prev && last !== undefined && last >= from && last <= to) {
-        const add = await get<Series<F>>(url(last + 1), signal);
+      if (prev && last !== undefined && last >= from) {
+        const add = await get<Series<F>>(url({ from: last + 1 }), signal);
         if (add.tier === "raw") return appendSeries(prev, add, from);
       }
-      return get<Series<F>>(url(from), signal);
+      return get<Series<F>>(url(isFixed(span) ? { from, to } : "last" in span ? { range: span.last } : { from }), signal);
     },
     refetchInterval: () => refreshFor(span, spanLength(span) <= 6 * 3600 ? 15_000 : 300_000),
     ...freshFor(span),

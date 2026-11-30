@@ -58,7 +58,9 @@ test("a client's retry chart is at 0 where it sent nothing, as its retry rate is
   // Its counters standing still over the whole range: every step's rates are 0.
   await page.route("**/api/series/client?*", (route) => {
     const q = new URL(route.request().url()).searchParams;
-    const [from, to] = [Number(q.get("from")), Number(q.get("to"))];
+    // A live range comes without its end, as `range` or `from`.
+    const to = Number(q.get("to") ?? Math.floor(Date.now() / 1000));
+    const from = Number(q.get("from") ?? to - Number(q.get("range")));
     const ts = Array.from({ length: 50 }, (_, i) =>
       Math.round(from + ((to - from) * (i + 1)) / 50),
     );
@@ -92,7 +94,9 @@ test("a client's retry chart has a gap where its counters started again, as at a
   // half of the steps marked as of a new association.
   await page.route("**/api/series/client?*", (route) => {
     const q = new URL(route.request().url()).searchParams;
-    const [from, to] = [Number(q.get("from")), Number(q.get("to"))];
+    // A live range comes without its end, as `range` or `from`.
+    const to = Number(q.get("to") ?? Math.floor(Date.now() / 1000));
+    const from = Number(q.get("from") ?? to - Number(q.get("range")));
     const ts = Array.from({ length: 50 }, (_, i) =>
       Math.round(from + ((to - from) * (i + 1)) / 50),
     );
