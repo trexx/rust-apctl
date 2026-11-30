@@ -747,9 +747,15 @@ impl Window {
 const REPORTS_BEFORE: Ts = 15 + 25;
 const REPORTS_AFTER: Ts = 15;
 
-/// How long after a window's end rows that change its roams ([`all_roams`]) can still come in: the
-/// listings to [`LISTED_LATE`] past it, the reports to [`REPORTS_AFTER`].
-const ROAMS_SETTLE: Ts = if LISTED_LATE > REPORTS_AFTER { LISTED_LATE } else { REPORTS_AFTER };
+/// How long after a window's end rows that change its roams ([`all_roams`]) can still come in and be
+/// committed: the listings to [`LISTED_LATE`] past it, the reports to [`REPORTS_AFTER`], and
+/// [`WRITER_SLACK`] for the last of them to be stored.
+const ROAMS_SETTLE: Ts = (if LISTED_LATE > REPORTS_AFTER { LISTED_LATE } else { REPORTS_AFTER }) + WRITER_SLACK;
+
+/// How long after its time an event is committed, at most but for a slow disk: the writer's batch
+/// ([`crate::store::BATCH`]) and a few seconds for a commit or maintenance under way (a write queued
+/// meanwhile waits for it, then a batch). A longer maintenance holds back a row past it.
+const WRITER_SLACK: Ts = crate::store::BATCH.as_secs() as Ts + 5;
 
 /// The tier whose memo life the roams of a window ending at `to`, read on `tier`, are kept for as of `now`:
 /// the raw tier's while the window ends now or ended less than [`ROAMS_SETTLE`] ago (rows that
@@ -2134,6 +2140,19 @@ mod tests {
         }
         flushed(&s.writer);
         assert_eq!(counts("from=0&to=2000&limit=5").await, (1, 1));
+    }
+
+    #[test]
+    fn a_window_settles_once_the_writer_has_committed_its_last_rows() {
+        // A listing at the last second it can change a window's roams may still be in the writer's batch for one more:
+        // the window has not settled until that is committed, and then has.
+        let (to, tier) = (1_000_000, 2);
+        let last = to + LISTED_LATE.max(REPORTS_AFTER);
+        let stored = last + crate::store::BATCH.as_secs() as Ts;
+        for now in [to, last, stored, to + ROAMS_SETTLE - 1] {
+            assert_eq!(roams_life(to, tier, now), 0, "settled at {} s past the window", now - to);
+        }
+        assert_eq!(roams_life(to, tier, to + ROAMS_SETTLE), tier);
     }
 
     #[tokio::test]

@@ -199,6 +199,8 @@ export interface Series<F extends string> {
   tier: "raw" | "5m" | "1h";
   ts: number[];
   fields: Record<F, (number | null)[]>;
+  /** The times (of `ts`) whose step the counters started again over (a client's new association, or a counter asked for that went down): their rates there are 0, as the official controller counts nothing; a share of counters (a retry rate) has none there. */
+  restarted: number[];
 }
 
 export interface AppEvent {
@@ -577,6 +579,8 @@ export interface SiteActivity {
   activity: Activity;
   /** Null in a bucket where no radio reported the figure. */
   airtime: { ts: number[]; total: (number | null)[]; external_interference: (number | null)[]; own_traffic: (number | null)[] };
+  /** The bands ("ng", "na", "6e") of the SSIDs in the window, whichever band was asked for. */
+  bands: string[];
 }
 
 export interface TopEntry {
@@ -780,7 +784,7 @@ const onlySpanDiffers = (a: QueryKey, b: QueryKey) => hashKey([a[0], ...a.slice(
  * often: a view of the metric tables (`metrics`) over a window longer than 6 h, which it reads from the roll-ups, written every 5 minutes;
  * and any view over a window longer than 8 days, whose read of the hourly tier the server reuses for 5 minutes, unless the view is
  * `fresh`: the server reads it for each request (the neighbours; the connection attempts), or reuses a read of a window still changing
- * (live, or ended less than 150 s before, as rows for it still come in) for at most 15 s (the roams beside the connection attempts), so
+ * (live, or ended less than 156 s before, as rows for it still come in and are stored) for at most 15 s (the roams beside the connection attempts), so
  * a refresh every minute shows something new. A settled window is not refreshed, except a view that also shows the present
  * (`present`: who is connected now, the settings), every 5 minutes for its present parts alone; on a live window such a view refreshes
  * every minute, so its present parts are never older than that.
@@ -1246,7 +1250,7 @@ function appendSeries<F extends string>(prev: Series<F>, add: Series<F>, from: n
   const start = keep < 0 ? prev.ts.length : keep;
   const fields = {} as Series<F>["fields"];
   for (const [f, values] of Object.entries(prev.fields) as [F, (number | null)[]][]) fields[f] = [...values.slice(start), ...add.fields[f]];
-  return { ...prev, ts: [...prev.ts.slice(start), ...add.ts], fields };
+  return { ...prev, ts: [...prev.ts.slice(start), ...add.ts], fields, restarted: [...prev.restarted.filter((t) => t >= from), ...add.restarted] };
 }
 
 /**

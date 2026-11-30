@@ -79,18 +79,20 @@ enum Parts {
 }
 
 /// GET /api/site/activity: Wi-Fi traffic, retries, clients and multicast,
-/// plus airtime (channel use and interference, `null` with `parts=activity`), bucketed.
-/// With `mac`, one AP's: its page asks with `parts=activity` (each radio's chart has its
-/// own airtime), so one AP's airtime is for API callers only.
+/// plus airtime (channel use and interference, `null` with `parts=activity`), bucketed,
+/// of one `band` (`ng`, `na`, `6e`) or all; and `bands`, those of the SSIDs in the window
+/// whichever is asked, for a band picker. With `mac`, one AP's: its page asks with
+/// `parts=activity` (each radio's chart has its own airtime), so one AP's airtime is for
+/// API callers only.
 pub async fn activity(State(s): State<AppState>, Query(q): Query<RangeQuery>, Query(p): Query<ActivityParts>) -> Result<Json<Value>, ApiError> {
     let (from, to, tier) = window(&q);
     let bucket = chart_bucket(&s, &q.read_by(true), from, to, tier).await?;
     let one_band = q.band.clone().filter(|b| b != "all");
     let ap = q.mac.map(|m| m.to_string());
     let band = one_band.clone();
-    let vaps = match &ap {
+    let (vaps, bands) = match &ap {
         // Site-wide, the SSIDs' counters are those the other site views read.
-        None => with_site_vaps(&s, &q, move |vaps| vap_activity(on_band(vaps, band.as_deref()), from, bucket, false)).await?,
+        None => with_site_vaps(&s, &q, move |vaps| (vap_activity(on_band(vaps, band.as_deref()), from, bucket, false), bands_of(vaps, from))).await?,
         // One AP's SSIDs by their BSSIDs, the table's key (`ap_mac` has no index),
         // read once for all its bands: each radio's chart on its page asks for one.
         Some(a) => {
@@ -100,11 +102,11 @@ pub async fn activity(State(s): State<AppState>, Query(q): Query<RangeQuery>, Qu
                 load(c, Spec { table: "vap_stats", key: "bssid", extra: &AP_BAND, cols: VAP_COLS, only: Some(Only::In("bssid", &bssids)) }, tier, from, to)
             })
             .await?;
-            tokio::task::spawn_blocking(move || vap_activity(on_band(&vaps, band.as_deref()), from, bucket, true)).await?
+            tokio::task::spawn_blocking(move || (vap_activity(on_band(&vaps, band.as_deref()), from, bucket, true), bands_of(&vaps, from))).await?
         }
     };
     if p.parts == Some(Parts::Activity) {
-        return Ok(Json(json!({ "activity": vaps, "airtime": null })));
+        return Ok(Json(json!({ "activity": vaps, "airtime": null, "bands": bands })));
     }
     // Airtime from the radios: per bucket, each figure averaged by SQLite over the
     // radios' samples that have it (a bucket where none has it is null, not 0); kept
@@ -137,7 +139,14 @@ pub async fn activity(State(s): State<AppState>, Query(q): Query<RangeQuery>, Qu
         Ok(json!({ "ts": air_ts, "total": total, "external_interference": external, "own_traffic": own }))
     })
     .await?;
-    Ok(Json(json!({ "activity": vaps, "airtime": *airtime })))
+    Ok(Json(json!({ "activity": vaps, "airtime": *airtime, "bands": bands })))
+}
+
+/// The bands of the SSIDs of `vaps` (loaded with an `extra` that starts with [`AP_BAND`]) with a sample at
+/// or after `from`, each once, in name order.
+fn bands_of(vaps: &Loaded, from: Ts) -> Vec<String> {
+    let bands: std::collections::BTreeSet<&str> = vaps.values().filter(|(ex, s)| !ex[BAND].is_empty() && s.since(from).next().is_some()).map(|(ex, _)| ex[BAND].as_str()).collect();
+    bands.into_iter().map(str::to_string).collect()
 }
 
 /// The SSIDs of `vaps` (loaded with an `extra` that starts with [`AP_BAND`]) on
@@ -164,7 +173,7 @@ fn vap_activity<'a>(vaps: impl Iterator<Item = &'a (Vec<String>, Samples)>, from
     const WIFI_DROPPED: usize = 6;
     const DROPPED: usize = 7;
     const MCAST: usize = 8;
-    // Above 0 where an SSID had retry counters in the bucket.
+    // Above 0 where an SSID had a step of its retry counters in the bucket ([`Retries::of`]: none where they started again).
     const COUNTED: usize = 9;
     let mut per: BTreeMap<Ts, HashMap<usize, Bucket<10>>> = BTreeMap::new();
     let (mut down_bytes, mut up_bytes) = (0.0, 0.0);
@@ -567,8 +576,9 @@ pub(crate) fn client_window(c: &Connection, tier: usize, from: Ts, to: Ts) -> an
                     let e = &mut on.band(radio).signal[SIGNAL_CATEGORIES.iter().position(|c| *c == signal_category(signal)).expect("a category")];
                     // From the window's start on, and rolled up no more than the row's bucket: the client was there in it, not since its row before.
                     e.secs += (ts - pt.max(from)).min(if tier == 0 { Ts::MAX } else { TIERS[tier].step }) as f64;
-                    // The whole step's, as the official's whole delta of an inform is in the window that has the inform.
-                    if let (Some(retries), Some(attempts)) = (step[4], step[5]) {
+                    // The whole step's, as the official's whole delta of an inform is in the window that has the inform; none
+                    // across a counter that started again (rolled up, a row of before roll-ups kept totals), as raw.
+                    if let (Some(retries), Some(attempts)) = (step[4], step[5]) && !restarted(&prev) {
                         *e.retries.get_or_insert_default() += Retries { retries, attempts, dropped: step[6].unwrap_or(0.0) };
                     }
                 }
@@ -658,15 +668,20 @@ impl Retries {
 
     /// An interval's retries, attempts and drops, read with `read` ([`Delta::inc`]
     /// or [`Delta::rate`]) from their columns `at` (see [`Retries::COLS`]). `None`
-    /// without attempt counters (data from older versions): left out, not read as 100 %.
+    /// without attempt counters (data from older versions): left out, not read as 100 %;
+    /// nor where one of them went down ([`Delta::fell`]: they started again, and what was
+    /// sent over the interval is unknown), where one that sent nothing is 0 %.
     pub fn of<'a>(d: &Delta<'a>, at: [usize; 3], read: fn(&Delta<'a>, usize) -> Option<f64>) -> Option<Retries> {
+        if at.iter().any(|&c| d.fell(c)) {
+            return None;
+        }
         let (Some(retries), Some(attempts)) = (read(d, at[0]), read(d, at[1])) else { return None };
         Some(Retries { retries, attempts, dropped: read(d, at[2]).unwrap_or(0.0) })
     }
 
     /// The TX retry rate as the share of all transmissions: retries / (retries +
     /// attempts + dropped); 0 when nothing was sent, as the official controller's rate
-    /// of nothing is. Only counters that are missing ([`Retries::of`]) have no rate.
+    /// of nothing is. Only counters that are missing or started again ([`Retries::of`]) have no rate.
     pub fn pct(self) -> f64 {
         let all = self.retries + self.attempts + self.dropped;
         if all > 0.0 { 100.0 * self.retries / all } else { 0.0 }
@@ -1551,6 +1566,37 @@ mod tests {
     use crate::model::tests::TestStore;
     use crate::series::col;
 
+    #[tokio::test]
+    async fn the_activity_of_6_ghz_is_of_its_ssids_and_radios_and_lists_every_band_of_the_window() {
+        use tower::ServiceExt;
+        let (s, _engine, _dir) = crate::api::tests::state();
+        let at = crate::clock::now_ts() - 600;
+        for (bssid, radio, bytes, busy) in [("02:00:00:00:01:01", "ng", 1000, 20), ("02:00:00:00:01:02", "6e", 6000, 60)] {
+            for (dt, k) in [(0, 0), (60, 1)] {
+                s.writer.exec(
+                    Db::Metrics,
+                    "INSERT INTO vap_stats (bssid, ts, ap_mac, essid, radio, tx_bytes, rx_bytes, num_sta) VALUES (?1, ?2, '02:00:00:00:00:01', 'Home', ?3, ?4, 0, 1)",
+                    vec![Sql::Text(bssid.into()), Sql::Integer(at + dt), Sql::Text(radio.into()), Sql::Integer(k * bytes)],
+                );
+            }
+            s.writer.exec(Db::Metrics, "INSERT INTO radio_stats (mac, radio, ts, cu_total) VALUES ('02:00:00:00:00:01', ?1, ?2, ?3)", vec![Sql::Text(radio.into()), Sql::Integer(at), Sql::Integer(busy)]);
+        }
+        crate::model::tests::flushed(&s.writer);
+        let ask = |query: &str| {
+            let req = axum::http::Request::get(format!("/api/site/activity?{query}")).body(axum::body::Body::empty()).unwrap();
+            let app = crate::api::router(s.clone());
+            async move {
+                let res = app.oneshot(req).await.unwrap();
+                assert_eq!(res.status(), 200);
+                serde_json::from_slice::<Value>(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap()
+            }
+        };
+        let six = ask("range=3600&band=6e").await;
+        assert_eq!((&six["bands"], &six["activity"]["download_bytes"], &six["airtime"]["total"]), (&json!(["6e", "ng"]), &json!(6000.0), &json!([60.0])));
+        let all = ask("range=3600").await;
+        assert_eq!((&all["bands"], &all["activity"]["download_bytes"]), (&json!(["6e", "ng"]), &json!(7000.0)));
+    }
+
     #[test]
     fn retries_use_attempts_and_ignore_counter_restarts() {
         let s = |t, r, a, d| (t, vec![Some(r), Some(a), Some(d)]);
@@ -1605,6 +1651,45 @@ mod tests {
         let v = quality(&client_window(&c, 0, 1000, 2000).unwrap(), None);
         let rate = |cat: u8| v["signal"].as_array().unwrap().iter().find(|e| e["radio"] == "na" && e["category"] == cat).map(|e| e["tx_retry_pct"].clone());
         assert_eq!((rate(70), rate(50)), (Some(json!(0.0)), Some(Value::Null)));
+    }
+
+    #[test]
+    fn a_step_whose_retry_counters_started_again_has_no_retry_rate() {
+        let row = |t: Ts, retries: f64, attempts: f64| {
+            let mut v = vec![None; VAP_COLS.len()];
+            v[col(VAP_COLS, "tx_retries")] = Some(retries);
+            v[col(VAP_COLS, "wifi_tx_attempts")] = Some(attempts);
+            v[col(VAP_COLS, "num_sta")] = Some(1.0);
+            (t, v)
+        };
+        // An SSID on a1 that sends in the first minute, starts its counters again in the second (an AP restart) and sends
+        // nothing in the third; one on a2 whose only step is a restart.
+        let mut vaps: Loaded = BTreeMap::new();
+        let busy = vec![row(0, 5.0, 50.0), row(10, 10.0, 100.0), row(70, 2.0, 20.0), row(130, 2.0, 20.0)];
+        vaps.insert("busy".into(), (vec!["a1".into(), "na".into(), "Home".into()], Samples::from_rows(busy)));
+        vaps.insert("anew".into(), (vec!["a2".into(), "na".into(), "Guest".into()], Samples::from_rows(vec![row(0, 5.0, 50.0), row(10, 1.0, 10.0)])));
+        // The chart: a gap in the restart's bucket, 0 in the idle one.
+        let first = 100.0 * 5.0 / 55.0;
+        assert_eq!(vap_activity(std::iter::once(&vaps["busy"]), 0, 60, false)["tx_retry_pct"], json!([first, null, 0.0]));
+        // The window's sums leave the restart out: the SSID with nothing else has no rate.
+        let totals = retry_totals(&vaps, cols_at(VAP_COLS, Retries::COLS), 0);
+        assert_eq!((totals.len(), totals[&("a1", "na")].pct()), (1, first));
+        let wlans = wlan_history(&vaps, 0, 60);
+        assert_eq!((wlans["Home"].retry.map(Retries::pct), wlans["Guest"].retry.map(Retries::pct)), (Some(first), None));
+        // The clients' retries by signal, rolled up before running totals: a client whose only step is across its counters
+        // starting again is there for its time, without a rate.
+        let t = TestStore::new("client-quality-anew");
+        let c = t.db(Db::Metrics);
+        for (ts, retries, attempts) in [(1200, 50, 500), (1500, 2, 20)] {
+            c.execute(
+                "INSERT INTO client_stats_5m (mac, ts, ap_mac, radio, signal, tx_bytes, tx_retries, wifi_tx_attempts, wifi_tx_dropped) VALUES ('c', ?1, 'a1', 'na', -65, ?2, ?2, ?3, 0)",
+                rusqlite::params![ts, retries, attempts],
+            )
+            .unwrap();
+        }
+        let v = quality(&client_window(&c, 1, 1200, 2000).unwrap(), None);
+        let e = v["signal"].as_array().unwrap().iter().find(|e| e["radio"] == "na" && e["category"] == 70).cloned().unwrap();
+        assert_eq!((e["time_pct"].as_f64().is_some_and(|p| p > 0.0), &e["tx_retry_pct"]), (true, &Value::Null));
     }
 
     #[test]

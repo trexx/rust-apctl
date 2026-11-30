@@ -1027,7 +1027,7 @@ fn open_all(dir: &Path) -> Result<Conns> {
 
 /// How long a batch collects writes, from its first one: one inform's writes,
 /// queued together, share one transaction.
-const BATCH: Duration = Duration::from_secs(1);
+pub(crate) const BATCH: Duration = Duration::from_secs(1);
 
 /// How often the writer does its maintenance (see `maintenance`).
 const MAINTENANCE: Duration = Duration::from_secs(300);
@@ -1508,6 +1508,10 @@ pub struct Series {
     pub ts: Vec<Ts>,
     /// Gauges as stored; counters converted to per-second rates.
     pub fields: BTreeMap<&'static str, Vec<Option<f64>>>,
+    /// The times (of `ts`) whose step its counters started again over: a client's new association on the raw
+    /// tier ([`same_association`]), or a counter asked for that went down. Their counters' rates there are 0, as
+    /// the official controller counts nothing over such a step; a share of counters (a TX retry rate) has none.
+    pub restarted: Vec<Ts>,
 }
 
 /// Picks the finest tier that covers the range and keeps the point count sensible.
@@ -1539,7 +1543,7 @@ pub fn series(conn: &Connection, table: &'static Table, keys: &[String], only: O
 
     // Settings and gauges are returned as stored, counters as rates.
     let n_gauges = table.settings.len() + table.gauges.len();
-    let mut ts_out = Vec::new();
+    let (mut ts_out, mut restarted_at) = (Vec::new(), Vec::new());
     // One column per field, in `fields` order; named at the end.
     let mut columns: Vec<Vec<Option<f64>>> = vec![Vec::new(); fields.len()];
     // This row's values, reused for every row.
@@ -1579,6 +1583,11 @@ pub fn series(conn: &Connection, table: &'static Table, keys: &[String], only: O
                 Some((_, pts, _)) if tier == 0 && table.raw_per.is_some() => !same_association(*pts, ts, || Ok(latest.is_some_and(|l| last[l].0 != per)))?,
                 _ => false,
             };
+            // A step with rates whose counters started again, or one of them did.
+            let fell = |prev: &[Option<f64>]| places.iter().zip(prev).zip(&vals).any(|((p, a), b)| *p >= n_gauges && a.zip(*b).is_some_and(|(a, b)| b < a));
+            if prev.is_some_and(|(_, pts, prev)| crate::series::interval(*pts, ts).is_some() && (restarted || fell(prev))) {
+                restarted_at.push(ts);
+            }
             for ((j, column), place) in columns.iter_mut().enumerate().zip(&places) {
                 let v = if *place < n_gauges {
                     vals[j]
@@ -1606,7 +1615,7 @@ pub fn series(conn: &Connection, table: &'static Table, keys: &[String], only: O
         });
     }
     let fields = fields.into_iter().zip(columns).collect();
-    Ok(Series { tier: name, ts: ts_out, fields })
+    Ok(Series { tier: name, ts: ts_out, fields, restarted: restarted_at })
 }
 
 /// A writer whose writes are kept, and a function that stores them in new
@@ -1675,12 +1684,15 @@ mod tests {
         assert_eq!(rx[0], None, "no previous sample for the first point");
         assert_eq!(rx[1], Some(1000.0));
         assert_eq!((rx[30], rx[31]), (Some(0.0), Some(1000.0)), "nothing for the reset, then on from the new value");
+        assert_eq!(s.restarted, [s.ts[30]], "the reset's step is marked");
         assert_eq!(s.fields["speed"][5], Some(1000.0));
         // Some of the numbers only: the same values, the others left out.
         let only = UPLINK.numbers_named("rx_bytes,speed,rx_bytes").unwrap();
         let some = series(m, &UPLINK, &["aa".into()], Some(&only), now - 1200, now, 0).unwrap();
         assert_eq!((some.ts, some.fields.keys().copied().collect::<Vec<_>>()), (s.ts.clone(), vec!["rx_bytes", "speed"]));
         assert_eq!((&some.fields["rx_bytes"], &some.fields["speed"]), (rx, &s.fields["speed"]));
+        // A counter not asked for marks nothing.
+        assert_eq!(series(m, &UPLINK, &["aa".into()], Some(&UPLINK.numbers_named("speed,tx_bytes").unwrap()), now - 1200, now, 0).unwrap().restarted, [0; 0]);
         assert_eq!(UPLINK.numbers_named("speed,mac"), Err("mac"));
 
         // A second series without resets: 20 minutes at 1000 B/s, for the roll-up.
@@ -2055,6 +2067,7 @@ mod tests {
         let rates = &chart.fields["tx_bytes"];
         assert_eq!((rates[0], rates[2]), (Some(500.0 / 30.0), Some(500.0 / 30.0)));
         assert!([rates[1], rates[3]].iter().all(|r| r.is_some_and(|r| r > 20_000.0 / 30.0 && r < 50_000.0 / 30.0)), "{rates:?}");
+        assert_eq!(chart.restarted, [0; 0], "no step of one association is marked");
     }
 
     /// A roll-up row of `mac` at `at` seconds into the run: its AP and signal.
@@ -2179,6 +2192,8 @@ mod tests {
         let chart = series(m, &CLIENT, &["back".into()], Some(&CLIENT.numbers_named("tx_bytes").unwrap()), RUN.0 + 1790, RUN.0 + 1890, 0).unwrap();
         assert_eq!(chart.ts, [1800, 1830, 1860, 1890].map(|t| RUN.0 + t));
         assert_eq!(chart.fields["tx_bytes"], [Some(0.0), Some(20_000.0 / 30.0), Some(20_000.0 / 30.0), Some(20_000.0 / 30.0)]);
+        // And is marked, though the count is higher than the old association's last there.
+        assert_eq!(chart.restarted, [RUN.0 + 1800]);
         assert_eq!(AWAY_SECS, 300);
     }
 

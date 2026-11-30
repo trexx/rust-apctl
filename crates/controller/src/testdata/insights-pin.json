@@ -145,7 +145,11 @@
         3240,
         3540
       ]
-    }
+    },
+    "bands": [
+      "na",
+      "ng"
+    ]
   },
   "activity_a1": {
     "activity": {
@@ -335,7 +339,11 @@
         3240,
         3540
       ]
-    }
+    },
+    "bands": [
+      "na",
+      "ng"
+    ]
   },
   "activity_a1_na": {
     "activity": {
@@ -525,7 +533,11 @@
         3240,
         3540
       ]
-    }
+    },
+    "bands": [
+      "na",
+      "ng"
+    ]
   },
   "activity_na": {
     "activity": {
@@ -673,7 +685,11 @@
         3240,
         3540
       ]
-    }
+    },
+    "bands": [
+      "na",
+      "ng"
+    ]
   },
   "density": {
     "aps": [
