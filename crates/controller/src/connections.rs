@@ -569,7 +569,9 @@ const CLIENT_LISTINGS: &str = "AND client_mac = ?3";
 /// network, where both ends name one. So after a start, an AP still listing a client gone to
 /// another while apctl was stopped makes no roam, nor does the first listing of a client let go
 /// of the view restored at the start. Each is a success, as the official controller records it, with the band and
-/// signal of either listing; its join is when the new association began. Only events that
+/// signal of either listing; its join is when the new association began. A connect whose AP
+/// listed it late (its association began less than [`LISTED_WITHIN`] after the read's start) is
+/// read with the client's last event before the read, the disconnect it may follow. Only events that
 /// carry that time (`joined`, written by versions after 0.19.0) are read: older ones may hold
 /// the ping-pong of two APs listing one client that 0.18 took for roams.
 pub fn listed_roams(c: &rusqlite::Connection, from: Ts, to: Ts, client: Option<&str>) -> rusqlite::Result<Vec<Roam>> {
@@ -587,13 +589,20 @@ pub fn listed_roams(c: &rusqlite::Connection, from: Ts, to: Ts, client: Option<&
         None => stmt.query_map(rusqlite::params![since, to], read)?.collect::<rusqlite::Result<_>>()?,
     };
     let same_network = |a: &Value, b: &Value| a.as_str().is_none() || b.as_str().is_none() || a == b;
+    /// Where a disconnect on `ap` says the client was last listed before it was let go (of a listing of this run): AP, band, signal, network, and when.
+    type Left<'a> = (&'a str, &'a Value, &'a Value, &'a Value, Ts);
+    fn left_at<'a>(ap: &'a str, d: &'a Value) -> Option<Left<'a>> {
+        d["last_seen"].as_i64().filter(|_| d["joined"].is_i64()).map(|seen| (ap, &d["radio"], &d["last_signal"], &d["essid"], seen))
+    }
+    // The statement for a client's last event before the read: from `?1` to `?2` (the second before the read).
+    let mut earlier = None;
     // Each roam with the id of the event it was read from, read client by client.
     let mut out: Vec<(i64, Roam)> = Vec::new();
     for rows in rows.chunk_by(|a, b| a.3 == b.3) {
         let Some(client) = rows[0].3.as_deref() else { continue };
-        // Where the client was last listed before it was let go: AP, band, signal, network, and when.
-        let mut left: Option<(&str, &Value, &Value, &Value, Ts)> = None;
-        for (ts, kind, ap, _, d, id) in rows {
+        // Where the client was last listed before it was let go ([`Left`]).
+        let mut left: Option<Left> = None;
+        for (i, (ts, kind, ap, _, d, id)) in rows.iter().enumerate() {
             let Some(ap) = ap.as_deref() else { continue };
             let joined = d["joined"].as_i64();
             let roam = |from_ap: &str, from_radio: &Value, from_signal: &Value, to: &Value, joined: Ts| Roam {
@@ -608,7 +617,7 @@ pub fn listed_roams(c: &rusqlite::Connection, from: Ts, to: Ts, client: Option<&
                 success: true, gap_s: None, fast: false, min_rssi: false, assistant: false,
             };
             match kind.as_str() {
-                "client_disconnected" => left = d["last_seen"].as_i64().filter(|_| d["joined"].is_i64()).map(|seen| (ap, &d["radio"], &d["last_signal"], &d["essid"], seen)),
+                "client_disconnected" => left = left_at(ap, d),
                 "client_roamed" => {
                     left = None;
                     let (f, t) = (&d["from"], &d["to"]);
@@ -621,7 +630,21 @@ pub fn listed_roams(c: &rusqlite::Connection, from: Ts, to: Ts, client: Option<&
                     }
                 }
                 _ => {
-                    if let (Some(joined), Some((from_ap, radio, signal, essid, seen))) = (joined, left.take())
+                    // The client's first event in the read, of an association that began less than `LISTED_WITHIN` after the read's
+                    // start (as when its AP listed it late): the disconnect before it may be before the read, so its last event is looked up.
+                    let before: Option<Listing>;
+                    let left = match (left.take(), joined) {
+                        (None, Some(joined)) if i == 0 && joined - LISTED_WITHIN < since => {
+                            let stmt = match &mut earlier {
+                                Some(stmt) => stmt,
+                                None => earlier.insert(c.prepare_cached(&format!("{LISTINGS} {CLIENT_LISTINGS} ORDER BY ts DESC, id DESC LIMIT 1"))?),
+                            };
+                            before = rusqlite::OptionalExtension::optional(stmt.query_row(rusqlite::params![joined - LISTED_WITHIN, since - 1, client], read))?;
+                            before.as_ref().filter(|b| b.1 == "client_disconnected").and_then(|(_, _, ap, _, d, _)| left_at(ap.as_deref()?, d))
+                        }
+                        (left, _) => left,
+                    };
+                    if let (Some(joined), Some((from_ap, radio, signal, essid, seen))) = (joined, left)
                         && from_ap != ap
                         && (joined - seen).abs() <= LISTED_WITHIN
                         && same_network(essid, &d["essid"])
@@ -1433,6 +1456,17 @@ mod tests {
         event(30_000, "client_disconnected", a1, json!({ "reason": "not_seen", "last_seen": 29_930, "last_signal": -80, "essid": "Home", "radio": "na", "joined": null }));
         event(30_060, "client_connected", a2, json!({ "essid": "Home", "radio": "na", "channel": 44, "signal": -60, "new": false, "joined": 30_000 }));
         assert_eq!(t.store.read(Db::Config, |c| Ok(listed_roams(c, 29_000, 31_000, None)?)).unwrap().len(), 0);
+        // Let go by a1 (last listed at 40_000) and listed by a2 only 15 minutes later, in an association that began at
+        // 40_010: a roam for a window from 40_800 too, whose read begins after the disconnect.
+        event(40_000 + crate::engine::CLIENT_GRACE_SECS, "client_disconnected", a1, json!({ "reason": "not_seen", "last_seen": 40_000, "last_signal": -80, "essid": "Home", "radio": "na", "joined": 39_000 }));
+        event(40_900, "client_connected", a2, json!({ "essid": "Home", "radio": "na", "channel": 44, "signal": -60, "new": false, "joined": 40_010 }));
+        for from in [40_000, 40_800] {
+            let r = t.store.read(Db::Config, |c| Ok(listed_roams(c, from, 41_000, Some(me))?)).unwrap();
+            assert_eq!(r.iter().map(|r| (r.ts, r.join_ts, r.from.ap.as_str(), r.to.ap.as_str())).collect::<Vec<_>>(), [(40_900, 40_010, a1, a2)], "from {from}");
+        }
+        // The client's last event before the read is looked up through its index.
+        let plan: Vec<String> = c.prepare(&format!("EXPLAIN QUERY PLAN {LISTINGS} {CLIENT_LISTINGS} ORDER BY ts DESC, id DESC LIMIT 1")).unwrap().query_map(rusqlite::params![0, 1, me], |r| r.get(3)).unwrap().map(Result::unwrap).collect();
+        assert!(plan[0].contains("USING INDEX events_client (client_mac=? AND ts>? AND ts<?)"), "{plan:?}");
     }
 
     #[test]
