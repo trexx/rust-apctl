@@ -292,7 +292,8 @@ function ConnectionTable({ data }: { data: Connections }) {
     return (
       <div className="muted small">
         No connection attempts or roams in this range. They come from the APs'
-        connection-tracking reports.
+        connection-tracking reports, and roams also from the APs' client
+        listings.
       </div>
     );
   return (
