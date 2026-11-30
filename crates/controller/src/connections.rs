@@ -645,13 +645,15 @@ pub fn listed_roams(c: &rusqlite::Connection, from: Ts, to: Ts, client: Option<&
 /// that failed roam and the listings' successful one.
 fn all_roams(c: &rusqlite::Connection, from: Ts, to: Ts, client: Option<&str>) -> rusqlite::Result<Vec<Roam>> {
     let mut out = roams(&roam_rows(c, from, to, client)?);
-    let listed = listed_roams(c, from, to, client)?;
-    let reported = out.len();
-    for l in listed {
-        if !out[..reported].iter().any(|r| r.success && r.client == l.client && r.to.ap == l.to.ap && (r.join_ts - l.join_ts).abs() <= SAME_ROAM) {
-            out.push(l);
-        }
+    // The joins of the reports' successful roams per client and AP roamed to, earliest first.
+    let mut joins: HashMap<(&str, &str), Vec<Ts>> = HashMap::new();
+    for r in out.iter().filter(|r| r.success) {
+        joins.entry((&r.client, &r.to.ap)).or_default().push(r.join_ts);
     }
+    joins.values_mut().for_each(|j| j.sort_unstable());
+    let paired = |l: &Roam| joins.get(&(l.client.as_str(), l.to.ap.as_str())).is_some_and(|j| j.get(j.partition_point(|t| *t < l.join_ts - SAME_ROAM)).is_some_and(|t| *t <= l.join_ts + SAME_ROAM));
+    let listed: Vec<Roam> = listed_roams(c, from, to, client)?.into_iter().filter(|l| !paired(l)).collect();
+    out.extend(listed);
     out.sort_by_key(|r| r.ts);
     Ok(out)
 }
