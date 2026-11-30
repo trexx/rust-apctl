@@ -564,7 +564,8 @@ const CLIENT_LISTINGS: &str = "AND client_mac = ?3";
 /// association's start is known: `from.joined`, which a view restored at a start lacks) whose
 /// new association began within [`LISTED_WITHIN`] of the old listing (`from.last_seen`), and a
 /// `client_connected` on another AP than the `client_disconnected` before it whose association
-/// began no more than [`LISTED_WITHIN`] after the client was last listed there; of the same
+/// began within [`LISTED_WITHIN`] of when the client was last listed there (not an older
+/// association another AP still lists); of the same
 /// network, where both ends name one. So after a start, an AP still listing a client gone to
 /// another while apctl was stopped makes no roam. Each is a success, as the official controller records it, with the band and
 /// signal of either listing; its join is when the new association began. Only events that
@@ -620,7 +621,7 @@ pub fn listed_roams(c: &rusqlite::Connection, from: Ts, to: Ts, client: Option<&
                 _ => {
                     if let (Some(joined), Some((from_ap, radio, signal, essid, seen))) = (joined, left.take())
                         && from_ap != ap
-                        && joined - seen <= LISTED_WITHIN
+                        && (joined - seen).abs() <= LISTED_WITHIN
                         && same_network(essid, &d["essid"])
                     {
                         out.push(roam(from_ap, radio, signal, d, joined));
@@ -1418,6 +1419,11 @@ mod tests {
         event(10_545, "client_connected", a1, json!({ "essid": "Home", "radio": "na", "channel": 44, "signal": -60, "new": false, "joined": 10_541 }));
         let r = t.store.read(Db::Config, |c| Ok(listed_roams(c, 10_100, 11_000, None)?)).unwrap();
         assert_eq!(r.iter().map(|r| (r.ts, r.from.ap.as_str(), r.from.rssi, r.to.ap.as_str())).collect::<Vec<_>>(), [(10_130, a1, Some(-80.0), a2)]);
+        // After a start, let go by a1 and then listed by a2 in an association that began an hour before
+        // (a2 still listing the client from before it went to a1): no roam.
+        event(20_000, "client_disconnected", a1, json!({ "reason": "not_seen", "last_seen": 19_930, "last_signal": -80, "essid": "Home", "radio": "na" }));
+        event(20_060, "client_connected", a2, json!({ "essid": "Home", "radio": "na", "channel": 44, "signal": -60, "new": false, "joined": 16_330 }));
+        assert_eq!(t.store.read(Db::Config, |c| Ok(listed_roams(c, 19_000, 21_000, None)?)).unwrap().len(), 0);
     }
 
     #[test]
