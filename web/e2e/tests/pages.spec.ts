@@ -39,6 +39,16 @@ test("the radios page loads each tab", async ({ page }) => {
   }
 });
 
+test("the roaming tab names both sources of its roams", async ({ page }) => {
+  await page.goto("/radios");
+  await page.getByRole("button", { name: "Roaming", exact: true }).click();
+  await expect(
+    page.getByText(
+      "from the APs' connection-tracking reports and client listings",
+    ),
+  ).toBeVisible();
+});
+
 test("an AP's page loads", async ({ page }) => {
   await page.goto(`/devices/${demo.aps.livingRoom}`);
   await expect(

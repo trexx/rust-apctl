@@ -303,8 +303,9 @@ pub(crate) struct GenSums {
 }
 
 /// A client signal's category, as the official controller files its retries: the upper edge of
-/// the 10 dB band below 0 dBm it falls in, 40 (above -40 dBm) to 80 (-70 to -80), and 90 for
-/// -80 dBm and weaker. Each band holds its upper edge: -50 dBm is in 60.
+/// the 10 dB band below 0 dBm it falls in, 40 (above -40 dBm) to 80 (-70 to -79), and 90 for
+/// -80 dBm and weaker. Each band holds its upper edge: -50 dBm is in 60, and a roll-up's average
+/// of -49.5 in 50 (the page's labels are at whole dBm).
 pub(crate) fn signal_category(signal: f64) -> u8 {
     match -signal {
         s if s < 40.0 => 40,
@@ -414,7 +415,7 @@ pub(crate) fn client_window(c: &Connection, tier: usize, from: Ts, to: Ts) -> an
     }
     /// A client on one AP: its latest sample there, its sums so far, its [`Band`]s, and raw,
     /// when the AP's current listing of it began (`Ts::MIN`: under way when the read began, or rolled up),
-    /// when it was first read, and when a counter of its association last rose.
+    /// when that listing was first read, and when a counter of its association last rose.
     struct On {
         ap: String,
         last: Option<Sample>,
@@ -501,11 +502,12 @@ pub(crate) fn client_window(c: &Connection, tier: usize, from: Ts, to: Ts) -> an
         let restarted = |prev: &[Option<f64>; N]| association.iter().any(|&k| prev[k].zip(now[k]).is_some_and(|(p, v)| v < p));
         // Raw, the AP's listing of the client begins at its first sample, after a gap over `AWAY_SECS`, or at a new
         // association; one first read in the read's first `AWAY_SECS` may have been under way before it, and began at an unknown time.
+        // A listing that begins is first read then, and its counters have not risen yet: an earlier listing's reads are not its.
         if tier == 0 {
             match on.last {
-                None if ts >= read_from + store::AWAY_SECS => on.since = ts,
+                None if ts >= read_from + store::AWAY_SECS => (on.since, on.first, on.rose) = (ts, ts, None),
                 None => {}
-                Some((pt, prev)) if ts - pt > store::AWAY_SECS || restarted(&prev) => on.since = ts,
+                Some((pt, prev)) if ts - pt > store::AWAY_SECS || restarted(&prev) => (on.since, on.first, on.rose) = (ts, ts, None),
                 Some((_, prev)) if association.iter().any(|&k| prev[k].zip(now[k]).is_some_and(|(p, v)| v > p)) => on.rose = Some(ts),
                 Some(_) => {}
             }
@@ -1948,6 +1950,61 @@ mod tests {
         // rose while `a2` listed the client and `a2`'s stood still, so `a2`'s listing is not the newer one; `a2`'s 2 samples count too.
         assert_eq!((at("a1", 70), samples("a1")), (Some(15.0 + 16.0 * 30.0), Some(17)));
         assert_eq!(samples("a2"), Some(2));
+    }
+
+    #[test]
+    fn each_signal_category_holds_its_upper_edge_and_the_fractions_below_it_as_the_pages_labels_say() {
+        // "above −40 dBm", "−40 to −49 dBm" … "−70 to −79 dBm", "−80 dBm and weaker" (web ClientQuality.tsx).
+        let cases = [(-1.0, 40), (-39.0, 40), (-39.5, 40), (-40.0, 50), (-49.0, 50), (-49.5, 50), (-50.0, 60), (-59.9, 60), (-60.0, 70), (-70.0, 80), (-79.0, 80), (-79.5, 80), (-80.0, 90), (-95.0, 90)];
+        assert_eq!(cases.map(|(s, _)| signal_category(s)), cases.map(|(_, c)| c));
+    }
+
+    #[test]
+    fn a_listing_that_begins_again_inside_the_read_is_newer_than_one_under_way_from_its_first_sample_on() {
+        let t = TestStore::new("client-quality-again");
+        let c = t.db(Db::Metrics);
+        let row = |mac: &str, ts: Ts, ap: &str, signal: f64, tx: f64| {
+            c.execute(
+                "INSERT INTO client_stats (mac, ts, ap_mac, radio, signal, satisfaction, wifi_gen, tx_bytes, tx_retries, wifi_tx_attempts) VALUES (?1, ?2, ?3, 'na', ?4, 80, 'ax', ?5, ?5 / 10, ?5)",
+                rusqlite::params![mac, ts, ap, signal, tx],
+            )
+            .unwrap();
+        };
+        let (from, to) = (10_000, 10_500);
+        let read_from = from - look_behind(0) - 2 * store::AWAY_SECS;
+        // Each client on `a1` at -65 dBm since long before the read, every 30 s, sending until it moves to `a2` at `moved`, in
+        // the window; `a1` then lists the old association 10 minutes on, its counters standing still. `a2` listed an old
+        // association of it in the read's first `AWAY_SECS` (its counters standing still), then not until `moved`. `c` sends
+        // on `a2`, `quiet` does not.
+        let moved = from + 100;
+        assert!(read_from + 70 < read_from + store::AWAY_SECS && moved - (read_from + 70) > store::AWAY_SECS);
+        for (mac, rate) in [("c", 100.0), ("quiet", 0.0)] {
+            let (mut ts, mut tx) = (8005, 0.0);
+            while ts < moved {
+                tx += 100.0;
+                row(mac, ts, "a1", -65.0, tx);
+                ts += 30;
+            }
+            while ts < moved + 600 {
+                row(mac, ts, "a1", -65.0, tx);
+                ts += 30;
+            }
+            for k in 0..3 {
+                row(mac, read_from + 10 + 30 * k, "a2", -45.0, 5000.0);
+            }
+            for k in 0..=(to - moved) / 30 {
+                row(mac, moved + 30 * k, "a2", -45.0, 10.0 + rate * k as f64);
+            }
+        }
+        let w = client_window(&c, 0, from, to).unwrap();
+        let secs = |ap: &str, cat: u8| w.signal.get(&(ap.to_string(), "na".to_string(), cat)).map(|e| e.secs);
+        let samples = |ap: &str| w.generations.get(&(ap.to_string(), "na".to_string(), "WIFI_6")).map(|g| (g.n, g.clients.len()));
+        // `a2`'s listing begins at `moved`, first read then, whatever it read in the read's first `AWAY_SECS`: from its first
+        // sample there on, it is the newer one, and `a1`'s samples after it (from `moved` + 5 on) count nothing, for either
+        // client. `a1`'s 3 samples before it count, 15 + 30 + 30 s each; `a2`'s 14 count, the 13 steps after its first of
+        // 30 s each (the step to its first is across a gap: in no signal).
+        assert_eq!((secs("a1", 70), samples("a1")), (Some(2.0 * 75.0), Some((6, 2))));
+        assert_eq!((secs("a2", 50), samples("a2")), (Some(2.0 * 13.0 * 30.0), Some((28, 2))));
     }
 
     #[test]

@@ -15,7 +15,8 @@ export function RoamingView() {
         <div className="panel-head">
           <b>Roaming</b>
           <span className="muted small">
-            {spanText(span)} · from the APs' connection-tracking reports
+            {spanText(span)} · from the APs' connection-tracking reports and
+            client listings
           </span>
           <span className="spacer" />
           <RangePicker value={span} onChange={setSpan} />

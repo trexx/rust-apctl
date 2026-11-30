@@ -884,15 +884,11 @@ fn roam_rows(c: &rusqlite::Connection, from: Ts, to: Ts, client: Option<&str>) -
     query_rows(c, from, to, client, NEAR_A_LEAVE, None)
 }
 
-/// The newest `limit` attempts (failed ones only with `failed`) and, with
-/// `with_roams`, roams in the window, newest first. Attempts are read newest
-/// first, a growing batch at a time, until the list is full or the window is
-/// read: of a batch, only what lies more than [`FIXUP_WITHIN`] after its oldest
-/// row counts, as a fixup can still merge into a failure that long before it.
-/// Roams come from the reports around the window's leaves and from the client
-/// listings' events ([`all_roams`]): a window rarely holds `limit` of them, and the
-/// reports in between need not be read.
-fn newest(c: &rusqlite::Connection, from: Ts, to: Ts, client: Option<&str>, limit: usize, failed: bool, with_roams: bool) -> rusqlite::Result<(Vec<Attempt>, Vec<Roam>)> {
+/// The newest `limit` attempts in the window (failed ones only with `failed`), newest
+/// first. Attempts are read newest first, a growing batch at a time, until the list is
+/// full or the window is read: of a batch, only what lies more than [`FIXUP_WITHIN`]
+/// after its oldest row counts, as a fixup can still merge into a failure that long before it.
+fn newest(c: &rusqlite::Connection, from: Ts, to: Ts, client: Option<&str>, limit: usize, failed: bool) -> rusqlite::Result<Vec<Attempt>> {
     let mut batch = (limit * 4).max(2000);
     let list = loop {
         let mut events = query_rows(c, from, to, client, ATTEMPTS_ONLY, Some(batch))?;
@@ -907,8 +903,17 @@ fn newest(c: &rusqlite::Connection, from: Ts, to: Ts, client: Option<&str>, limi
         }
         batch *= 4;
     };
-    let r = if with_roams { all_roams(c, from, to, client)?.into_iter().rev().take(limit).collect() } else { Vec::new() };
-    Ok((list, r))
+    Ok(list)
+}
+
+/// The most attempts and roams `/api/connections` lists.
+const MOST_LISTED: usize = 5000;
+
+/// The newest [`MOST_LISTED`] roams in the window, newest first: from the reports around the
+/// window's leaves and from the client listings' events ([`all_roams`]); a window rarely holds a
+/// list's worth of them, and the reports in between need not be read.
+fn newest_roams(c: &rusqlite::Connection, from: Ts, to: Ts, client: Option<&str>) -> rusqlite::Result<Vec<Roam>> {
+    Ok(all_roams(c, from, to, client)?.into_iter().rev().take(MOST_LISTED).collect())
 }
 
 /// Stored client hostnames by MAC, for the clients that are stored.
@@ -974,30 +979,40 @@ pub struct ListQuery {
     roams: Option<bool>,
 }
 
-/// GET /api/connections: connection attempts and roams, newest first.
+/// GET /api/connections: connection attempts and roams, newest first. The roams, read from
+/// every listing event and report around a leave in the window, are reused for a while as
+/// `/api/roaming`'s are (by window and client: the query's `mac` keys the client), whatever the
+/// `limit`; the attempts, read only as far back as the list needs, are read each time.
 pub async fn list(State(s): State<AppState>, Query(q): Query<ListQuery>) -> Result<Response, ApiError> {
-    let (from, to, _) = window(&RangeQuery { range: q.range, from: q.from, to: q.to, ..Default::default() });
+    let range = RangeQuery { range: q.range, from: q.from, to: q.to, band: None, mac: q.client };
+    let (from, to, tier) = window(&range);
     let client = q.client.map(|m| m.to_string());
-    let limit = q.limit.unwrap_or(500).min(5000);
-    let with_roams = q.roams.unwrap_or(true);
+    let limit = q.limit.unwrap_or(500).min(MOST_LISTED);
+    let roams = if q.roams.unwrap_or(true) {
+        let client = client.clone();
+        memo_read(&s, Db::Config, "connection-roams", &range, tier, move |c| Ok(newest_roams(c, from, to, client.as_deref())?)).await?
+    } else {
+        Arc::default()
+    };
     let live = s.live.clone();
-    let (list, r, aps, clients) = read(&s.store, Db::Config, move |c| {
-        let (list, r) = newest(c, from, to, client.as_deref(), limit, q.failed, with_roams)?;
-        let (aps, clients) = macs_of(&list, &r);
+    let listed = roams.clone();
+    let (list, aps, clients) = read(&s.store, Db::Config, move |c| {
+        let list = newest(c, from, to, client.as_deref(), limit, q.failed)?;
+        let (aps, clients) = macs_of(&list, &listed[..listed.len().min(limit)]);
         let stored = stored_client_names(c, &clients)?;
         let (aps, clients) = names(&stored, &live.read().unwrap(), aps, clients);
-        Ok((list, r, aps, clients))
+        Ok((list, aps, clients))
     })
     .await?;
     /// The response, written out from the lists as they are (keys in alphabetical order, as `json!` has them).
     #[derive(Serialize)]
-    struct Out {
+    struct Out<'a> {
         ap_names: BTreeMap<String, String>,
         attempts: Vec<Attempt>,
         client_names: BTreeMap<String, String>,
-        roams: Vec<Roam>,
+        roams: &'a [Roam],
     }
-    Ok(Json(Out { ap_names: aps, attempts: list, client_names: clients, roams: r }).into_response())
+    Ok(Json(Out { ap_names: aps, attempts: list, client_names: clients, roams: &roams[..roams.len().min(limit)] }).into_response())
 }
 
 /// Roams, successful ones and fast (802.11r) ones; the clients that roamed (`clients`, from
@@ -1081,6 +1096,12 @@ fn roaming_figures(c: &rusqlite::Connection, mut roams: Vec<Roam>) -> anyhow::Re
 mod tests {
     use super::*;
     use crate::model::tests::TestStore;
+
+    /// What `/api/connections` lists from the window, read as one: its attempts, and with `with_roams` its roams.
+    fn listed(c: &rusqlite::Connection, from: Ts, to: Ts, client: Option<&str>, limit: usize, failed: bool, with_roams: bool) -> rusqlite::Result<(Vec<Attempt>, Vec<Roam>)> {
+        let r = if with_roams { newest_roams(c, from, to, client)?.into_iter().take(limit).collect() } else { Vec::new() };
+        Ok((newest(c, from, to, client, limit, failed)?, r))
+    }
 
     fn conn(ts: Ts, client: &str, ap: &str, event_type: &str, n: Value) -> ConnEvent {
         ConnEvent {
@@ -1375,7 +1396,7 @@ mod tests {
             (Some("02:00:00:00:10:02"), true, 50, false),
         ];
         for (client, failed, limit, with_roams) in cases {
-            let (list, r) = t.store.read(Db::Config, |c| Ok(newest(c, from, to, client, limit, failed, with_roams)?)).unwrap();
+            let (list, r) = t.store.read(Db::Config, |c| Ok(listed(c, from, to, client, limit, failed, with_roams)?)).unwrap();
             let all = t.store.read(Db::Config, |c| Ok(query_rows(c, from, to, client, "", None)?)).unwrap();
             let mut want_r = if with_roams { roams(&all) } else { Vec::new() };
             want_r.reverse();
@@ -1414,7 +1435,7 @@ mod tests {
         c.execute_batch("COMMIT").unwrap();
         let (from, to) = (1_000_000, 1_000_000 + 86400);
         for client in [Some(me), None] {
-            let (list, r) = t.store.read(Db::Config, |c| Ok(newest(c, from, to, client, 100, false, true)?)).unwrap();
+            let (list, r) = t.store.read(Db::Config, |c| Ok(listed(c, from, to, client, 100, false, true)?)).unwrap();
             let all = t.store.read(Db::Config, |c| Ok(query_rows(c, from, to, client, "", None)?)).unwrap();
             let mut want = roams(&all);
             want.reverse();
@@ -1466,7 +1487,7 @@ mod tests {
         let sql = "INSERT INTO connections (ts, ap_mac, client_mac, vap, essid, radio, event_type, detail) VALUES (?1, ?2, ?3, 'wifi1ap0', 'Home', 'na', ?4, ?5)";
         c.execute(sql, rusqlite::params![1992, a2, me, "sta_roam", json!({ "avg_rssi": -76 }).to_string()]).unwrap();
         c.execute(sql, rusqlite::params![1993, a1, me, "association", json!({ "auth_rssi": -58, "auth_algo": "ft" }).to_string()]).unwrap();
-        let (list, roams) = t.store.read(Db::Config, |c| Ok(newest(c, 0, 5000, Some(me), 100, false, true)?)).unwrap();
+        let (list, roams) = t.store.read(Db::Config, |c| Ok(listed(c, 0, 5000, Some(me), 100, false, true)?)).unwrap();
         assert!(list.is_empty());
         let seen: Vec<_> = roams.iter().map(|r| (r.ts, r.join_ts, r.from.ap.as_str(), r.to.ap.as_str(), r.fast)).collect();
         assert_eq!(seen, [(3000, 2992, a1, a2, false), (1993, 1993, a2, a1, true), (1000, 995, a1, a2, false)], "newest first, the paired one once, as the reports have it");
@@ -1622,7 +1643,7 @@ mod tests {
         }
         s.writer.exec(Db::Config, "INSERT INTO clients (mac, hostname) VALUES (?1, 'phone')", vec![rusqlite::types::Value::Text(me.into())]);
         flushed(&s.writer);
-        let (list, r) = s.store.read(Db::Config, |c| Ok(newest(c, 0, 2000, None, 500, false, true)?)).unwrap();
+        let (list, r) = s.store.read(Db::Config, |c| Ok(listed(c, 0, 2000, None, 500, false, true)?)).unwrap();
         assert_eq!((list.len(), r.len()), (1, 1));
         let req = axum::http::Request::get("/api/connections?from=0&to=2000").body(axum::body::Body::empty()).unwrap();
         let res = crate::api::router(s).oneshot(req).await.unwrap();
@@ -1630,5 +1651,47 @@ mod tests {
         assert!(body.starts_with(b"{\"ap_names\":{},\"attempts\":[{"), "{}", String::from_utf8_lossy(&body));
         let got: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(got, json!({ "attempts": list, "roams": r, "ap_names": {}, "client_names": { me: "phone" } }));
+    }
+
+    #[tokio::test]
+    async fn the_lists_roams_are_read_once_for_a_while_by_window_and_client_and_the_attempts_each_time() {
+        use crate::model::tests::flushed;
+        use tower::ServiceExt;
+        let (s, _engine, _dir) = crate::api::tests::state();
+        let sql = "INSERT INTO connections (ts, ap_mac, client_mac, vap, essid, radio, event_type, detail) VALUES (?1, ?2, ?3, 'wifi1ap0', 'Home', 'na', ?4, ?5)";
+        let (a1, a2, me) = ("02:00:00:00:00:a1", "02:00:00:00:00:a2", "02:00:00:00:10:01");
+        let rows = [
+            (1000, a1, "success", json!({ "traffic_delta": 120000, "dns_responses": 1, "auth_rssi": -55 })),
+            (1100, a1, "sta_roam", json!({ "avg_rssi": -76 })),
+            (1101, a2, "association", json!({ "auth_rssi": -58, "auth_algo": "ft" })),
+        ];
+        for (ts, ap, kind, detail) in rows {
+            let text = |t: &str| rusqlite::types::Value::Text(t.into());
+            s.writer.exec(Db::Config, sql, vec![rusqlite::types::Value::Integer(ts), text(ap), text(me), text(kind), text(&detail.to_string())]);
+        }
+        flushed(&s.writer);
+        // How many attempts and roams a query lists.
+        let counts = |query: &'static str| {
+            let s = s.clone();
+            async move {
+                let req = axum::http::Request::get(format!("/api/connections?{query}")).body(axum::body::Body::empty()).unwrap();
+                let res = crate::api::router(s).oneshot(req).await.unwrap();
+                let got: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap();
+                (got["attempts"].as_array().unwrap().len(), got["roams"].as_array().unwrap().len())
+            }
+        };
+        assert_eq!(counts("from=0&to=2000").await, (1, 1));
+        assert_eq!(counts("from=0&to=2000&client=02:00:00:00:10:01&limit=5").await, (1, 1));
+        // With the reports and the listings' events gone, the roams are as they were read, for the site and the client (in any
+        // form, and whatever the limit); the attempts are read again. Another client, or another window, reads them again.
+        s.writer.exec(Db::Config, "DELETE FROM connections", Vec::new());
+        s.writer.exec(Db::Config, "DELETE FROM events", Vec::new());
+        flushed(&s.writer);
+        assert_eq!(counts("from=0&to=2000").await, (0, 1));
+        assert_eq!(counts("from=0&to=2000&client=02-00-00-00-10-01").await, (0, 1));
+        assert_eq!(counts("from=0&to=2000&limit=0").await, (0, 0));
+        assert_eq!(counts("from=0&to=2000&roams=false").await, (0, 0));
+        assert_eq!(counts("from=0&to=2000&client=02:00:00:00:10:02").await, (0, 0));
+        assert_eq!(counts("from=0&to=2100").await, (0, 0));
     }
 }

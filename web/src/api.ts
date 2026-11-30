@@ -612,7 +612,7 @@ export interface RadioRetries {
 /** A band ("all" for every band) and signal category: the share of client time in it and the TX retry rate there (null without attempt counters). */
 export interface SignalRetries {
   radio: string;
-  /** The upper edge of the 10 dB band below 0 dBm: 40 is above −40 dBm, 90 is −80 dBm and weaker. */
+  /** The upper edge of the 10 dB band below 0 dBm, which it holds: 40 is above −40 dBm, 50 is −40 to −49 dBm (a roll-up's average of −49.5 too) … 80 is −70 to −79 dBm, 90 is −80 dBm and weaker. */
   category: 40 | 50 | 60 | 70 | 80 | 90;
   time_pct: number;
   tx_retry_pct: number | null;

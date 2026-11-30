@@ -34,7 +34,7 @@ test("the overview breaks the clients' retries down by signal and their satisfac
     .filter({ hasText: "Clients by signal and Wi-Fi generation" });
   await expect(panel.getByRole("cell", { name: "Wi-Fi 6" })).toBeVisible();
   await expect(
-    panel.getByRole("cell", { name: "−50 to −60 dBm" }),
+    panel.getByRole("cell", { name: "−50 to −59 dBm" }),
   ).toBeVisible();
 });
 
@@ -74,6 +74,39 @@ test("a successful roam the APs paired and the listings showed too is counted on
           Math.abs(a.join_ts - b.join_ts) <= 15,
         `${a.client} to ${a.to.ap} at ${a.join_ts} and ${b.join_ts}`,
       ).toBe(false);
+});
+
+test("each signal band's label says which whole dBm it holds, its upper edge and not its lower", async ({
+  page,
+}) => {
+  const categories = [40, 50, 60, 70, 80, 90];
+  await page.route("**/api/site/client-quality?*", (route) =>
+    route.fulfill({
+      json: {
+        signal: categories.map((category) => ({
+          radio: "all",
+          category,
+          time_pct: 100 / 6,
+          tx_retry_pct: null,
+        })),
+        generations: [],
+      },
+    }),
+  );
+  await page.goto("/?range=7200");
+  const panel = page
+    .locator(".panel")
+    .filter({ hasText: "Clients by signal and Wi-Fi generation" });
+  await expect(
+    panel.locator("table").first().locator("tbody tr td:first-child"),
+  ).toHaveText([
+    "above −40 dBm",
+    "−40 to −49 dBm",
+    "−50 to −59 dBm",
+    "−60 to −69 dBm",
+    "−70 to −79 dBm",
+    "−80 dBm and weaker",
+  ]);
 });
 
 test("the signal table says so when no client had time at a signal", async ({
