@@ -326,3 +326,42 @@ test("the overview's activity offers 2.4 and 5 GHz before its first answer, and 
   release();
   await expect(page.getByText("Wi-Fi traffic")).toBeVisible();
 });
+
+test("a band picked in an insight that another range doesn't have is All radios again, and stays so when the band returns", async ({
+  page,
+}) => {
+  // 6 GHz in the last hour's answer only.
+  const row = (radio: string) => ({
+    radio,
+    category: 40,
+    time_pct: 100,
+    tx_retry_pct: 1,
+  });
+  await page.route("**/api/site/client-quality?*", (route) => {
+    const range = new URL(route.request().url()).searchParams.get("range");
+    const radios = range === "3600" ? ["all", "ng", "6e"] : ["all", "ng"];
+    return route.fulfill({
+      json: { signal: radios.map(row), generations: [] },
+    });
+  });
+  await page.goto("/?range=3600");
+  const panel = page
+    .locator(".panel")
+    .filter({ hasText: "Clients by signal and Wi-Fi generation" });
+  const picker = panel.getByRole("group", { name: "Band" });
+  const all = picker.getByRole("button", { name: "All radios" });
+  const six = picker.getByRole("button", { name: "6 GHz" });
+  await six.click();
+  await expect(six).toHaveAttribute("aria-pressed", "true");
+  const ranges = page.getByRole("group", { name: "Time range" }).first();
+  await ranges.getByRole("button", { name: "6h" }).click();
+  await expect(picker.getByRole("button")).toHaveText([
+    "All radios",
+    "2.4 GHz",
+  ]);
+  await expect(all).toHaveAttribute("aria-pressed", "true");
+  await ranges.getByRole("button", { name: "1h" }).click();
+  await expect(six).toBeVisible();
+  await expect(all).toHaveAttribute("aria-pressed", "true");
+  await expect(six).toHaveAttribute("aria-pressed", "false");
+});
