@@ -199,7 +199,7 @@ export interface Series<F extends string> {
   tier: "raw" | "5m" | "1h";
   ts: number[];
   fields: Record<F, (number | null)[]>;
-  /** The times (of `ts`) whose step the counters started again over (a client's new association, or a counter asked for that went down): their rates there are 0, as the official controller counts nothing; a share of counters (a retry rate) has none there. */
+  /** The times (of `ts`) whose step a TX retry rate has none over, its counters having started again (a client's new association, or a retry, attempt or drop counter asked for that went down): counters' rates there are 0, as the official controller counts nothing; another counter that went down (bytes) marks nothing. */
   restarted: number[];
 }
 

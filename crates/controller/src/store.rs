@@ -1508,11 +1508,16 @@ pub struct Series {
     pub ts: Vec<Ts>,
     /// Gauges as stored; counters converted to per-second rates.
     pub fields: BTreeMap<&'static str, Vec<Option<f64>>>,
-    /// The times (of `ts`) whose step its counters started again over: a client's new association on the raw
-    /// tier ([`same_association`]), or a counter asked for that went down. Their counters' rates there are 0, as
-    /// the official controller counts nothing over such a step; a share of counters (a TX retry rate) has none.
+    /// The times (of `ts`) whose step a TX retry rate has none over, its counters having started again: a client's
+    /// new association on the raw tier ([`same_association`]), or one of the [`RETRY_COUNTERS`] asked for that went
+    /// down. Counters' rates there are 0, as the official controller counts nothing over such a step; another counter
+    /// that went down (a byte counter) marks nothing, as no share is taken of it.
     pub restarted: Vec<Ts>,
 }
+
+/// The counters a TX retry rate is made of (retries over retries, attempts and drops): the ones whose fall marks a
+/// series' step [`Series::restarted`].
+const RETRY_COUNTERS: [&str; 3] = ["tx_retries", "wifi_tx_attempts", "wifi_tx_dropped"];
 
 /// Picks the finest tier that covers the range and keeps the point count sensible.
 pub fn tier_for(from: Ts, to: Ts, now: Ts) -> usize {
@@ -1537,6 +1542,8 @@ pub fn series(conn: &Connection, table: &'static Table, keys: &[String], only: O
     // Each field's place among the statement's numbers.
     let places: Vec<usize> = only.map_or_else(|| (0..all.len()).collect(), <[usize]>::to_vec);
     let fields: Vec<&'static str> = places.iter().map(|&j| all[j]).collect();
+    // The fields whose fall marks a step restarted.
+    let marking: Vec<bool> = fields.iter().map(|f| RETRY_COUNTERS.contains(f)).collect();
     let params = [Value::Integer(from), Value::Integer(to)].into_iter().chain(keys.iter().map(|k| Value::Text(k.clone())));
     let mut stmt = conn.prepare_cached(table.series(tier))?;
     let mut rows = stmt.query(params_from_iter(params))?;
@@ -1583,8 +1590,8 @@ pub fn series(conn: &Connection, table: &'static Table, keys: &[String], only: O
                 Some((_, pts, _)) if tier == 0 && table.raw_per.is_some() => !same_association(*pts, ts, || Ok(latest.is_some_and(|l| last[l].0 != per)))?,
                 _ => false,
             };
-            // A step with rates whose counters started again, or one of them did.
-            let fell = |prev: &[Option<f64>]| places.iter().zip(prev).zip(&vals).any(|((p, a), b)| *p >= n_gauges && a.zip(*b).is_some_and(|(a, b)| b < a));
+            // A step with rates whose counters started again, or one of its retry counters did.
+            let fell = |prev: &[Option<f64>]| marking.iter().zip(prev).zip(&vals).any(|((m, a), b)| *m && a.zip(*b).is_some_and(|(a, b)| b < a));
             if prev.is_some_and(|(_, pts, prev)| crate::series::interval(*pts, ts).is_some() && (restarted || fell(prev))) {
                 restarted_at.push(ts);
             }
@@ -1684,15 +1691,13 @@ mod tests {
         assert_eq!(rx[0], None, "no previous sample for the first point");
         assert_eq!(rx[1], Some(1000.0));
         assert_eq!((rx[30], rx[31]), (Some(0.0), Some(1000.0)), "nothing for the reset, then on from the new value");
-        assert_eq!(s.restarted, [s.ts[30]], "the reset's step is marked");
+        assert_eq!(s.restarted, [0; 0], "a byte counter's reset marks nothing");
         assert_eq!(s.fields["speed"][5], Some(1000.0));
         // Some of the numbers only: the same values, the others left out.
         let only = UPLINK.numbers_named("rx_bytes,speed,rx_bytes").unwrap();
         let some = series(m, &UPLINK, &["aa".into()], Some(&only), now - 1200, now, 0).unwrap();
         assert_eq!((some.ts, some.fields.keys().copied().collect::<Vec<_>>()), (s.ts.clone(), vec!["rx_bytes", "speed"]));
         assert_eq!((&some.fields["rx_bytes"], &some.fields["speed"]), (rx, &s.fields["speed"]));
-        // A counter not asked for marks nothing.
-        assert_eq!(series(m, &UPLINK, &["aa".into()], Some(&UPLINK.numbers_named("speed,tx_bytes").unwrap()), now - 1200, now, 0).unwrap().restarted, [0; 0]);
         assert_eq!(UPLINK.numbers_named("speed,mac"), Err("mac"));
 
         // A second series without resets: 20 minutes at 1000 B/s, for the roll-up.
@@ -2195,6 +2200,30 @@ mod tests {
         // And is marked, though the count is higher than the old association's last there.
         assert_eq!(chart.restarted, [RUN.0 + 1800]);
         assert_eq!(AWAY_SECS, 300);
+    }
+
+    #[test]
+    fn a_step_is_marked_restarted_where_a_retry_counter_went_down_not_another() {
+        // A client on one AP every 30 s: its RX bytes go down at 60, its TX retries at 120.
+        let at = |name: &str| CLIENT.columns().iter().position(|c| *c == name).unwrap() - 1;
+        let rows = (0..5)
+            .map(|i| {
+                let mut row = client_row("fell", RUN.0 + 30 * i, "ap1", -50.0, [1_000_000.0 + 30_000.0 * i as f64, 0.0]);
+                let Write::Metric { values, .. } = &mut row else { unreachable!() };
+                values[at("rx_bytes")] = Value::Real(if i < 2 { 500_000.0 + 1000.0 * i as f64 } else { 1000.0 * i as f64 });
+                values[at("tx_retries")] = Value::Real(if i < 4 { 100.0 + 10.0 * i as f64 } else { 5.0 });
+                row
+            })
+            .collect();
+        let (_dir, conns) = with_rows("retry-counter-fell", rows);
+        let m = &conns[Db::Metrics as usize];
+        let chart = |fields| series(m, &CLIENT, &["fell".into()], Some(&CLIENT.numbers_named(fields).unwrap()), RUN.0, RUN.0 + 120, 0).unwrap();
+        // The client page's fields: only the retries' fall is a gap in its retry rate.
+        let page = chart("tx_bytes,rx_bytes,tx_retries,wifi_tx_attempts,wifi_tx_dropped");
+        assert_eq!(page.restarted, [RUN.0 + 120]);
+        assert_eq!((page.fields["rx_bytes"][2], page.fields["tx_retries"][4]), (Some(0.0), Some(0.0)), "each fall's rate is 0");
+        // A retry counter not asked for marks nothing.
+        assert_eq!(chart("rx_bytes,wifi_tx_attempts").restarted, [0; 0]);
     }
 
     /// A client on `ap1` from 5 GB, 1 MB a report, for the run's first hour; then a new association
