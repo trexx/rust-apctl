@@ -522,8 +522,8 @@ pub(crate) fn client_window(c: &Connection, tier: usize, from: Ts, to: Ts) -> an
                 })
             };
             if tier != 0 || store::same_association(pt, ts, moved)? {
-                let step: Vec<Option<f64>> = prev.iter().zip(now).map(|(p, v)| p.zip(v).map(|(p, v)| increase(p, v))).collect();
-                for (sum, step) in on.sums.iter_mut().zip(&step) {
+                let step: [Option<f64>; N] = std::array::from_fn(|k| prev[k].zip(now[k]).map(|(p, v)| increase(p, v)));
+                for (sum, step) in on.sums.iter_mut().zip(step) {
                     *sum += step.unwrap_or(0.0);
                 }
                 // Raw, a step after the official's last counters of the client are gone, or across a
