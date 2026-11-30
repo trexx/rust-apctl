@@ -529,6 +529,8 @@ pub(crate) fn client_window(c: &Connection, tier: usize, from: Ts, to: Ts) -> an
                 // Raw, a step after the official's last counters of the client are gone, or across a
                 // counter that started again (a new association), is in none of the retries by signal.
                 let anew = tier == 0 && (ts - pt > CLIENT_STATS_KEPT || restarted(&prev));
+                // Any signal is filed, one of 0 or above under the first category, as the official files a client's step by
+                // its signal on each inform; the density, as the official's, keeps only signals below 0.
                 if !anew && newest && let (Some(_), Some(radio), Some(signal)) = (ap_mac, radio, signal) {
                     let e = &mut on.band(radio).signal[SIGNAL_CATEGORIES.iter().position(|c| *c == signal_category(signal)).expect("a category")];
                     // From the window's start on, and rolled up no more than the row's bucket: the client was there in it, not since its row before.
@@ -1775,6 +1777,25 @@ mod tests {
             row("client_stats_5m", "rolled", ts, tx);
         }
         assert_eq!(secs(1, 150, 9000), Some(150.0 + 300.0));
+    }
+
+    #[test]
+    fn a_signal_of_0_or_above_is_filed_above_minus_40_dbm_as_in_the_official() {
+        let t = TestStore::new("client-quality-zero");
+        let c = t.db(Db::Metrics);
+        for (ts, signal, tx) in [(1000, 0.0, 100.0), (1030, 0.0, 200.0), (1060, 3.0, 300.0), (1090, -45.0, 400.0)] {
+            c.execute(
+                "INSERT INTO client_stats (mac, ts, ap_mac, radio, signal, tx_bytes, tx_retries, wifi_tx_attempts) VALUES ('c', ?1, 'a', 'na', ?2, ?3, ?3 / 10, ?3)",
+                rusqlite::params![ts, signal, tx],
+            )
+            .unwrap();
+        }
+        let w = client_window(&c, 0, 1000, 2000).unwrap();
+        let at = |cat: u8| w.signal.get(&("a".to_string(), "na".to_string(), cat)).map(|e| (e.secs, e.retries.retries, e.retries.attempts));
+        // The steps to the samples at 0 and +3 dBm, and the one to -45 dBm under its own.
+        assert_eq!((at(40), at(50)), (Some((60.0, 20.0, 200.0)), Some((30.0, 10.0, 100.0))));
+        // The density leaves them out.
+        assert!(c.prepare(&density_sql("")).unwrap().query_map([0, 2000], |r| r.get::<_, f64>(3)).unwrap().all(|s| s.unwrap() < 0.0));
     }
 
     #[test]
