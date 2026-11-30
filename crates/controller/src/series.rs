@@ -379,6 +379,12 @@ impl Memo {
         m.retain(|_, (made, ttl, slot)| slot.get().map_or(*made, |(at, _)| *at).elapsed() < *ttl);
     }
 
+    /// How long each read of `view` kept is reused, in no order.
+    #[cfg(test)]
+    pub(crate) fn lives(&self, view: &str) -> Vec<std::time::Duration> {
+        self.lock().iter().filter(|(k, _)| k.view == view).map(|(_, (_, ttl, _))| *ttl).collect()
+    }
+
     /// Sweeps the memo every minute, so what the views read is let go of when the
     /// last tab closes too, not at the next query.
     pub fn spawn_sweep(s: AppState) {

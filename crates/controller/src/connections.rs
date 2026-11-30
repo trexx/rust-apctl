@@ -1031,7 +1031,9 @@ struct WindowRoams {
 /// `/api/roaming`'s are (by window and client: the query's `mac` keys the client), whatever the
 /// `limit`; the attempts, read only as far back as the list needs, are read each time, for the
 /// window the roams were read for: one that ends now moves on while they are reused, and an
-/// attempt after its end may be the join of a roam they do not have yet.
+/// attempt after its end may be the join of a roam they do not have yet. So for a window that
+/// ends now the roams are reused no longer than the raw tier's are, whatever its tier: the list
+/// is then of a window that ended no more than that long ago.
 pub async fn list(State(s): State<AppState>, Query(q): Query<ListQuery>) -> Result<Response, ApiError> {
     let range = RangeQuery { range: q.range, from: q.from, to: q.to, band: None, mac: q.client };
     let (from, to, tier) = window(&range);
@@ -1039,7 +1041,9 @@ pub async fn list(State(s): State<AppState>, Query(q): Query<ListQuery>) -> Resu
     let limit = q.limit.unwrap_or(500).min(MOST_LISTED);
     let roams = if q.roams.unwrap_or(true) && limit > 0 {
         let client = client.clone();
-        Some(memo_read(&s, Db::Config, "connection-roams", &range, tier, move |c| Ok(WindowRoams { from, to, roams: newest_roams(c, from, to, client.as_deref())? })).await?)
+        // The memo's life is its tier's: the raw tier's for a window that ends now.
+        let life = if q.to.is_none_or(|t| t >= crate::clock::now_ts()) { 0 } else { tier };
+        Some(memo_read(&s, Db::Config, "connection-roams", &range, life, move |c| Ok(WindowRoams { from, to, roams: newest_roams(c, from, to, client.as_deref())? })).await?)
     } else {
         None
     };
@@ -1890,6 +1894,27 @@ mod tests {
         }
         flushed(&s.writer);
         assert_eq!(counts("from=0&to=2000&limit=5").await, (1, 1));
+    }
+
+    #[tokio::test]
+    async fn the_lists_roams_of_a_window_ending_now_are_reused_no_longer_than_a_raw_windows_whatever_its_tier() {
+        use tower::ServiceExt;
+        let (s, _engine, _dir) = crate::api::tests::state();
+        let ask = |query: String| {
+            let s = s.clone();
+            async move {
+                let req = axum::http::Request::get(format!("/api/connections?{query}")).body(axum::body::Body::empty()).unwrap();
+                assert_eq!(crate::api::router(s).oneshot(req).await.unwrap().status(), 200);
+            }
+        };
+        // A day, on the 5-minute tier: ending now, and ending 100 s ago.
+        ask("range=86400".into()).await;
+        let now = crate::clock::now_ts();
+        ask(format!("from={}&to={}", now - 100 - 86400, now - 100)).await;
+        let mut lives = s.memo.lives("connection-roams");
+        lives.sort();
+        let secs = |s| std::time::Duration::from_secs(s);
+        assert_eq!(lives, [secs(crate::store::TIERS[0].memo_secs), secs(crate::store::TIERS[1].memo_secs)]);
     }
 
     #[tokio::test]
