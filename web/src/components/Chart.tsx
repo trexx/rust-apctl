@@ -7,7 +7,7 @@ import { fromLocalInput, spanText, toLocalInput, useNow } from "../format";
 import { lazyNamed } from "../lazy";
 import { Segmented, useDismiss, useSetParams } from "./common";
 import type { ChartProps } from "./Plot";
-import { SpanScope } from "./span";
+import { NOW_SLACK, SpanScope } from "./span";
 
 /**
  * The series colours: the page's `--c-*` variables, so dark mode gets the
@@ -68,18 +68,6 @@ const atLeastMinWindow = (s: TimeSpan): TimeSpan =>
       ? s
       : { last: Math.max(s.last, MIN_WINDOW) };
 
-/** How far before now, by the browser's clock, a window may end and still mean "now". */
-const NOW_SLACK = 60;
-
-/**
- * `s`, or the range from its start until now where it is a fixed window
- * ending at about now (`NOW_SLACK`): so the server, whose clock decides where
- * a live range ends, has it end now, and a browser clock a few seconds behind
- * doesn't leave out what came in since. Its start stays where it was picked.
- */
-const liveIfNow = (s: TimeSpan): TimeSpan =>
-  isFixed(s) && s.to >= Date.now() / 1000 - NOW_SLACK ? { since: s.from } : s;
-
 /** The first day of the week in the browser's locale (1 = Monday … 7 = Sunday), Monday where it can't tell. */
 function firstDayOfWeek(): number {
   try {
@@ -95,8 +83,9 @@ function firstDayOfWeek(): number {
 
 /** The page's time span, kept in the URL (`?range=`, `?from=` until now, or
  *  `?from=&to=`) so reloads, links and the Back button keep it; a zoom or a
- *  range shorter than ten minutes is widened to ten (`atLeastMinWindow`), and
- *  one set to end at about now ends now (`liveIfNow`). */
+ *  range shorter than ten minutes is widened to ten (`atLeastMinWindow`). A
+ *  fixed window set stays fixed, wherever it ends: the picks whose end means
+ *  now (a zoom or a custom end reaching it, Today) are ranges until now. */
 export function useTimeSpan(
   defaultLast: number,
 ): [TimeSpan, (s: TimeSpan) => void] {
@@ -115,7 +104,7 @@ export function useTimeSpan(
           : { last: defaultLast },
   );
   const set = (wanted: TimeSpan) => {
-    const s = atLeastMinWindow(liveIfNow(wanted));
+    const s = atLeastMinWindow(wanted);
     setUrl(
       isFixed(s)
         ? { range: null, from: String(s.from), to: String(s.to) }

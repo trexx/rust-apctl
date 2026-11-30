@@ -13,7 +13,19 @@ export const ZoomContext = createContext<
   ((from: number, to: number) => void) | null
 >(null);
 
-/** Charts inside show `span`, and dragging across one sets it (`onSpan`). */
+/** How far before now, by the browser's clock, a window may end and still mean "now". */
+export const NOW_SLACK = 60;
+
+/**
+ * The window dragged across on a chart, or the range from its start until now
+ * where it ends at about now (`NOW_SLACK`): so the server, whose clock decides
+ * where a live range ends, has it end now, and a browser clock a few seconds
+ * behind doesn't leave out what came in since. Its start stays where it was picked.
+ */
+const zoomed = (from: number, to: number): TimeSpan =>
+  to >= Date.now() / 1000 - NOW_SLACK ? { since: from } : { from, to };
+
+/** Charts inside show `span`, and dragging across one sets it (`onSpan`, `zoomed`). */
 export function SpanScope({
   span,
   onSpan,
@@ -24,7 +36,7 @@ export function SpanScope({
   children: ReactNode;
 }) {
   return (
-    <ZoomContext.Provider value={(from, to) => onSpan({ from, to })}>
+    <ZoomContext.Provider value={(from, to) => onSpan(zoomed(from, to))}>
       <SpanContext.Provider value={span}>{children}</SpanContext.Provider>
     </ZoomContext.Provider>
   );
