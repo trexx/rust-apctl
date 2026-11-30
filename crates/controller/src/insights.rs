@@ -303,8 +303,9 @@ pub(crate) struct GenSums {
 }
 
 /// A client signal's category, as the official controller files its retries: the upper edge of
-/// the 10 dB band below 0 dBm it falls in, 40 (above -40 dBm) to 80 (-70 to -80), and 90 for
-/// -80 dBm and weaker. Each band holds its upper edge: -50 dBm is in 60.
+/// the 10 dB band below 0 dBm it falls in, 40 (above -40 dBm) to 80 (-70 to -79), and 90 for
+/// -80 dBm and weaker. Each band holds its upper edge: -50 dBm is in 60, and a roll-up's average
+/// of -49.5 in 50 (the page's labels are at whole dBm).
 pub(crate) fn signal_category(signal: f64) -> u8 {
     match -signal {
         s if s < 40.0 => 40,
@@ -1949,6 +1950,13 @@ mod tests {
         // rose while `a2` listed the client and `a2`'s stood still, so `a2`'s listing is not the newer one; `a2`'s 2 samples count too.
         assert_eq!((at("a1", 70), samples("a1")), (Some(15.0 + 16.0 * 30.0), Some(17)));
         assert_eq!(samples("a2"), Some(2));
+    }
+
+    #[test]
+    fn each_signal_category_holds_its_upper_edge_and_the_fractions_below_it_as_the_pages_labels_say() {
+        // "above −40 dBm", "−40 to −49 dBm" … "−70 to −79 dBm", "−80 dBm and weaker" (web ClientQuality.tsx).
+        let cases = [(-1.0, 40), (-39.0, 40), (-39.5, 40), (-40.0, 50), (-49.0, 50), (-49.5, 50), (-50.0, 60), (-59.9, 60), (-60.0, 70), (-70.0, 80), (-79.0, 80), (-79.5, 80), (-80.0, 90), (-95.0, 90)];
+        assert_eq!(cases.map(|(s, _)| signal_category(s)), cases.map(|(_, c)| c));
     }
 
     #[test]

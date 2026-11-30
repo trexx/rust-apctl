@@ -5,14 +5,17 @@ import { useTimeSpan } from "../Chart";
 import { Meter, THead } from "../common";
 import { BandInsight } from "./shared";
 
-/** A signal category's range, from its upper edge (see `SignalRetries.category`). */
+/**
+ * A signal category's range at whole dBm, each holding its upper edge (see
+ * `SignalRetries.category`).
+ */
 const RANGE: Record<SignalRetries["category"], string> = {
   40: "above −40 dBm",
-  50: "−40 to −50 dBm",
-  60: "−50 to −60 dBm",
-  70: "−60 to −70 dBm",
-  80: "−70 to −80 dBm",
-  90: "below −80 dBm",
+  50: "−40 to −49 dBm",
+  60: "−50 to −59 dBm",
+  70: "−60 to −69 dBm",
+  80: "−70 to −79 dBm",
+  90: "−80 dBm and weaker",
 };
 
 /** "WIFI_6" as "Wi-Fi 6". */
