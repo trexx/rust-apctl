@@ -989,10 +989,19 @@ pub struct ListQuery {
     roams: Option<bool>,
 }
 
+/// The roams `/api/connections` reuses for a while ([`newest_roams`]), and the window they were read for.
+struct WindowRoams {
+    from: Ts,
+    to: Ts,
+    roams: Vec<Roam>,
+}
+
 /// GET /api/connections: connection attempts and roams, newest first. The roams, read from
 /// every listing event and report around a leave in the window, are reused for a while as
 /// `/api/roaming`'s are (by window and client: the query's `mac` keys the client), whatever the
-/// `limit`; the attempts, read only as far back as the list needs, are read each time.
+/// `limit`; the attempts, read only as far back as the list needs, are read each time, for the
+/// window the roams were read for: one that ends now moves on while they are reused, and an
+/// attempt after its end may be the join of a roam they do not have yet.
 pub async fn list(State(s): State<AppState>, Query(q): Query<ListQuery>) -> Result<Response, ApiError> {
     let range = RangeQuery { range: q.range, from: q.from, to: q.to, band: None, mac: q.client };
     let (from, to, tier) = window(&range);
@@ -1000,15 +1009,20 @@ pub async fn list(State(s): State<AppState>, Query(q): Query<ListQuery>) -> Resu
     let limit = q.limit.unwrap_or(500).min(MOST_LISTED);
     let roams = if q.roams.unwrap_or(true) {
         let client = client.clone();
-        memo_read(&s, Db::Config, "connection-roams", &range, tier, move |c| Ok(newest_roams(c, from, to, client.as_deref())?)).await?
+        Some(memo_read(&s, Db::Config, "connection-roams", &range, tier, move |c| Ok(WindowRoams { from, to, roams: newest_roams(c, from, to, client.as_deref())? })).await?)
     } else {
-        Arc::default()
+        None
     };
+    let (from, to) = roams.as_ref().map_or((from, to), |r| (r.from, r.to));
+    /// The newest `limit` of the roams.
+    fn listed(r: &Option<Arc<WindowRoams>>, limit: usize) -> &[Roam] {
+        r.as_ref().map_or(&[], |r| &r.roams[..r.roams.len().min(limit)])
+    }
     let live = s.live.clone();
-    let listed = roams.clone();
+    let shown = roams.clone();
     let (list, aps, clients) = read(&s.store, Db::Config, move |c| {
         let list = newest(c, from, to, client.as_deref(), limit, q.failed)?;
-        let (aps, clients) = macs_of(&list, &listed[..listed.len().min(limit)]);
+        let (aps, clients) = macs_of(&list, listed(&shown, limit));
         let stored = stored_client_names(c, &clients)?;
         let (aps, clients) = names(&stored, &live.read().unwrap(), aps, clients);
         Ok((list, aps, clients))
@@ -1022,7 +1036,7 @@ pub async fn list(State(s): State<AppState>, Query(q): Query<ListQuery>) -> Resu
         client_names: BTreeMap<String, String>,
         roams: &'a [Roam],
     }
-    Ok(Json(Out { ap_names: aps, attempts: list, client_names: clients, roams: &roams[..roams.len().min(limit)] }).into_response())
+    Ok(Json(Out { ap_names: aps, attempts: list, client_names: clients, roams: listed(&roams, limit) }).into_response())
 }
 
 /// Roams, successful ones and fast (802.11r) ones; the clients that roamed (`clients`, from
@@ -1737,5 +1751,40 @@ mod tests {
         assert_eq!(counts("from=0&to=2000&roams=false").await, (0, 0));
         assert_eq!(counts("from=0&to=2000&client=02:00:00:00:10:02").await, (0, 0));
         assert_eq!(counts("from=0&to=2100").await, (0, 0));
+    }
+
+    #[tokio::test]
+    async fn the_list_of_a_window_ending_now_is_of_one_window_while_its_roams_are_reused() {
+        use crate::model::tests::flushed;
+        use tower::ServiceExt;
+        let (s, _engine, _dir) = crate::api::tests::state();
+        // How many attempts and roams a query lists.
+        let counts = |query: &'static str| {
+            let s = s.clone();
+            async move {
+                let req = axum::http::Request::get(format!("/api/connections?{query}")).body(axum::body::Body::empty()).unwrap();
+                let res = crate::api::router(s).oneshot(req).await.unwrap();
+                let got: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap();
+                (got["attempts"].as_array().unwrap().len(), got["roams"].as_array().unwrap().len())
+            }
+        };
+        assert_eq!(counts("range=600").await, (0, 0));
+        // After the window read, a roam: its leave, and its join, an attempt.
+        let read_at = crate::clock::now_ts();
+        while crate::clock::now_ts() <= read_at {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let ts = crate::clock::now_ts();
+        let sql = "INSERT INTO connections (ts, ap_mac, client_mac, vap, essid, radio, event_type, detail) VALUES (?1, ?2, ?3, 'wifi1ap0', 'Home', 'na', ?4, ?5)";
+        let me = "02:00:00:00:10:01";
+        for (ap, kind, detail) in [("02:00:00:00:00:a1", "sta_roam", json!({ "avg_rssi": -76 })), ("02:00:00:00:00:a2", "success", json!({ "traffic_delta": 120000, "dns_responses": 1, "auth_rssi": -58 }))] {
+            let text = |t: &str| rusqlite::types::Value::Text(t.into());
+            s.writer.exec(Db::Config, sql, vec![rusqlite::types::Value::Integer(ts), text(ap), text(me), text(kind), text(&detail.to_string())]);
+        }
+        flushed(&s.writer);
+        // While the roams are reused, the list is of the window they were read for: the join is not listed without its roam.
+        assert_eq!(counts("range=600").await, (0, 0));
+        // Without the roams, the attempts are of the window ending now.
+        assert_eq!(counts("range=600&roams=false").await, (1, 0));
     }
 }
