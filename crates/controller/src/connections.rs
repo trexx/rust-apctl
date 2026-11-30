@@ -39,7 +39,7 @@ use serde_json::{Value, json};
 use crate::api::{ApiError, AppState, Json, Query};
 use crate::engine::Live;
 use crate::api::read;
-use crate::series::{RangeQuery, ap_name, client_name, memo_read, window, window_at};
+use crate::series::{RangeQuery, ap_name, client_name, memo_read, memo_with, window, window_at};
 use crate::model::Ts;
 use crate::store::Db;
 
@@ -1163,7 +1163,7 @@ struct WindowRoams {
 /// `/api/roaming`'s are (by window and client: the query's `mac` keys the client), whatever the
 /// `limit`: for the raw tier's memo life while the window has not settled ([`roams_life`]), then
 /// its tier's; while it has not, the part of a long one that has is kept apart for its tier's
-/// ([`settled_roams`]), so only the rest is read each time. The attempts, read only as far back as
+/// ([`settled_roams`], asked for only when the roams are read again), so only the rest is read each time. The attempts, read only as far back as
 /// the list needs, are read each time, for the window the roams were read for: one that ends now
 /// moves on while they are reused, and an attempt after its end may be the join of a roam they do
 /// not have yet. So the list is of a window that ended no more than the raw tier's memo life ago,
@@ -1175,10 +1175,13 @@ pub async fn list(State(s): State<AppState>, Query(q): Query<ListQuery>) -> Resu
     let client = q.client.map(|m| m.to_string());
     let limit = q.limit.unwrap_or(500).min(MOST_LISTED);
     let roams = if q.roams.unwrap_or(true) && limit > 0 {
-        let client = client.clone();
-        let settled = settled_roams(&s, "connection-roams-settled", &range, (w, tier, now), client.clone(), MOST_LISTED).await?;
-        let read = move |c: &rusqlite::Connection| Ok(WindowRoams { from: w.from, to: w.to, roams: newest_roams(c, w, client.as_deref(), settled.as_deref())? });
-        Some(memo_read(&s, Db::Config, "connection-roams", &range, roams_life(w.to, tier, now), read).await?)
+        // The settled part is asked for only when the roams are not reused.
+        let read_roams = || async {
+            let settled = settled_roams(&s, "connection-roams-settled", &range, (w, tier, now), client.clone(), MOST_LISTED).await?;
+            let client = client.clone();
+            read(&s.store, Db::Config, move |c| Ok(WindowRoams { from: w.from, to: w.to, roams: newest_roams(c, w, client.as_deref(), settled.as_deref())? })).await
+        };
+        Some(memo_with(&s, "connection-roams", &range, 0, roams_life(w.to, tier, now), read_roams).await?)
     } else {
         None
     };
@@ -1236,14 +1239,18 @@ const TOP_CLIENTS_LISTED: usize = 3;
 /// per-AP-pair figures over all of them, and the clients with the most roams. Reused for a
 /// while: for the raw tier's memo life while the window has not settled ([`roams_life`]), so it
 /// is not short of roams `/api/connections` lists, then its tier's. While it has not, the part of a
-/// long one that has is kept apart for its tier's ([`settled_roams`]): only the rest is read each
-/// time, and the figures are of the two parts' roams as one list.
+/// long one that has is kept apart for its tier's ([`settled_roams`], asked for only when the figures are
+/// read again): only the rest is read each time, and the figures are of the two parts' roams as one list.
 pub async fn roaming(State(s): State<AppState>, Query(q): Query<RoamingQuery>) -> Result<Response, ApiError> {
     let range = RangeQuery { range: q.range.or(Some(2 * 86400)), from: q.from, to: q.to, ..Default::default() };
     let now = crate::clock::now_ts();
     let (w, tier) = Window::of(&range, now);
-    let settled = settled_roams(&s, "roaming-settled", &range, (w, tier, now), None, usize::MAX).await?;
-    let got = memo_read(&s, Db::Config, "roaming", &range, roams_life(w.to, tier, now), move |c| roaming_figures(c, window_roams(c, w, None, settled.as_deref())?)).await?;
+    // The settled part is asked for only when the figures are not reused.
+    let figures = || async {
+        let settled = settled_roams(&s, "roaming-settled", &range, (w, tier, now), None, usize::MAX).await?;
+        read(&s.store, Db::Config, move |c| roaming_figures(c, window_roams(c, w, None, settled.as_deref())?)).await
+    };
+    let got = memo_with(&s, "roaming", &range, 0, roams_life(w.to, tier, now), figures).await?;
     let RoamingFigures { roams, total, pairs, clients, stored, aps, shown } = &*got;
     let (ap_names, client_names) = names(stored, &s.live.read().unwrap(), aps.iter().map(String::as_str), shown.iter().map(String::as_str));
     /// The response, written out from the memoised parts as they are (keys in alphabetical order, as `json!` has them).
@@ -2315,5 +2322,36 @@ mod tests {
         assert_eq!(got, ((Some(2), Some(2)), (Some(1), Some(1))));
         let five = std::time::Duration::from_secs(life as u64);
         assert_eq!((s.memo.lives("roaming-settled"), s.memo.lives("connection-roams-settled")), (vec![five], vec![five]));
+    }
+
+    #[tokio::test]
+    async fn the_settled_part_is_asked_for_only_when_the_figures_or_roams_are_read_again() {
+        use tower::ServiceExt;
+        let (s, _engine, _dir) = crate::api::tests::state();
+        // Ten days ending now (the hourly tier): its settled part is kept apart, on /api/roaming and /api/connections.
+        let ask = || async {
+            for path in ["/api/roaming?range=864000", "/api/connections?range=864000"] {
+                let req = axum::http::Request::get(path).body(axum::body::Body::empty()).unwrap();
+                assert_eq!(crate::api::router(s.clone()).oneshot(req).await.unwrap().status(), 200);
+            }
+        };
+        let views = ["roaming-settled", "connection-roams-settled"];
+        let long_ago = std::time::Duration::from_secs(1000);
+        ask().await;
+        // The settled parts past their life, the figures and roams not: these are reused, and the parts not read again (an edge
+        // moved on meanwhile would be a read too).
+        views.iter().for_each(|v| s.memo.age(v, long_ago));
+        ask().await;
+        for v in views {
+            let ages = s.memo.ages(v);
+            assert!(!ages.is_empty() && ages.iter().all(|a| *a >= long_ago), "{v}: {ages:?}");
+        }
+        // Once the figures and roams are past the raw tier's life, they and their parts are read again.
+        ["roaming", "connection-roams"].iter().for_each(|v| s.memo.age(v, std::time::Duration::from_secs(20)));
+        ask().await;
+        for v in views {
+            let ages = s.memo.ages(v);
+            assert!(ages.iter().any(|a| *a < long_ago), "{v}: {ages:?}");
+        }
     }
 }

@@ -393,6 +393,12 @@ impl Memo {
         self.lock().iter().filter(|(k, _)| k.view == view).map(|(_, (_, ttl, _))| *ttl).collect()
     }
 
+    /// How long ago each read of `view` kept was made, in no order (a slot still empty has none).
+    #[cfg(test)]
+    pub(crate) fn ages(&self, view: &str) -> Vec<std::time::Duration> {
+        self.lock().iter().filter(|(k, _)| k.view == view).filter_map(|(_, (_, _, slot))| Some(slot.get()?.0.elapsed())).collect()
+    }
+
     /// Makes each read of `view` kept (and its slot) `by` older, as if it had been made that much earlier.
     #[cfg(test)]
     pub(crate) fn age(&self, view: &str, by: std::time::Duration) {
@@ -445,6 +451,19 @@ pub(crate) async fn memo_read_in<T: Send + Sync + 'static>(
     tier: usize,
     f: impl FnOnce(&Connection) -> anyhow::Result<T> + Send + 'static,
 ) -> Result<std::sync::Arc<T>, ApiError> {
+    memo_with(s, view, q, bucket, tier, || read(&s.store, db, f)).await
+}
+
+/// [`memo_read_in`] for a read that `init` makes, which may be more than one [`read`]: it is called only when no read kept
+/// is reused, so what it asks for (another view's memoised read, as `/api/roaming`'s settled part) is asked only then.
+pub(crate) async fn memo_with<T: Send + Sync + 'static, F: Future<Output = Result<T, ApiError>>>(
+    s: &AppState,
+    view: &'static str,
+    q: &RangeQuery,
+    bucket: Ts,
+    tier: usize,
+    init: impl FnOnce() -> F,
+) -> Result<std::sync::Arc<T>, ApiError> {
     let RangeQuery { range, from, to, ref band, mac } = *q;
     let key = MemoKey { view, read: std::any::TypeId::of::<T>(), range, from, to, band: band.clone(), mac, bucket };
     let ttl = std::time::Duration::from_secs(TIERS[tier].memo_secs);
@@ -467,7 +486,7 @@ pub(crate) async fn memo_read_in<T: Send + Sync + 'static>(
     };
     let (_, v) = slot
         .get_or_try_init(|| async {
-            let v: std::sync::Arc<dyn std::any::Any + Send + Sync> = std::sync::Arc::new(read(&s.store, db, f).await?);
+            let v: std::sync::Arc<dyn std::any::Any + Send + Sync> = std::sync::Arc::new(init().await?);
             Ok::<_, ApiError>((std::time::Instant::now(), v))
         })
         .await?;
