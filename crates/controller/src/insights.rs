@@ -345,9 +345,13 @@ const STEP_COLS: [&str; 9] = ["tx_bytes", "rx_bytes", "mcast_tx_pkts", "mcast_rx
 /// multicast types the AP lists for the client, which go down when it stops listing one.
 const ASSOCIATION_COLS: [&str; 7] = ["tx_bytes", "rx_bytes", "tx_packets", "rx_packets", "tx_retries", "wifi_tx_attempts", "wifi_tx_dropped"];
 
-/// Every client's samples of a tier in a window, in time order (the `ts` index's own).
+/// Every client's samples of a tier in a window, in time order and at one time by client: the
+/// `ts` index's own order, as it holds the table's key (`mac`, `ts`) after `ts`. A client has one
+/// row a second, of one AP (the writer's row of a second AP at the same second replaces the
+/// first's), and [`client_window`] walks each client's rows on its own, so rows at one time come in
+/// a fixed order that changes nothing.
 fn client_rises_sql(suffix: &str) -> String {
-    format!("SELECT mac, ts, ap_mac, radio, signal, satisfaction, wifi_gen, {} FROM client_stats{suffix} WHERE ts >= ?1 AND ts <= ?2 ORDER BY ts", STEP_COLS.join(", "))
+    format!("SELECT mac, ts, ap_mac, radio, signal, satisfaction, wifi_gen, {} FROM client_stats{suffix} WHERE ts >= ?1 AND ts <= ?2 ORDER BY ts, mac", STEP_COLS.join(", "))
 }
 
 /// What each client's counters rose by from `from` to `to`, per AP ([`client_window`]).
@@ -1639,6 +1643,23 @@ mod tests {
                 let plan: Vec<String> = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap().query_map([0, Ts::MAX], |r| r.get(3)).unwrap().map(Result::unwrap).collect();
                 assert_eq!(plan, [format!("SEARCH client_stats{suffix} USING INDEX client_stats{suffix}_ts (ts>? AND ts<?)")], "{sql}");
             }
+        }
+    }
+
+    #[test]
+    fn a_clients_samples_at_one_time_are_one_row_of_one_ap_and_the_clients_come_in_order() {
+        let t = TestStore::new("client-rises-same-ts");
+        let c = t.db(Db::Metrics);
+        for suffix in ["", "_5m", "_1h"] {
+            let table = format!("client_stats{suffix}");
+            let insert = |or: &str, mac: &str, ap: &str| c.execute(&format!("INSERT {or} INTO {table} (mac, ts, ap_mac) VALUES (?1, 1000, ?2)"), [mac, ap]);
+            // Two APs listing one client in the same second: one row, the later one's (as the writer replaces it).
+            insert("", "c", "a1").unwrap();
+            assert!(insert("", "c", "a2").is_err(), "{table}");
+            insert("OR REPLACE", "c", "a2").unwrap();
+            insert("", "b", "a1").unwrap();
+            let rows: Vec<(String, String)> = c.prepare(&client_rises_sql(suffix)).unwrap().query_map([0, 2000], |r| Ok((r.get(0)?, r.get(2)?))).unwrap().map(Result::unwrap).collect();
+            assert_eq!(rows, [("b".to_string(), "a1".to_string()), ("c".to_string(), "a2".to_string())], "{table}");
         }
     }
 
