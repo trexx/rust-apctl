@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 import { hashKey, keepPreviousData, replaceEqualDeep, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { QueryKey } from "@tanstack/react-query";
+import type { QueryClient, QueryKey } from "@tanstack/react-query";
 import { canonicalMac } from "./format";
 
 export type Mac = string;
@@ -750,21 +750,28 @@ export const ackThreat = (kind: string, bssid: string, ack: boolean, note?: stri
 
 const bandParam = (band: string) => (band === "all" ? undefined : band);
 
-/** A chart time range: the last N seconds (follows the clock), or a fixed window. */
-export type TimeSpan = { last: number } | { from: number; to: number };
+/**
+ * A chart time range: the last N seconds (follows the clock), from a moment until now (`since`: its start stays, its end follows
+ * the clock, as "Today"), or a fixed window. The two live ones are sent without an end (`range=`, or `from=` alone), so the
+ * server's clock says where they end.
+ */
+export type TimeSpan = { last: number } | { since: number } | { from: number; to: number };
 
 export const isFixed = (s: TimeSpan): s is { from: number; to: number } => "from" in s;
 
-/** [from, to] in Unix seconds, as of now. */
+/** [from, to] in Unix seconds, as of now. A `since` range under ten minutes long starts ten minutes back, as the server reads it (series.rs `window_at`). */
 export function spanBounds(s: TimeSpan): [number, number] {
   if (isFixed(s)) return [s.from, s.to];
   const now = Math.floor(Date.now() / 1000);
-  return [now - s.last, now];
+  return ["since" in s ? Math.min(s.since, now - 600) : now - s.last, now];
 }
 
-const spanParams = (s: TimeSpan) => (isFixed(s) ? { from: s.from, to: s.to } : { range: s.last });
+const spanParams = (s: TimeSpan) => (isFixed(s) ? { from: s.from, to: s.to } : "since" in s ? { from: s.since } : { range: s.last });
 
-const spanLength = (s: TimeSpan) => (isFixed(s) ? s.to - s.from : s.last);
+const spanLength = (s: TimeSpan) => {
+  const [from, to] = spanBounds(s);
+  return to - from;
+};
 
 /** A fixed window that ended over ten minutes ago: its data no longer changes. */
 const settled = (s: TimeSpan) => isFixed(s) && s.to < Date.now() / 1000 - 600;
@@ -823,6 +830,10 @@ function useSpanQuery<T, C extends unknown[] = []>(
 
 export const useSiteActivity = (span: TimeSpan, band: string) =>
   useSpanQuery<SiteActivity, [string]>(keys.siteActivity, span, [band], "/api/site/activity", { band: bandParam(band) }, { metrics: true });
+
+/** The bands of the newest site-activity answer in the cache, of any span or band: what its band picker offers before its own answer comes. */
+export const cachedActivityBands = (qc: QueryClient): string[] | undefined =>
+  qc.getQueryCache().findAll({ queryKey: keys.siteActivity() }).filter((q) => q.state.data !== undefined).sort((a, b) => b.state.dataUpdatedAt - a.state.dataUpdatedAt).map((q) => (q.state.data as SiteActivity).bands)[0];
 
 /** One radio's client activity alone (`parts=activity`), with its packet rates and dropped share: the server skips the airtime, which its radio's own series chart. */
 export const useRadioActivity = (span: TimeSpan, band: string, mac: Mac) =>

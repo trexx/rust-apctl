@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { useSiteActivity } from "../../api";
+import { useQueryClient } from "@tanstack/react-query";
+import { cachedActivityBands, useSiteActivity } from "../../api";
 import { bytes, pct, rate, whole } from "../../format";
 import { COLORS, Chart, RangePicker, useTimeSpan } from "../Chart";
 import { QueryState, Segmented } from "../common";
@@ -17,8 +18,12 @@ export function SiteActivity() {
   const [range, setRange] = useTimeSpan(86400);
   const [band, setBand] = useState("all");
   // The bands the last answer had (its SSIDs' in the window, whichever band it
-  // is of): the picker keeps them while another band's answer loads.
-  const [bands, setBands] = useState<string[]>([]);
+  // is of): the picker keeps them while another band's answer loads. Before
+  // the first, those of the newest answer cached, else the two every site has.
+  const qc = useQueryClient();
+  const [bands, setBands] = useState<string[]>(
+    () => cachedActivityBands(qc) ?? ["ng", "na"],
+  );
   const a = useSiteActivity(range, band);
   const got = a.data?.bands;
   if (got && got.join() !== bands.join()) setBands(got);
