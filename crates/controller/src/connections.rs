@@ -1015,7 +1015,7 @@ pub struct ListQuery {
     #[serde(default)]
     failed: bool,
     limit: Option<usize>,
-    /// `false`: attempts only (`roams` comes back empty), so fewer rows are read.
+    /// `false`: attempts only (`roams` comes back empty), so fewer rows are read; so too with a `limit` of 0.
     roams: Option<bool>,
 }
 
@@ -1037,7 +1037,7 @@ pub async fn list(State(s): State<AppState>, Query(q): Query<ListQuery>) -> Resu
     let (from, to, tier) = window(&range);
     let client = q.client.map(|m| m.to_string());
     let limit = q.limit.unwrap_or(500).min(MOST_LISTED);
-    let roams = if q.roams.unwrap_or(true) {
+    let roams = if q.roams.unwrap_or(true) && limit > 0 {
         let client = client.clone();
         Some(memo_read(&s, Db::Config, "connection-roams", &range, tier, move |c| Ok(WindowRoams { from, to, roams: newest_roams(c, from, to, client.as_deref())? })).await?)
     } else {
@@ -1859,6 +1859,37 @@ mod tests {
         assert_eq!(counts("from=0&to=2000&roams=false").await, (0, 0));
         assert_eq!(counts("from=0&to=2000&client=02:00:00:00:10:02").await, (0, 0));
         assert_eq!(counts("from=0&to=2100").await, (0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_list_of_none_reads_no_roams() {
+        use crate::model::tests::flushed;
+        use tower::ServiceExt;
+        let (s, _engine, _dir) = crate::api::tests::state();
+        // How many attempts and roams a query lists.
+        let counts = |query: &'static str| {
+            let s = s.clone();
+            async move {
+                let req = axum::http::Request::get(format!("/api/connections?{query}")).body(axum::body::Body::empty()).unwrap();
+                let res = crate::api::router(s).oneshot(req).await.unwrap();
+                let got: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap();
+                (got["attempts"].as_array().unwrap().len(), got["roams"].as_array().unwrap().len())
+            }
+        };
+        assert_eq!(counts("from=0&to=2000&limit=0").await, (0, 0));
+        // A roam written after it: the list of none kept no roams for the window to reuse.
+        let sql = "INSERT INTO connections (ts, ap_mac, client_mac, vap, essid, radio, event_type, detail) VALUES (?1, ?2, ?3, 'wifi1ap0', 'Home', 'na', ?4, ?5)";
+        let rows = [
+            (1000, "02:00:00:00:00:a1", "success", json!({ "traffic_delta": 120000, "dns_responses": 1, "auth_rssi": -55 })),
+            (1100, "02:00:00:00:00:a1", "sta_roam", json!({ "avg_rssi": -76 })),
+            (1101, "02:00:00:00:00:a2", "association", json!({ "auth_rssi": -58, "auth_algo": "ft" })),
+        ];
+        for (ts, ap, kind, detail) in rows {
+            let text = |t: &str| rusqlite::types::Value::Text(t.into());
+            s.writer.exec(Db::Config, sql, vec![rusqlite::types::Value::Integer(ts), text(ap), text("02:00:00:00:10:01"), text(kind), text(&detail.to_string())]);
+        }
+        flushed(&s.writer);
+        assert_eq!(counts("from=0&to=2000&limit=5").await, (1, 1));
     }
 
     #[tokio::test]
