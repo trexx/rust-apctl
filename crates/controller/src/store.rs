@@ -1027,7 +1027,7 @@ fn open_all(dir: &Path) -> Result<Conns> {
 
 /// How long a batch collects writes, from its first one: one inform's writes,
 /// queued together, share one transaction.
-const BATCH: Duration = Duration::from_secs(1);
+pub(crate) const BATCH: Duration = Duration::from_secs(1);
 
 /// How often the writer does its maintenance (see `maintenance`).
 const MAINTENANCE: Duration = Duration::from_secs(300);

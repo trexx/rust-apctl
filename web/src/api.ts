@@ -780,7 +780,7 @@ const onlySpanDiffers = (a: QueryKey, b: QueryKey) => hashKey([a[0], ...a.slice(
  * often: a view of the metric tables (`metrics`) over a window longer than 6 h, which it reads from the roll-ups, written every 5 minutes;
  * and any view over a window longer than 8 days, whose read of the hourly tier the server reuses for 5 minutes, unless the view is
  * `fresh`: the server reads it for each request (the neighbours; the connection attempts), or reuses a read of a window still changing
- * (live, or ended less than 150 s before, as rows for it still come in) for at most 15 s (the roams beside the connection attempts), so
+ * (live, or ended less than 156 s before, as rows for it still come in and are stored) for at most 15 s (the roams beside the connection attempts), so
  * a refresh every minute shows something new. A settled window is not refreshed, except a view that also shows the present
  * (`present`: who is connected now, the settings), every 5 minutes for its present parts alone; on a live window such a view refreshes
  * every minute, so its present parts are never older than that.
