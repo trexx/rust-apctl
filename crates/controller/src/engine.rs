@@ -229,9 +229,9 @@ pub struct ClientView {
     /// view restored from the database). See `left_out`.
     #[serde(skip)]
     pub assoc_start: Option<crate::clock::Boot>,
-    /// The TX retry rate between its AP's last two listings of it that sent something, as a
-    /// percentage to a tenth ([`retry_pct`]); none before a second listing of the association,
-    /// and none once the client is let go (`disconnect`).
+    /// The TX retry rate between its AP's last two listings of it, as a percentage to a tenth
+    /// ([`retry_pct`]; 0 when nothing was sent between them); none before a second listing of
+    /// the association, and none once the client is let go (`disconnect`).
     pub tx_retry_pct: Option<f64>,
 }
 
@@ -2362,8 +2362,8 @@ fn left_out(v: &ClientView, c: &ClientSample, listed: Option<crate::clock::Boot>
 /// gives a client's: none from a view that was let go (disconnected), across a move to another
 /// AP or a new association (a start over [`ASSOC_SLACK`] from the view's; without both starts,
 /// an uptime that went down; or a counter that went down), nor without attempt counters; without
-/// a drop counter on either side, the step's drops count none. A step that sent nothing keeps the
-/// rate the association had (`v.tx_retry_pct`; the official says 0 for it).
+/// a drop counter on either side, the step's drops count none. A step that sent nothing is 0 %, as
+/// the official controller gives it (its rate of nothing is 0).
 fn retry_pct(v: &ClientView, now: &ClientSample, start: Option<crate::clock::Boot>) -> Option<f64> {
     let prev = &v.sample;
     let anew = match (v.assoc_start, start) {
@@ -2380,7 +2380,7 @@ fn retry_pct(v: &ClientView, now: &ClientSample, start: Option<crate::clock::Boo
         // Drops counted on one side only count none, as `insights::Retries::of`; one that went down is a new association.
         dropped: if prev.wifi_tx_dropped.is_some() && now.wifi_tx_dropped.is_some() { step(prev.wifi_tx_dropped, now.wifi_tx_dropped)? } else { 0.0 },
     };
-    r.pct().map(|p| (p * 10.0).round() / 10.0).or(v.tx_retry_pct)
+    Some(r.pct().map_or(0.0, |p| (p * 10.0).round() / 10.0))
 }
 
 /// When a listed client's association began on the wall clock: the listing's time less its
@@ -2758,14 +2758,14 @@ mod tests {
         ] {
             assert_eq!(rate(&view(prev, Some(4.0)), now.clone()), None, "{now:?}");
         }
-        // Nothing sent: the rate the association had; none from a view that was let go.
-        assert_eq!(rate(&view(prev, Some(4.0)), at(AP1, 10, 110, prev)), Some(4.0));
-        assert_eq!(rate(&view(prev, None), at(AP1, 10, 110, prev)), None);
+        // Nothing sent: 0, as the official gives it, whatever the rate was; none from a view that was let go.
+        assert_eq!(rate(&view(prev, Some(4.0)), at(AP1, 10, 110, prev)), Some(0.0));
+        assert_eq!(rate(&view(prev, None), at(AP1, 10, 110, prev)), Some(0.0));
         let gone = ClientView { connected: false, ..view(prev, Some(4.0)) };
         assert_eq!((rate(&gone, at(AP1, 10, 110, prev)), rate(&gone, at(AP1, 10, 110, sent))), (None, None));
-        // The live view keeps the rate of its last two listings, and while the client sends nothing the one before.
+        // The live view keeps the rate of its last two listings: 0 for a step in which the client sent nothing.
         let mut h = harness();
-        for (ts, uptime, retries, attempts, rate) in [(0, 50, 100, 1000, None), (10, 60, 130, 1270, Some(10.0)), (20, 70, 130, 1270, Some(10.0)), (30, 5, 0, 10, None)] {
+        for (ts, uptime, retries, attempts, rate) in [(0, 50, 100, 1000, None), (10, 60, 130, 1270, Some(10.0)), (20, 70, 130, 1270, Some(0.0)), (30, 5, 0, 10, None)] {
             let sta = json!({ "mac": C1, "signal": -60, "uptime": uptime, "tx_retries": retries, "wifi_tx_attempts": attempts, "wifi_tx_dropped": 0 });
             let vap = json!({ "bssid": "b1", "radio": "na", "channel": 36, "usage": "user", "sta_table": [sta] });
             h.engine.handle(Input::Inform { ts, payload: json!({ "mac": AP1, "uptime": 1000 + ts, "vap_table": [vap] }) });
@@ -2795,8 +2795,8 @@ mod tests {
         assert_eq!(rates(&h), [None, None, None]);
         listing(&mut h, 3630, &[(C1, 230, 160, 1540), (C2, 230, 170, 1630), (C3, 20, 130, 1270)]);
         assert_eq!(rates(&h), [Some(10.0), Some(10.0), None]);
-        listing(&mut h, 3640, &[(C1, 240, 160, 1540), (C2, 240, 170, 1630), (C3, 30, 140, 1360)]);
-        assert_eq!(rates(&h), [Some(10.0), Some(10.0), Some(10.0)]);
+        listing(&mut h, 3640, &[(C1, 240, 190, 1810), (C2, 240, 170, 1630), (C3, 30, 140, 1360)]);
+        assert_eq!(rates(&h), [Some(10.0), Some(0.0), Some(10.0)], "C2 sent nothing since");
     }
 
     #[test]
