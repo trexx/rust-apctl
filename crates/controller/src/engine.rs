@@ -2360,9 +2360,9 @@ fn left_out(v: &ClientView, c: &ClientSample, listed: Option<crate::clock::Boot>
 /// retry rate (`insights::Retries`), as a percentage to a tenth, as the official controller
 /// gives a client's: none from a view that was let go (disconnected), across a move to another
 /// AP or a new association (a start over [`ASSOC_SLACK`] from the view's; without both starts,
-/// an uptime that went down; or a counter that went down), nor without attempt counters. A step
-/// that sent nothing keeps the rate the association had (`v.tx_retry_pct`; the official says 0
-/// for it).
+/// an uptime that went down; or a counter that went down), nor without attempt counters; without
+/// a drop counter on either side, the step's drops count none. A step that sent nothing keeps the
+/// rate the association had (`v.tx_retry_pct`; the official says 0 for it).
 fn retry_pct(v: &ClientView, now: &ClientSample, start: Option<crate::clock::Boot>) -> Option<f64> {
     let prev = &v.sample;
     let anew = match (v.assoc_start, start) {
@@ -2376,7 +2376,8 @@ fn retry_pct(v: &ClientView, now: &ClientSample, start: Option<crate::clock::Boo
     let r = crate::insights::Retries {
         retries: step(prev.tx_retries, now.tx_retries)?,
         attempts: step(prev.wifi_tx_attempts, now.wifi_tx_attempts)?,
-        dropped: if now.wifi_tx_dropped.is_some() { step(prev.wifi_tx_dropped, now.wifi_tx_dropped)? } else { 0.0 },
+        // Drops counted on one side only count none, as `insights::Retries::of`; one that went down is a new association.
+        dropped: if prev.wifi_tx_dropped.is_some() && now.wifi_tx_dropped.is_some() { step(prev.wifi_tx_dropped, now.wifi_tx_dropped)? } else { 0.0 },
     };
     r.pct().map(|p| (p * 10.0).round() / 10.0).or(v.tx_retry_pct)
 }
@@ -2737,8 +2738,10 @@ mod tests {
         // 50 retries of 50 + 440 + 10 transmissions; as the AP's rate, to a tenth.
         assert_eq!(rate(&view(prev, Some(4.0)), at(AP1, 10, 110, sent)), Some(10.0));
         assert_eq!(rate(&view(prev, None), at(AP1, 10, 110, [Some(1001), Some(9002), Some(10)])), Some(33.3));
-        // No drops counted: none sent.
+        // No drops counted, on both sides or on either: none sent; the retries and attempts still give the rate.
         assert_eq!(rate(&view([Some(0), Some(0), None], None), at(AP1, 10, 110, [Some(1), Some(3), None])), Some(25.0));
+        assert_eq!(rate(&view([Some(0), Some(0), None], None), at(AP1, 10, 110, [Some(1), Some(3), Some(20)])), Some(25.0));
+        assert_eq!(rate(&view([Some(0), Some(0), Some(20)], None), at(AP1, 10, 110, [Some(1), Some(3), None])), Some(25.0));
         // Within the slack of the view's start (an AP's uptimes may be read a little early): the same association.
         assert_eq!(rate(&view(prev, Some(4.0)), at(AP1, 10, 118, sent)), Some(10.0));
         // On another AP, a new association (one that began an hour after the view's, though its uptime is higher; one
