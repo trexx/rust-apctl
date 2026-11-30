@@ -564,9 +564,10 @@ const LISTED_LATE: Ts = crate::active::MAX_INFORM_INTERVAL + crate::engine::CLIE
 /// none: a client's roam or disconnect comes while it is listed, after a connect or roam of it,
 /// which already ended what a disconnect before it began (the ping-pong of two APs listing a
 /// client without its uptime is such roams). Read through the `kind` (or `client`) index, each
-/// event's data looked at in SQL.
+/// event's data looked at in SQL; a disconnect or roam whose data is not JSON is left out (as
+/// one without `joined`), not an error that fails the read.
 const LISTED: &str = "kind IN ('client_roamed', 'client_connected', 'client_disconnected') \
-    AND (kind = 'client_connected' OR json_extract(data, '$.joined') IS NOT NULL AND (kind = 'client_disconnected' OR json_extract(data, '$.from.joined') IS NOT NULL))";
+    AND (kind = 'client_connected' OR json_valid(data) AND json_extract(data, '$.joined') IS NOT NULL AND (kind = 'client_disconnected' OR json_extract(data, '$.from.joined') IS NOT NULL))";
 
 /// The events of [`LISTED`] from `?1` to `?2` with their ids, client by client, oldest first; of
 /// one client (`?3`) with [`CLIENT_LISTINGS`].
@@ -1660,6 +1661,27 @@ mod tests {
         }
         let r = t.store.read(Db::Config, |c| Ok(listed_roams(c, 0, 5000, None)?)).unwrap();
         assert_eq!(r.iter().map(|r| (r.ts + 5, r.client.as_str())).collect::<Vec<_>>(), moves, "each at its join, 5 s before its event");
+    }
+
+    #[test]
+    fn an_event_whose_data_is_not_json_is_left_out_of_the_listings_not_an_error() {
+        let t = TestStore::new("listed-roams-malformed");
+        let c = t.db(Db::Config);
+        let (a1, a2, me) = ("02:00:00:00:00:a1", "02:00:00:00:00:a2", "02:00:00:00:10:01");
+        let data = json!({
+            "from": { "ap": a1, "radio": "na", "signal": -78, "essid": "Home", "last_seen": 1990, "joined": 1400 },
+            "to": { "ap": a2, "radio": "na", "signal": -60, "essid": "Home", "channel": 44 }, "joined": 1995,
+        });
+        let event = |ts: Ts, kind: &str, data: &str| {
+            c.execute("INSERT INTO events (ts, kind, device_mac, client_mac, data) VALUES (?1, ?2, ?3, ?4, ?5)", rusqlite::params![ts, kind, a2, me, data]).unwrap();
+        };
+        event(2000, "client_roamed", &data.to_string());
+        // Cut short, of each kind the listings read.
+        for (ts, kind) in [(2100, "client_roamed"), (2200, "client_disconnected"), (2300, "client_connected")] {
+            event(ts, kind, r#"{"joined": 2"#);
+        }
+        let r = t.store.read(Db::Config, |c| Ok(all_roams(c, 0, 5000, None)?)).unwrap();
+        assert_eq!(r.iter().map(|r| (r.ts, r.client.as_str())).collect::<Vec<_>>(), [(1995, me)]);
     }
 
     #[test]
