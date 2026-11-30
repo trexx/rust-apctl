@@ -248,3 +248,38 @@ test("the band picker of the clients by signal offers the bands the answer has, 
   ).toHaveText(["4.0%", "5.0%"]);
   await expect(panel.getByRole("cell", { name: "99" })).toBeVisible();
 });
+
+test("the overview's activity offers the bands of the site's SSIDs, 6 GHz too, and asks for the one picked", async ({
+  page,
+}) => {
+  // The demo's APs have 2.4 and 5 GHz radios.
+  const answer = await (
+    await page.request.get("/api/site/activity?range=7200")
+  ).json();
+  expect(answer.bands).toEqual(["na", "ng"]);
+  // A site with a 6 GHz radio as well, whichever band is asked for.
+  const asked: string[] = [];
+  await page.route("**/api/site/activity?*", async (route) => {
+    const band = new URL(route.request().url()).searchParams.get("band");
+    asked.push(band ?? "all");
+    const response = await route.fetch();
+    const json = await response.json();
+    return route.fulfill({
+      response,
+      json: { ...json, bands: ["6e", "na", "ng"] },
+    });
+  });
+  await page.goto("/?range=7200");
+  const panel = page.locator(".panel").filter({ hasText: "Wi-Fi traffic" });
+  const picker = panel.getByRole("group", { name: "Band" });
+  await expect(picker.getByRole("button")).toHaveText([
+    "All radios",
+    "2.4 GHz",
+    "5 GHz",
+    "6 GHz",
+  ]);
+  const six = picker.getByRole("button", { name: "6 GHz" });
+  await six.click();
+  await expect(six).toHaveAttribute("aria-pressed", "true");
+  await expect.poll(() => asked).toContain("6e");
+});

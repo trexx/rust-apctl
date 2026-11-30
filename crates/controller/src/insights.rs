@@ -79,18 +79,20 @@ enum Parts {
 }
 
 /// GET /api/site/activity: Wi-Fi traffic, retries, clients and multicast,
-/// plus airtime (channel use and interference, `null` with `parts=activity`), bucketed.
-/// With `mac`, one AP's: its page asks with `parts=activity` (each radio's chart has its
-/// own airtime), so one AP's airtime is for API callers only.
+/// plus airtime (channel use and interference, `null` with `parts=activity`), bucketed,
+/// of one `band` (`ng`, `na`, `6e`) or all; and `bands`, those of the SSIDs in the window
+/// whichever is asked, for a band picker. With `mac`, one AP's: its page asks with
+/// `parts=activity` (each radio's chart has its own airtime), so one AP's airtime is for
+/// API callers only.
 pub async fn activity(State(s): State<AppState>, Query(q): Query<RangeQuery>, Query(p): Query<ActivityParts>) -> Result<Json<Value>, ApiError> {
     let (from, to, tier) = window(&q);
     let bucket = chart_bucket(&s, &q.read_by(true), from, to, tier).await?;
     let one_band = q.band.clone().filter(|b| b != "all");
     let ap = q.mac.map(|m| m.to_string());
     let band = one_band.clone();
-    let vaps = match &ap {
+    let (vaps, bands) = match &ap {
         // Site-wide, the SSIDs' counters are those the other site views read.
-        None => with_site_vaps(&s, &q, move |vaps| vap_activity(on_band(vaps, band.as_deref()), from, bucket, false)).await?,
+        None => with_site_vaps(&s, &q, move |vaps| (vap_activity(on_band(vaps, band.as_deref()), from, bucket, false), bands_of(vaps, from))).await?,
         // One AP's SSIDs by their BSSIDs, the table's key (`ap_mac` has no index),
         // read once for all its bands: each radio's chart on its page asks for one.
         Some(a) => {
@@ -100,11 +102,11 @@ pub async fn activity(State(s): State<AppState>, Query(q): Query<RangeQuery>, Qu
                 load(c, Spec { table: "vap_stats", key: "bssid", extra: &AP_BAND, cols: VAP_COLS, only: Some(Only::In("bssid", &bssids)) }, tier, from, to)
             })
             .await?;
-            tokio::task::spawn_blocking(move || vap_activity(on_band(&vaps, band.as_deref()), from, bucket, true)).await?
+            tokio::task::spawn_blocking(move || (vap_activity(on_band(&vaps, band.as_deref()), from, bucket, true), bands_of(&vaps, from))).await?
         }
     };
     if p.parts == Some(Parts::Activity) {
-        return Ok(Json(json!({ "activity": vaps, "airtime": null })));
+        return Ok(Json(json!({ "activity": vaps, "airtime": null, "bands": bands })));
     }
     // Airtime from the radios: per bucket, each figure averaged by SQLite over the
     // radios' samples that have it (a bucket where none has it is null, not 0); kept
@@ -137,7 +139,14 @@ pub async fn activity(State(s): State<AppState>, Query(q): Query<RangeQuery>, Qu
         Ok(json!({ "ts": air_ts, "total": total, "external_interference": external, "own_traffic": own }))
     })
     .await?;
-    Ok(Json(json!({ "activity": vaps, "airtime": *airtime })))
+    Ok(Json(json!({ "activity": vaps, "airtime": *airtime, "bands": bands })))
+}
+
+/// The bands of the SSIDs of `vaps` (loaded with an `extra` that starts with [`AP_BAND`]) with a sample at
+/// or after `from`, each once, in name order.
+fn bands_of(vaps: &Loaded, from: Ts) -> Vec<String> {
+    let bands: std::collections::BTreeSet<&str> = vaps.values().filter(|(ex, s)| !ex[BAND].is_empty() && s.since(from).next().is_some()).map(|(ex, _)| ex[BAND].as_str()).collect();
+    bands.into_iter().map(str::to_string).collect()
 }
 
 /// The SSIDs of `vaps` (loaded with an `extra` that starts with [`AP_BAND`]) on
@@ -1556,6 +1565,37 @@ mod tests {
     use super::*;
     use crate::model::tests::TestStore;
     use crate::series::col;
+
+    #[tokio::test]
+    async fn the_activity_of_6_ghz_is_of_its_ssids_and_radios_and_lists_every_band_of_the_window() {
+        use tower::ServiceExt;
+        let (s, _engine, _dir) = crate::api::tests::state();
+        let at = crate::clock::now_ts() - 600;
+        for (bssid, radio, bytes, busy) in [("02:00:00:00:01:01", "ng", 1000, 20), ("02:00:00:00:01:02", "6e", 6000, 60)] {
+            for (dt, k) in [(0, 0), (60, 1)] {
+                s.writer.exec(
+                    Db::Metrics,
+                    "INSERT INTO vap_stats (bssid, ts, ap_mac, essid, radio, tx_bytes, rx_bytes, num_sta) VALUES (?1, ?2, '02:00:00:00:00:01', 'Home', ?3, ?4, 0, 1)",
+                    vec![Sql::Text(bssid.into()), Sql::Integer(at + dt), Sql::Text(radio.into()), Sql::Integer(k * bytes)],
+                );
+            }
+            s.writer.exec(Db::Metrics, "INSERT INTO radio_stats (mac, radio, ts, cu_total) VALUES ('02:00:00:00:00:01', ?1, ?2, ?3)", vec![Sql::Text(radio.into()), Sql::Integer(at), Sql::Integer(busy)]);
+        }
+        crate::model::tests::flushed(&s.writer);
+        let ask = |query: &str| {
+            let req = axum::http::Request::get(format!("/api/site/activity?{query}")).body(axum::body::Body::empty()).unwrap();
+            let app = crate::api::router(s.clone());
+            async move {
+                let res = app.oneshot(req).await.unwrap();
+                assert_eq!(res.status(), 200);
+                serde_json::from_slice::<Value>(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap()
+            }
+        };
+        let six = ask("range=3600&band=6e").await;
+        assert_eq!((&six["bands"], &six["activity"]["download_bytes"], &six["airtime"]["total"]), (&json!(["6e", "ng"]), &json!(6000.0), &json!([60.0])));
+        let all = ask("range=3600").await;
+        assert_eq!((&all["bands"], &all["activity"]["download_bytes"]), (&json!(["6e", "ng"]), &json!(7000.0)));
+    }
 
     #[test]
     fn retries_use_attempts_and_ignore_counter_restarts() {

@@ -579,6 +579,8 @@ export interface SiteActivity {
   activity: Activity;
   /** Null in a bucket where no radio reported the figure. */
   airtime: { ts: number[]; total: (number | null)[]; external_interference: (number | null)[]; own_traffic: (number | null)[] };
+  /** The bands ("ng", "na", "6e") of the SSIDs in the window, whichever band was asked for. */
+  bands: string[];
 }
 
 export interface TopEntry {

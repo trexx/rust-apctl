@@ -6,25 +6,24 @@ import { QueryState, Segmented } from "../common";
 
 const RADIOS = (["ng", "na"] as const).map((b) => [b, band(b)] as const);
 const ALL = ["all", "All radios"] as const;
-const BANDS = [ALL, ...RADIOS];
 
 /** A radio band: 2.4 GHz ("ng") or 5 GHz ("na"). */
 export type Radio = (typeof RADIOS)[number][0];
-/** A band, or "all" for both. */
-export type BandChoice = (typeof BANDS)[number][0];
 
-/** Both bands or one of them. */
+/** "All radios" or one of the bands of `radios` (ordered as `BandInsight` offers them). */
 export function BandPicker({
+  radios,
   value,
   onChange,
 }: {
-  value: BandChoice;
-  onChange: (b: BandChoice) => void;
+  radios: Iterable<string>;
+  value: string;
+  onChange: (b: string) => void;
 }) {
   return (
     <Segmented
       label="Band"
-      options={BANDS}
+      options={bandChoices(radios)}
       value={value}
       onChange={onChange}
     />

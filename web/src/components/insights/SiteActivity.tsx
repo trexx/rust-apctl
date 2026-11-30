@@ -5,7 +5,6 @@ import { COLORS, Chart, RangePicker, useTimeSpan } from "../Chart";
 import { QueryState, Segmented } from "../common";
 import { SpanScope } from "../span";
 import { BandPicker } from "./shared";
-import type { BandChoice } from "./shared";
 
 const VIEWS = [
   ["activity", "Activity"],
@@ -16,8 +15,15 @@ const VIEWS = [
 export function SiteActivity() {
   const [view, setView] = useState<"activity" | "airtime">("activity");
   const [range, setRange] = useTimeSpan(86400);
-  const [band, setBand] = useState<BandChoice>("all");
+  const [band, setBand] = useState("all");
+  // The bands the last answer had (its SSIDs' in the window, whichever band it
+  // is of): the picker keeps them while another band's answer loads.
+  const [bands, setBands] = useState<string[]>([]);
   const a = useSiteActivity(range, band);
+  const got = a.data?.bands;
+  if (got && got.join() !== bands.join()) setBands(got);
+  // A band picked that the window no longer has (another range) is "all" again.
+  if (band !== "all" && got && !got.includes(band)) setBand("all");
   return (
     <SpanScope span={range} onSpan={setRange}>
       <div className="panel">
@@ -28,7 +34,7 @@ export function SiteActivity() {
             value={view}
             onChange={setView}
           />
-          <BandPicker value={band} onChange={setBand} />
+          <BandPicker radios={bands} value={band} onChange={setBand} />
           <span className="spacer" />
           <RangePicker value={range} onChange={setRange} />
         </div>
