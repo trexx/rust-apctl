@@ -46,7 +46,9 @@ test("a connected client's page has its TX retry rate", async ({ page }) => {
   await expect(
     page.locator(".stat").filter({ hasText: "TX retries" }),
   ).toContainText(/\d+\.\d%|—/);
-  await expect(page.getByText("TX retries (%)").first()).toBeVisible();
+  await expect(
+    page.locator(".chart-title").filter({ hasText: "TX retry rate" }),
+  ).toBeVisible();
 });
 
 test("a successful roam the APs paired and the listings showed too is counted once", async ({
