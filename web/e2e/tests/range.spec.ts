@@ -158,3 +158,64 @@ test("Yesterday, picked just after midnight, stays the day it was", async ({
   const q = new URL(page.url()).searchParams;
   expect({ from: q.get("from"), to: q.get("to") }).toEqual(day);
 });
+
+test("a live chart ends at the server's now, with a browser clock behind it, and a poll asks for what is newer", async ({
+  page,
+}) => {
+  // The server's now (this host's clock), and a browser 30 s behind it.
+  const now = Math.floor(Date.now() / 1000);
+  await page.clock.install({ time: (now - 30) * 1000 });
+  // A sample a minute for the hour up to 35 s before now, then one at now, as
+  // the server answers: from `from` (else `range` before its end) to `to` (else
+  // its now).
+  const ts = [
+    ...Array.from({ length: 60 }, (_, i) => now - 35 - 60 * (59 - i)),
+    now,
+  ];
+  const asked: URLSearchParams[] = [];
+  await page.route("**/api/series/ap?*", (route) => {
+    const q = new URL(route.request().url()).searchParams;
+    asked.push(q);
+    const to = Math.min(
+      Number(q.get("to") ?? now),
+      Math.floor(Date.now() / 1000),
+    );
+    const from = Number(q.get("from") ?? to - Number(q.get("range")));
+    const shown = ts.filter((t) => t >= from && t <= to);
+    const fields = Object.fromEntries(
+      q
+        .get("fields")!
+        .split(",")
+        .map((f) => [f, shown.map((t) => (t === now ? 77 : 10))]),
+    );
+    return route.fulfill({
+      json: { tier: "raw", ts: shown, fields, restarted: [] },
+    });
+  });
+  await page.goto(`/devices/${demo.aps.livingRoom}?range=3600`);
+  const chart = page.locator(".chart").filter({
+    has: page.locator(".chart-title", { hasText: "CPU and memory" }),
+  });
+  const plot = chart.locator(".u-over");
+  await expect(plot).toBeVisible();
+  expect(asked.length).toBeGreaterThan(0);
+  const first = asked[0]!;
+  expect({ range: first.get("range"), to: first.get("to") }).toEqual({
+    range: "3600",
+    to: null,
+  });
+  // The chart runs on to the sample after the browser's now: it is under the
+  // cursor at the chart's right end, the one 35 s before now no longer.
+  const box = (await plot.boundingBox())!;
+  await page.mouse.move(box.x + box.width - 1, box.y + box.height / 2);
+  await expect(chart.getByRole("button", { name: /CPU/ })).toContainText("77%");
+  // The next poll asks only for what is newer than that sample, without an end.
+  const poll = page.waitForRequest((r) => r.url().includes("/api/series/ap?"));
+  await page.clock.fastForward(16_000);
+  const q = new URL((await poll).url()).searchParams;
+  expect({
+    from: q.get("from"),
+    to: q.get("to"),
+    range: q.get("range"),
+  }).toEqual({ from: String(now + 1), to: null, range: null });
+});
