@@ -230,7 +230,8 @@ pub struct ClientView {
     #[serde(skip)]
     pub assoc_start: Option<crate::clock::Boot>,
     /// The TX retry rate between its AP's last two listings of it that sent something, as a
-    /// percentage to a tenth ([`retry_pct`]); none before a second listing of the association.
+    /// percentage to a tenth ([`retry_pct`]); none before a second listing of the association,
+    /// and none once the client is let go (`disconnect`).
     pub tx_retry_pct: Option<f64>,
 }
 
@@ -2404,6 +2405,8 @@ fn connected_event(ts: Ts, c: &ClientSample, new: bool) -> Event {
 /// old end only from a disconnect with it).
 fn disconnect(writer: &Writer, ts: Ts, mac: Mac, c: &mut ClientView, reason: &str) -> Event {
     c.connected = false;
+    // The rate is of the association let go: none is shown for a client gone.
+    c.tx_retry_pct = None;
     // The row's last_seen is only written once a minute while connected.
     writer.exec(
         Db::Config,
@@ -2786,6 +2789,8 @@ mod tests {
         listing(&mut h, 75, &[]);
         h.engine.handle(Input::Tick(76));
         assert!([C1, C2].iter().all(|c| !h.live.read().unwrap().clients[&c.parse().unwrap()].connected));
+        // Let go, a client has no rate in the API.
+        assert_eq!(rates(&h), [None, None, None]);
         listing(&mut h, 3600, &[(C1, 200, 130, 1270), (C2, 200, 160, 1540), (C3, 5, 100, 1000)]);
         assert_eq!(rates(&h), [None, None, None]);
         listing(&mut h, 3630, &[(C1, 230, 160, 1540), (C2, 230, 170, 1630), (C3, 20, 130, 1270)]);
