@@ -700,17 +700,27 @@ pub fn listed_roams(c: &rusqlite::Connection, from: Ts, to: Ts, client: Option<&
 /// them is (no successful roam of the client to that AP joined within [`SAME_ROAM`] of the
 /// association). As in the official controller, whose wait for its reports to confirm a move
 /// the listings showed ends only at a successful roam: a move the reports paired as failed is
-/// that failed roam and the listings' successful one.
+/// that failed roam and the listings' successful one. A listed roam whose association began
+/// before the window (or less than [`SAME_ROAM`] after its start) may be one the reports paired
+/// before it: their roams from then to the window's start are read too, for that alone.
 fn all_roams(c: &rusqlite::Connection, from: Ts, to: Ts, client: Option<&str>) -> rusqlite::Result<Vec<Roam>> {
     let mut out = roams(&roam_rows(c, from, to, client)?);
+    let listed = listed_roams(c, from, to, client)?;
+    // The reports' roams before the window, from the earliest listed association's start less `SAME_ROAM`: their leaves from
+    // 15 s before that (a join is paired with a leave up to 15 s before it), each with the joins up to 15 s after it.
+    let mut before = Vec::new();
+    if let Some(earliest) = listed.iter().map(|l| l.join_ts).min().filter(|j| j - SAME_ROAM < from) {
+        before = roams(&roam_rows(c, earliest - SAME_ROAM - 15, from + 15, client)?);
+        before.retain(|r| r.ts < from);
+    }
     // The joins of the reports' successful roams per client and AP roamed to, earliest first.
     let mut joins: HashMap<(&str, &str), Vec<Ts>> = HashMap::new();
-    for r in out.iter().filter(|r| r.success) {
+    for r in out.iter().chain(&before).filter(|r| r.success) {
         joins.entry((&r.client, &r.to.ap)).or_default().push(r.join_ts);
     }
     joins.values_mut().for_each(|j| j.sort_unstable());
     let paired = |l: &Roam| joins.get(&(l.client.as_str(), l.to.ap.as_str())).is_some_and(|j| j.get(j.partition_point(|t| *t < l.join_ts - SAME_ROAM)).is_some_and(|t| *t <= l.join_ts + SAME_ROAM));
-    let listed: Vec<Roam> = listed_roams(c, from, to, client)?.into_iter().filter(|l| !paired(l)).collect();
+    let listed: Vec<Roam> = listed.into_iter().filter(|l| !paired(l)).collect();
     out.extend(listed);
     out.sort_by_key(|r| r.ts);
     Ok(out)
@@ -1623,6 +1633,40 @@ mod tests {
         assert_eq!(seen, [(1995, 1995, a1, a2, false, Some(5)), (2000, 1995, a1, a2, true, None)]);
         let f = t.store.read(Db::Config, |c| roaming_figures(c, roams)).unwrap();
         assert_eq!((&f.total["roams"], &f.total["successes"]), (&json!(2), &json!(1)));
+    }
+
+    #[test]
+    fn a_move_the_reports_paired_before_the_window_is_no_roam_the_listings_show_in_it() {
+        let t = TestStore::new("listed-roams-straddle");
+        let c = t.db(Db::Config);
+        let (a1, a2) = ("02:00:00:00:00:a1", "02:00:00:00:00:a2");
+        let from = 10_000;
+        let sql = "INSERT INTO connections (ts, ap_mac, client_mac, vap, essid, radio, event_type, detail) VALUES (?1, ?2, ?3, 'wifi1ap0', 'Home', 'na', ?4, ?5)";
+        // A client's move from a1 to a2: the reports' leave at `left` and join at `joined`, and a2's listing of it at `listed`,
+        // in an association that began at `began`.
+        let moved = |client: &str, left: Ts, joined: Ts, began: Ts, listed: Ts| {
+            c.execute(sql, rusqlite::params![left, a1, client, "sta_roam", json!({ "avg_rssi": -76 }).to_string()]).unwrap();
+            c.execute(sql, rusqlite::params![joined, a2, client, "association", json!({ "auth_rssi": -58 }).to_string()]).unwrap();
+            let data = json!({
+                "from": { "ap": a1, "radio": "na", "signal": -76, "essid": "Home", "last_seen": began - 5, "joined": began - 600 },
+                "to": { "ap": a2, "radio": "na", "signal": -58, "essid": "Home", "channel": 44 }, "joined": began,
+            });
+            c.execute("INSERT INTO events (ts, kind, device_mac, client_mac, data) VALUES (?1, 'client_roamed', ?2, ?3, ?4)", rusqlite::params![listed, a2, client, data.to_string()]).unwrap();
+        };
+        // The reports paired the move just before the window, the listing came in it; the same with the listing 90 s after the
+        // association began; and the reports' leave before the window but their join in it.
+        let (just, late, across) = ("02:00:00:00:10:01", "02:00:00:00:10:02", "02:00:00:00:10:03");
+        moved(just, from - 6, from - 5, from - 4, from + 30);
+        moved(late, from - 82, from - 81, from - 80, from + 10);
+        moved(across, from - 3, from + 2, from + 1, from + 40);
+        let seen = |from: Ts| {
+            let r = t.store.read(Db::Config, |c| Ok(all_roams(c, from, from + 1000, None)?)).unwrap();
+            r.iter().map(|r| (r.ts, r.join_ts, r.client.clone())).collect::<Vec<_>>()
+        };
+        // In the window, the listings' roam of `across` alone (the reports' roam lies across its start and is not read whole).
+        assert_eq!(seen(from), [(from + 40, from + 1, across.to_string())], "no roam of a move the reports paired before the window");
+        // A window from before them all has the reports' three roams, the listings' paired.
+        assert_eq!(seen(from - 100), [(from - 81, from - 81, late.to_string()), (from - 5, from - 5, just.to_string()), (from + 2, from + 2, across.to_string())]);
     }
 
     #[tokio::test]
