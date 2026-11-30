@@ -554,13 +554,13 @@ pub const LISTED_WITHIN: Ts = 300;
 /// controller waits for its reports to confirm a move it saw in the listings.
 pub const SAME_ROAM: Ts = 15;
 
-/// The live view's client events a roam is read from ([`listed_roams`]): oldest first, from
+/// The live view's client events a roam is read from ([`listed_roams`]), with their ids: from
 /// `?1` to `?2`, of one client (`?3`) with [`CLIENT_LISTINGS`].
-const LISTINGS: &str = "SELECT ts, kind, device_mac, client_mac, data FROM events WHERE kind IN ('client_roamed', 'client_connected', 'client_disconnected') AND ts >= ?1 AND ts <= ?2";
+const LISTINGS: &str = "SELECT ts, kind, device_mac, client_mac, data, id FROM events WHERE kind IN ('client_roamed', 'client_connected', 'client_disconnected') AND ts >= ?1 AND ts <= ?2";
 const CLIENT_LISTINGS: &str = "AND client_mac = ?3";
 
 /// The roams the APs' client listings show from `from` to `to` (optionally one client's),
-/// oldest first: a `client_roamed` to another AP from a listing of this run (one whose
+/// oldest first (at one time, in the order of their events): a `client_roamed` to another AP from a listing of this run (one whose
 /// association's start is known: `from.joined`, which a view restored at a start lacks) whose
 /// new association began within [`LISTED_WITHIN`] of the old listing (`from.last_seen`), and a
 /// `client_connected` on another AP than the `client_disconnected` before it (of a listing of
@@ -576,23 +576,24 @@ pub fn listed_roams(c: &rusqlite::Connection, from: Ts, to: Ts, client: Option<&
     let sql = if client.is_some() { format!("{LISTINGS} {CLIENT_LISTINGS} ORDER BY client_mac, ts, id") } else { format!("{LISTINGS} ORDER BY client_mac, ts, id") };
     let mut stmt = c.prepare_cached(&sql)?;
     let since = from - LISTED_WITHIN - crate::engine::CLIENT_GRACE_SECS - crate::active::MAX_INFORM_INTERVAL;
-    /// An event's time, kind, AP, client and data.
-    type Listing = (Ts, String, Option<String>, Option<String>, Value);
+    /// An event's time, kind, AP, client, data and id.
+    type Listing = (Ts, String, Option<String>, Option<String>, Value, i64);
     let read = |r: &rusqlite::Row| -> rusqlite::Result<Listing> {
         let data = r.get_ref(4)?.as_str_or_null()?.and_then(|d| serde_json::from_str(d).ok()).unwrap_or(Value::Null);
-        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, data))
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, data, r.get(5)?))
     };
     let rows: Vec<_> = match client {
         Some(m) => stmt.query_map(rusqlite::params![since, to, m], read)?.collect::<rusqlite::Result<_>>()?,
         None => stmt.query_map(rusqlite::params![since, to], read)?.collect::<rusqlite::Result<_>>()?,
     };
     let same_network = |a: &Value, b: &Value| a.as_str().is_none() || b.as_str().is_none() || a == b;
-    let mut out = Vec::new();
+    // Each roam with the id of the event it was read from, read client by client.
+    let mut out: Vec<(i64, Roam)> = Vec::new();
     for rows in rows.chunk_by(|a, b| a.3 == b.3) {
         let Some(client) = rows[0].3.as_deref() else { continue };
         // Where the client was last listed before it was let go: AP, band, signal, network, and when.
         let mut left: Option<(&str, &Value, &Value, &Value, Ts)> = None;
-        for (ts, kind, ap, _, d) in rows {
+        for (ts, kind, ap, _, d, id) in rows {
             let Some(ap) = ap.as_deref() else { continue };
             let joined = d["joined"].as_i64();
             let roam = |from_ap: &str, from_radio: &Value, from_signal: &Value, to: &Value, joined: Ts| Roam {
@@ -616,7 +617,7 @@ pub fn listed_roams(c: &rusqlite::Connection, from: Ts, to: Ts, client: Option<&
                         && (joined - seen).abs() <= LISTED_WITHIN
                         && same_network(&f["essid"], &t["essid"])
                     {
-                        out.push(roam(from_ap, &f["radio"], &f["signal"], t, joined));
+                        out.push((*id, roam(from_ap, &f["radio"], &f["signal"], t, joined)));
                     }
                 }
                 _ => {
@@ -625,14 +626,15 @@ pub fn listed_roams(c: &rusqlite::Connection, from: Ts, to: Ts, client: Option<&
                         && (joined - seen).abs() <= LISTED_WITHIN
                         && same_network(essid, &d["essid"])
                     {
-                        out.push(roam(from_ap, radio, signal, d, joined));
+                        out.push((*id, roam(from_ap, radio, signal, d, joined)));
                     }
                 }
             }
         }
     }
-    out.retain(|r| r.ts >= from);
-    Ok(out)
+    out.retain(|(_, r)| r.ts >= from);
+    out.sort_unstable_by_key(|(id, r)| (r.ts, *id));
+    Ok(out.into_iter().map(|(_, r)| r).collect())
 }
 
 /// The roams of a window (optionally one client's), oldest first: those the reports pair
@@ -1429,6 +1431,24 @@ mod tests {
         event(30_000, "client_disconnected", a1, json!({ "reason": "not_seen", "last_seen": 29_930, "last_signal": -80, "essid": "Home", "radio": "na", "joined": null }));
         event(30_060, "client_connected", a2, json!({ "essid": "Home", "radio": "na", "channel": 44, "signal": -60, "new": false, "joined": 30_000 }));
         assert_eq!(t.store.read(Db::Config, |c| Ok(listed_roams(c, 29_000, 31_000, None)?)).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn the_roams_the_listings_show_are_oldest_first_across_clients() {
+        let t = TestStore::new("listed-roams-order");
+        let c = t.db(Db::Config);
+        let (a1, a2) = ("02:00:00:00:00:a1", "02:00:00:00:00:a2");
+        // Two clients' moves, written in this order: by time, and at one time by when written.
+        let moves = [(1000, "02:00:00:00:10:0f"), (2000, "02:00:00:00:10:01"), (3000, "02:00:00:00:10:0f"), (4000, "02:00:00:00:10:0f"), (4000, "02:00:00:00:10:01")];
+        for (ts, client) in moves {
+            let data = json!({
+                "from": { "ap": a1, "radio": "na", "signal": -78, "essid": "Home", "last_seen": ts - 10, "joined": ts - 600 },
+                "to": { "ap": a2, "radio": "na", "signal": -60, "essid": "Home", "channel": 44 }, "joined": ts - 5,
+            });
+            c.execute("INSERT INTO events (ts, kind, device_mac, client_mac, data) VALUES (?1, 'client_roamed', ?2, ?3, ?4)", rusqlite::params![ts, a2, client, data.to_string()]).unwrap();
+        }
+        let r = t.store.read(Db::Config, |c| Ok(listed_roams(c, 0, 5000, None)?)).unwrap();
+        assert_eq!(r.iter().map(|r| (r.ts, r.client.as_str())).collect::<Vec<_>>(), moves);
     }
 
     #[test]
