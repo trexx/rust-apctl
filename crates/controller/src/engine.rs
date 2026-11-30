@@ -2397,7 +2397,10 @@ fn connected_event(ts: Ts, c: &ClientSample, new: bool) -> Event {
 }
 
 /// Marks a client disconnected, in the live view and the database, and
-/// returns the event that says so, for the caller to emit.
+/// returns the event that says so, for the caller to emit. Its `joined` is when the
+/// association began, as a roam's `from.joined`: none for a view restored at a start,
+/// whose last listing was of an earlier run (`connections::listed_roams` reads a roam's
+/// old end only from a disconnect with it).
 fn disconnect(writer: &Writer, ts: Ts, mac: Mac, c: &mut ClientView, reason: &str) -> Event {
     c.connected = false;
     // The row's last_seen is only written once a minute while connected.
@@ -2408,6 +2411,7 @@ fn disconnect(writer: &Writer, ts: Ts, mac: Mac, c: &mut ClientView, reason: &st
     );
     let data = json!({
         "reason": reason, "connected_for": c.sample.uptime, "last_signal": c.sample.signal, "last_seen": c.last_seen, "essid": c.sample.essid, "radio": c.sample.radio,
+        "joined": c.assoc_start.and(joined(c.last_seen, &c.sample)),
     });
     Event::client_on(ts, EventKind::ClientDisconnected, c.sample.ap_mac, mac, data)
 }
@@ -2874,6 +2878,37 @@ mod tests {
             let roams = h.store.read(Db::Config, |c| Ok(crate::connections::listed_roams(c, 0, 1400, None)?)).unwrap();
             let seen: Vec<_> = roams.iter().map(|r| (r.ts, r.join_ts, r.from.ap.as_str(), r.to.ap.as_str())).collect();
             assert_eq!(seen, [(1300, 1300, AP2, AP1)], "AP2 first: {ap2_first}");
+        }
+    }
+
+    #[test]
+    fn a_view_restored_at_a_start_and_let_go_is_no_roams_old_end() {
+        let listing = |ap: &str, bssid: &str, ts: Ts, joined: Option<Ts>| {
+            let stas: Vec<Value> = joined.iter().map(|j| json!({ "mac": C1, "signal": -60, "uptime": ts - j })).collect();
+            let vap = json!({ "bssid": bssid, "essid": "Home", "radio": "na", "channel": 36, "usage": "user", "sta_table": stas });
+            Input::Inform { ts, payload: json!({ "mac": ap, "uptime": 1000 + ts, "vap_table": [vap] }) }
+        };
+        // On AP1 at 1000; AP1 lists it no more, and it is let go (not seen); AP2 lists it from 1091, in an association that
+        // began at 1080, within 300 s of its last listing on AP1. A roam if that listing was of this run; not when apctl
+        // started again after it (the view restored).
+        for restart in [false, true] {
+            let mut h = harness();
+            h.engine.handle(Input::Tick(1000));
+            h.engine.handle(listing(AP1, "b1", 1000, Some(900)));
+            if restart {
+                h = h.restarted();
+            }
+            for t in (1030..1100).step_by(10) {
+                h.engine.handle(Input::Tick(t));
+                h.engine.handle(listing(AP1, "b1", t, None));
+                h.engine.handle(listing(AP2, "b2", t + 1, (t >= 1090).then_some(1080)));
+            }
+            flushed(&h.writer);
+            let gone = stored(&h, EventKind::ClientDisconnected);
+            assert_eq!((gone.len(), &gone[0]["reason"], &gone[0]["joined"]), (1, &json!("not_seen"), &if restart { Value::Null } else { json!(900) }), "{gone:?}");
+            let roams = h.store.read(Db::Config, |c| Ok(crate::connections::listed_roams(c, 0, 1200, None)?)).unwrap();
+            let seen: Vec<_> = roams.iter().map(|r| (r.ts, r.join_ts, r.from.ap.as_str(), r.to.ap.as_str())).collect();
+            assert_eq!(seen, if restart { vec![] } else { vec![(1091, 1080, AP1, AP2)] }, "restarted: {restart}");
         }
     }
 
@@ -4126,7 +4161,8 @@ mod tests {
         h.engine.handle(Input::Tick(7201 + limit));
         assert_eq!(events(&mut h), [("ap_offline", None), ("client_disconnected", Some(C1.into()))]);
         let gone = stored(&h, EventKind::ClientDisconnected).remove(0);
-        assert_eq!((&gone["reason"], gone.as_object().map(|d| d.len())), (&json!("ap_offline"), Some(6)), "reason, connected_for, last_signal, last_seen, essid and radio only: {gone}");
+        assert_eq!((&gone["reason"], gone.as_object().map(|d| d.len())), (&json!("ap_offline"), Some(7)), "reason, connected_for, last_signal, last_seen, essid, radio and joined only: {gone}");
+        assert_eq!(gone["joined"], Value::Null, "a view restored at the start: its association is not known");
         // A client of an AP that is not known at all (e.g. forgotten): it goes an hour into the run.
         let mut h = harness();
         h.engine.handle(Input::Inform { ts: 0, payload: inform(AP1, 1000, &[(C1, "b1")]) });

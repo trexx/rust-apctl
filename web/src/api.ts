@@ -295,10 +295,10 @@ export interface EventPayloads {
   config_pushed: ConfigPushed;
   /** `joined`: when the association began (older events lack it; null when the AP listed no uptime). */
   client_connected: { essid?: string | null; radio?: string | null; channel?: number | null; signal?: number | null; new?: boolean; joined?: number | null };
-  /** `last_seen`, `essid` and `radio`: where and when it was last listed (older events lack them). */
+  /** `last_seen`, `essid` and `radio`: where and when it was last listed (older events lack them); `joined`: when that association began (null for one restored at a start). */
   client_disconnected: {
     reason?: "stale" | "ap_offline" | "not_seen" | "ap_forgotten" | null; connected_for?: number | null; last_signal?: number | null; last_seen?: number; essid?: string | null;
-    radio?: string | null;
+    radio?: string | null; joined?: number | null;
   };
   /** `joined`: as a connect's; `from.last_seen` and `from.joined`: when the old AP last listed it, and its association there began (null for one restored at a start). */
   client_roamed: { from?: RoamEndData & { last_seen?: number; joined?: number | null }; to?: RoamEndData; joined?: number | null };

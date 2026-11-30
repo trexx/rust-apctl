@@ -563,11 +563,12 @@ const CLIENT_LISTINGS: &str = "AND client_mac = ?3";
 /// oldest first: a `client_roamed` to another AP from a listing of this run (one whose
 /// association's start is known: `from.joined`, which a view restored at a start lacks) whose
 /// new association began within [`LISTED_WITHIN`] of the old listing (`from.last_seen`), and a
-/// `client_connected` on another AP than the `client_disconnected` before it whose association
-/// began within [`LISTED_WITHIN`] of when the client was last listed there (not an older
-/// association another AP still lists); of the same
+/// `client_connected` on another AP than the `client_disconnected` before it (of a listing of
+/// this run: one with `joined`) whose association began within [`LISTED_WITHIN`] of when the
+/// client was last listed there (not an older association another AP still lists); of the same
 /// network, where both ends name one. So after a start, an AP still listing a client gone to
-/// another while apctl was stopped makes no roam. Each is a success, as the official controller records it, with the band and
+/// another while apctl was stopped makes no roam, nor does the first listing of a client let go
+/// of the view restored at the start. Each is a success, as the official controller records it, with the band and
 /// signal of either listing; its join is when the new association began. Only events that
 /// carry that time (`joined`, written by versions after 0.19.0) are read: older ones may hold
 /// the ping-pong of two APs listing one client that 0.18 took for roams.
@@ -606,7 +607,7 @@ pub fn listed_roams(c: &rusqlite::Connection, from: Ts, to: Ts, client: Option<&
                 success: true, gap_s: None, fast: false, min_rssi: false, assistant: false,
             };
             match kind.as_str() {
-                "client_disconnected" => left = d["last_seen"].as_i64().map(|seen| (ap, &d["radio"], &d["last_signal"], &d["essid"], seen)),
+                "client_disconnected" => left = d["last_seen"].as_i64().filter(|_| d["joined"].is_i64()).map(|seen| (ap, &d["radio"], &d["last_signal"], &d["essid"], seen)),
                 "client_roamed" => {
                     left = None;
                     let (f, t) = (&d["from"], &d["to"]);
@@ -1413,17 +1414,21 @@ mod tests {
         assert_eq!((&f.total["roams"], &f.total["successes"], &f.total["fast"], &f.total["clients"]), (&json!(3), &json!(3), &json!(1), &json!(1)));
         assert_eq!((f.pairs.len(), f.pairs[0].forward.attempts, f.pairs[0].backward.attempts), (1, 2, 1));
         // A window that starts after a disconnect still sees it: the return 200 s later on another AP is a roam, 400 s later not.
-        event(10_000, "client_disconnected", a1, json!({ "reason": "not_seen", "last_seen": 9930, "last_signal": -80, "essid": "Home", "radio": "na" }));
+        event(10_000, "client_disconnected", a1, json!({ "reason": "not_seen", "last_seen": 9930, "last_signal": -80, "essid": "Home", "radio": "na", "joined": 9000 }));
         event(10_130, "client_connected", a2, json!({ "essid": "Home", "radio": "na", "channel": 44, "signal": -60, "new": false, "joined": 10_130 }));
-        event(10_200, "client_disconnected", a2, json!({ "reason": "not_seen", "last_seen": 10_140, "last_signal": -70, "essid": "Home", "radio": "na" }));
+        event(10_200, "client_disconnected", a2, json!({ "reason": "not_seen", "last_seen": 10_140, "last_signal": -70, "essid": "Home", "radio": "na", "joined": 10_130 }));
         event(10_545, "client_connected", a1, json!({ "essid": "Home", "radio": "na", "channel": 44, "signal": -60, "new": false, "joined": 10_541 }));
         let r = t.store.read(Db::Config, |c| Ok(listed_roams(c, 10_100, 11_000, None)?)).unwrap();
         assert_eq!(r.iter().map(|r| (r.ts, r.from.ap.as_str(), r.from.rssi, r.to.ap.as_str())).collect::<Vec<_>>(), [(10_130, a1, Some(-80.0), a2)]);
         // After a start, let go by a1 and then listed by a2 in an association that began an hour before
         // (a2 still listing the client from before it went to a1): no roam.
-        event(20_000, "client_disconnected", a1, json!({ "reason": "not_seen", "last_seen": 19_930, "last_signal": -80, "essid": "Home", "radio": "na" }));
+        event(20_000, "client_disconnected", a1, json!({ "reason": "not_seen", "last_seen": 19_930, "last_signal": -80, "essid": "Home", "radio": "na", "joined": 19_000 }));
         event(20_060, "client_connected", a2, json!({ "essid": "Home", "radio": "na", "channel": 44, "signal": -60, "new": false, "joined": 16_330 }));
         assert_eq!(t.store.read(Db::Config, |c| Ok(listed_roams(c, 19_000, 21_000, None)?)).unwrap().len(), 0);
+        // A disconnect of a view restored at a start (no `joined`: last listed in an earlier run), then a2 listing it: no roam.
+        event(30_000, "client_disconnected", a1, json!({ "reason": "not_seen", "last_seen": 29_930, "last_signal": -80, "essid": "Home", "radio": "na", "joined": null }));
+        event(30_060, "client_connected", a2, json!({ "essid": "Home", "radio": "na", "channel": 44, "signal": -60, "new": false, "joined": 30_000 }));
+        assert_eq!(t.store.read(Db::Config, |c| Ok(listed_roams(c, 29_000, 31_000, None)?)).unwrap().len(), 0);
     }
 
     #[test]
