@@ -466,10 +466,13 @@ pub struct RoamFrom {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Roam {
-    /// The later of the leave and the join; of a roam the listings show ([`listed_roams`]), the join.
+    /// The later of the leave and the join; of a roam the listings show ([`listed_roams`]), its join, or
+    /// [`LISTED_LATE`] before the listing that showed it where that is later (a listing that late: apctl
+    /// was stopped in between). The window that holds it has the roam.
     pub ts: Ts,
     /// The join's own time: the client's attempt on `to.ap` at this time, if
-    /// the join was one, is the one this roam paired.
+    /// the join was one, is the one this roam paired; of a roam the listings show, when its new
+    /// association began.
     pub join_ts: Ts,
     pub client: String,
     pub from: RoamFrom,
@@ -590,8 +593,8 @@ fn last_listings_sql() -> String {
 /// oldest first (at one time, in the order of their events), each at its join (`ts` is `join_ts`, as a
 /// roam the reports pair is at about its join): the events are read to [`LISTED_LATE`] past `to`, as an AP
 /// lists a new association that late. One listed later than that after its join (as when apctl was stopped
-/// in between) is in the window that holds [`LISTED_LATE`] before its event instead, so that every roam is
-/// in one of two windows that meet, whatever their edge. A roam is a `client_roamed` to another AP from a listing of this run (one whose
+/// in between) is at [`LISTED_LATE`] before its event instead (`ts`; its `join_ts` is still the join), so
+/// that every roam is in one of two windows that meet, whatever their edge, and at a time in it. A roam is a `client_roamed` to another AP from a listing of this run (one whose
 /// association's start is known: `from.joined`, which a view restored at a start lacks) whose
 /// new association began within [`LISTED_WITHIN`] of the old listing (`from.last_seen`), and a
 /// `client_connected` on another AP than the `client_disconnected` before it (of a listing of
@@ -647,9 +650,8 @@ pub fn listed_roams(c: &rusqlite::Connection, from: Ts, to: Ts, client: Option<&
     fn left_at<'a>(ap: &'a str, d: &'a Value) -> Option<Left<'a>> {
         d["last_seen"].as_i64().filter(|_| d["joined"].is_i64()).map(|seen| (ap, &d["radio"], &d["last_signal"], &d["essid"], seen))
     }
-    // Each roam with the time that places it in a window (its join, or `LISTED_LATE` before its event if that is later) and the
-    // id of the event it was read from, read client by client.
-    let mut out: Vec<(Ts, i64, Roam)> = Vec::new();
+    // Each roam with the id of the event it was read from, read client by client.
+    let mut out: Vec<(i64, Roam)> = Vec::new();
     for rows in rows.chunk_by(|a, b| a.3 == b.3) {
         let Some(client) = rows[0].3.as_deref() else { continue };
         // Where the client was last listed before it was let go ([`Left`]).
@@ -657,8 +659,8 @@ pub fn listed_roams(c: &rusqlite::Connection, from: Ts, to: Ts, client: Option<&
         for (i, (ts, kind, ap, _, d, id)) in rows.iter().enumerate() {
             let Some(ap) = ap.as_deref() else { continue };
             let joined = d["joined"].as_i64();
-            let roam = |from_ap: &str, from_radio: &Value, from_signal: &Value, to: &Value, joined: Ts| (joined.max(ts - LISTED_LATE), *id, Roam {
-                ts: joined,
+            let roam = |from_ap: &str, from_radio: &Value, from_signal: &Value, to: &Value, joined: Ts| (*id, Roam {
+                ts: joined.max(ts - LISTED_LATE),
                 join_ts: joined,
                 client: client.to_string(),
                 from: RoamFrom { ap: from_ap.to_string(), radio: from_radio.as_str().map(str::to_string), rssi: from_signal.as_f64() },
@@ -701,9 +703,9 @@ pub fn listed_roams(c: &rusqlite::Connection, from: Ts, to: Ts, client: Option<&
             }
         }
     }
-    out.retain(|(at, ..)| (from..=to).contains(at));
-    out.sort_unstable_by_key(|(_, id, r)| (r.ts, *id));
-    Ok(out.into_iter().map(|(.., r)| r).collect())
+    out.retain(|(_, r)| (from..=to).contains(&r.ts));
+    out.sort_unstable_by_key(|(id, r)| (r.ts, *id));
+    Ok(out.into_iter().map(|(_, r)| r).collect())
 }
 
 /// How far before and after a span the reports are read for the roams they pair whose time
@@ -713,13 +715,43 @@ pub fn listed_roams(c: &rusqlite::Connection, from: Ts, to: Ts, client: Option<&
 const REPORTS_BEFORE: Ts = 15 + 25;
 const REPORTS_AFTER: Ts = 15;
 
-/// The roams the reports pair ([`roams`]) whose time is from `from` to `to`, oldest first, as
-/// a read of all the reports would pair them: so a roam whose leave and join lie across the
-/// edge of two windows that meet is in the one that holds the later of them.
-fn report_roams(c: &rusqlite::Connection, from: Ts, to: Ts, client: Option<&str>) -> rusqlite::Result<Vec<Roam>> {
-    let mut out = roams(&roam_rows(c, from - REPORTS_BEFORE, to.saturating_add(REPORTS_AFTER), client)?);
-    out.retain(|r| (from..=to).contains(&r.ts));
+/// How long after a window's end rows that change its roams ([`all_roams`]) can still come in: the
+/// listings to [`LISTED_LATE`] past it, the reports to [`REPORTS_AFTER`].
+const ROAMS_SETTLE: Ts = if LISTED_LATE > REPORTS_AFTER { LISTED_LATE } else { REPORTS_AFTER };
+
+/// The roams the reports pair ([`roams`]) whose time is in one of these spans (oldest first, and
+/// apart as [`report_spans`] gives them), oldest first, as a read of all the reports would pair
+/// them: so a roam whose leave and join lie across the edge of two windows that meet is in the one
+/// that holds the later of them. One statement whatever the spans' number.
+fn report_roams(c: &rusqlite::Connection, spans: &[(Ts, Ts)], client: Option<&str>) -> rusqlite::Result<Vec<Roam>> {
+    let reads: Vec<(Ts, Ts)> = spans.iter().map(|&(lo, hi)| (lo - REPORTS_BEFORE, hi.saturating_add(REPORTS_AFTER))).collect();
+    let rows = roam_rows(c, &reads, client)?;
+    // Each span's rows (the reads are apart, so a row is of one), paired as a read of that span alone pairs them.
+    let mut out = Vec::new();
+    let mut rest = rows.as_slice();
+    for (&(lo, hi), &(_, until)) in spans.iter().zip(&reads) {
+        let (these, after) = rest.split_at(rest.partition_point(|e| e.ts <= until));
+        out.extend(roams(these).into_iter().filter(|r| (lo..=hi).contains(&r.ts)));
+        rest = after;
+    }
     Ok(out)
+}
+
+/// What [`all_roams`] reads the reports' roams of: the window, and [`SAME_ROAM`] around each of
+/// `joins` (a report roam's time is up to 10 s after its join), oldest first, merged where their
+/// reads ([`report_roams`]) would meet. So for a roam the listings show long after its join (as
+/// when apctl was stopped in between) only the reports around its join are read, not those since.
+fn report_spans(from: Ts, to: Ts, joins: impl IntoIterator<Item = Ts>) -> Vec<(Ts, Ts)> {
+    let mut cores: Vec<(Ts, Ts)> = joins.into_iter().map(|j| (j - SAME_ROAM, j + SAME_ROAM + 10)).chain([(from, to)]).collect();
+    cores.sort_unstable();
+    let mut spans: Vec<(Ts, Ts)> = Vec::with_capacity(cores.len());
+    for (lo, hi) in cores {
+        match spans.last_mut() {
+            Some(last) if lo - REPORTS_BEFORE <= last.1.saturating_add(REPORTS_AFTER) => last.1 = last.1.max(hi),
+            _ => spans.push((lo, hi)),
+        }
+    }
+    spans
 }
 
 /// The roams of a window (optionally one client's), oldest first: those the reports pair
@@ -731,10 +763,9 @@ fn report_roams(c: &rusqlite::Connection, from: Ts, to: Ts, client: Option<&str>
 /// one window of two that meet, and which one wins is the same in both, so a move is in one of them.
 fn all_roams(c: &rusqlite::Connection, from: Ts, to: Ts, client: Option<&str>) -> rusqlite::Result<Vec<Roam>> {
     let listed = listed_roams(c, from, to, client)?;
-    // The reports' roams of the window, and for the pairing those of `SAME_ROAM` around each listed join (a roam's time is up
-    // to 10 s after its join), in a window before or after it as well.
-    let (lo, hi) = listed.iter().fold((from, to), |(lo, hi), l| (lo.min(l.join_ts - SAME_ROAM), hi.max(l.join_ts + SAME_ROAM + 10)));
-    let mut out = report_roams(c, lo, hi, client)?;
+    // The reports' roams of the window, and for the pairing those around each listed join ([`report_spans`]), in a window
+    // before or after it as well.
+    let mut out = report_roams(c, &report_spans(from, to, listed.iter().map(|l| l.join_ts)), client)?;
     // Whether each listed roam is one of them.
     let paired: Vec<bool> = {
         // The joins of the reports' successful roams per client and AP roamed to, earliest first.
@@ -858,11 +889,10 @@ pub fn roam_clients(roams: &[Roam]) -> Vec<RoamClient> {
         .collect()
 }
 
-/// The query of the notifications, before its conditions: the columns [`event_of`] reads
-/// (the last four only for rows without `detail`).
-const SELECT_EVENTS: &str = "SELECT ts, ap_mac, client_mac, vap, essid, radio, event_type, detail, ip_assign_type, dns_responses, dns_timeouts, rssi FROM connections";
+/// The columns of a notification [`event_of`] reads (the last four only for rows without `detail`).
+const EVENT_COLUMNS: &str = "ts, ap_mac, client_mac, vap, essid, radio, event_type, detail, ip_assign_type, dns_responses, dns_timeouts, rssi";
 
-/// A notification, from a row of [`SELECT_EVENTS`].
+/// A notification, from a row of [`EVENT_COLUMNS`].
 fn event_of(r: &rusqlite::Row) -> rusqlite::Result<ConnEvent> {
     let detail = r.get_ref(7)?.as_str_or_null()?;
     // Rows from before the full notification was kept: rebuild what we can. Every row
@@ -880,7 +910,7 @@ fn event_of(r: &rusqlite::Row) -> rusqlite::Result<ConnEvent> {
     Ok(ConnEvent { ts: r.get(0)?, ap: r.get(1)?, client: r.get(2)?, vap: r.get(3)?, essid: r.get(4)?, radio: r.get(5)?, event_type: Report::parse(r.get_ref(6)?.as_str()?), n })
 }
 
-/// The rows of [`SELECT_EVENTS`] in a window, optionally one client's, that also
+/// The notifications ([`EVENT_COLUMNS`]) in a window, optionally one client's, that also
 /// meet `cond`: oldest first, or with `newest` at most that many, newest first.
 fn query_rows(c: &rusqlite::Connection, from: Ts, to: Ts, client: Option<&str>, cond: &str, newest: Option<usize>) -> rusqlite::Result<Vec<ConnEvent>> {
     // Two statements: `(?4 IS NULL OR client_mac = ?4)` would keep SQLite off the per-client index.
@@ -888,7 +918,7 @@ fn query_rows(c: &rusqlite::Connection, from: Ts, to: Ts, client: Option<&str>, 
     let order = if newest.is_some() { "ORDER BY ts DESC, id DESC" } else { "ORDER BY ts, id" };
     // A negative limit is none: the same few statements, kept prepared, whatever the limit.
     let limit = newest.map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX));
-    let mut stmt = c.prepare_cached(&format!("{SELECT_EVENTS} WHERE {filter} {cond} {order} LIMIT ?3"))?;
+    let mut stmt = c.prepare_cached(&format!("SELECT {EVENT_COLUMNS} FROM connections WHERE {filter} {cond} {order} LIMIT ?3"))?;
     let params: Vec<&dyn rusqlite::ToSql> = match &client {
         Some(m) => vec![&from, &to, &limit, m],
         None => vec![&from, &to, &limit],
@@ -911,13 +941,25 @@ pub fn load_rows(c: &rusqlite::Connection, from: Ts, to: Ts) -> rusqlite::Result
 const NEAR_A_LEAVE: &str = "AND EXISTS (SELECT 1 FROM connections l WHERE l.client_mac = connections.client_mac AND l.ts >= connections.ts - 15 \
                             AND l.ts <= connections.ts + 10 AND l.event_type IN ('sta_roam', 'sta_leave'))";
 
-/// The notifications in a window [`roams`] can pair (optionally one
-/// client's), oldest first: the client's leaves, and its reports from 10 s
-/// before to 15 s after one of them. The rest cannot be part of a roam, so
-/// the roams of these are the roams of the whole window.
-fn roam_rows(c: &rusqlite::Connection, from: Ts, to: Ts, client: Option<&str>) -> rusqlite::Result<Vec<ConnEvent>> {
-    // Each row looks for a leave nearby through the per-client index; only the rows kept are parsed.
-    query_rows(c, from, to, client, NEAR_A_LEAVE, None)
+/// The notifications in these spans (oldest first, apart) [`roams`] can pair (optionally one
+/// client's), oldest first: the client's leaves, and its reports from 10 s before to 15 s after
+/// one of them. The rest cannot be part of a roam, so the roams of these are the roams of all the
+/// reports in the spans. One statement whatever the spans' number.
+fn roam_rows(c: &rusqlite::Connection, spans: &[(Ts, Ts)], client: Option<&str>) -> rusqlite::Result<Vec<ConnEvent>> {
+    let mut stmt = c.prepare_cached(&roam_rows_sql(client.is_some()))?;
+    let spans = serde_json::to_string(spans).expect("a list of pairs");
+    match client {
+        Some(m) => stmt.query_map(rusqlite::params![spans, m], event_of)?.collect(),
+        None => stmt.query_map([spans], event_of)?.collect(),
+    }
+}
+
+/// The query of [`roam_rows`]: the spans are a JSON list of `[from, to]` (`?1`), and with `client` the client is `?2`. Span
+/// by span (a `CROSS JOIN` keeps the spans the outer loop), through the `ts` index (or the per-client one); each row looks
+/// for a leave nearby through the per-client index; only the rows kept are parsed.
+fn roam_rows_sql(client: bool) -> String {
+    let filter = if client { "client_mac = ?2 AND " } else { "" };
+    format!("SELECT {EVENT_COLUMNS} FROM json_each(?1) AS p CROSS JOIN connections WHERE {filter}ts >= p.value ->> 0 AND ts <= p.value ->> 1 {NEAR_A_LEAVE} ORDER BY ts, connections.id")
 }
 
 /// The newest `limit` attempts in the window (failed ones only with `failed`), newest
@@ -1032,8 +1074,9 @@ struct WindowRoams {
 /// `limit`; the attempts, read only as far back as the list needs, are read each time, for the
 /// window the roams were read for: one that ends now moves on while they are reused, and an
 /// attempt after its end may be the join of a roam they do not have yet. So for a window that
-/// ends now the roams are reused no longer than the raw tier's are, whatever its tier: the list
-/// is then of a window that ended no more than that long ago.
+/// ends now, or ended less than [`ROAMS_SETTLE`] ago (rows that change its roams still come in),
+/// the roams are reused no longer than the raw tier's are, whatever its tier: the list is then of a
+/// window that ended no more than that long ago, or of roams read no more than that long ago.
 pub async fn list(State(s): State<AppState>, Query(q): Query<ListQuery>) -> Result<Response, ApiError> {
     let range = RangeQuery { range: q.range, from: q.from, to: q.to, band: None, mac: q.client };
     let (from, to, tier) = window(&range);
@@ -1041,8 +1084,8 @@ pub async fn list(State(s): State<AppState>, Query(q): Query<ListQuery>) -> Resu
     let limit = q.limit.unwrap_or(500).min(MOST_LISTED);
     let roams = if q.roams.unwrap_or(true) && limit > 0 {
         let client = client.clone();
-        // The memo's life is its tier's: the raw tier's for a window that ends now.
-        let life = if q.to.is_none_or(|t| t >= crate::clock::now_ts()) { 0 } else { tier };
+        // The memo's life is its tier's: the raw tier's for a window that ends now or has not settled.
+        let life = if to.saturating_add(ROAMS_SETTLE) > crate::clock::now_ts() { 0 } else { tier };
         Some(memo_read(&s, Db::Config, "connection-roams", &range, life, move |c| Ok(WindowRoams { from, to, roams: newest_roams(c, from, to, client.as_deref())? })).await?)
     } else {
         None
@@ -1504,7 +1547,7 @@ mod tests {
             assert_eq!(r.len(), 3);
             assert_eq!(list.len(), 100);
             // Only the leaves and the reports around them were read.
-            let read = t.store.read(Db::Config, |c| Ok(roam_rows(c, from, to, client)?)).unwrap();
+            let read = t.store.read(Db::Config, |c| Ok(roam_rows(c, &[(from, to)], client)?)).unwrap();
             assert!(read.len() < 40, "{} rows", read.len());
         }
     }
@@ -1575,12 +1618,12 @@ mod tests {
         assert_eq!(t.store.read(Db::Config, |c| Ok(listed_roams(c, 29_000, 31_000, None)?)).unwrap().len(), 0);
         // Let go by a1 (last listed at 40_000) and listed by a2 only 15 minutes later, in an association that began at
         // 40_010: a roam for a window from 40_700 too, whose read begins after the disconnect (listed that late, it is
-        // in the window that holds `LISTED_LATE` before its listing, 40_750; its time is its join).
+        // at `LISTED_LATE` before its listing, 40_750, in the window; its join is when the association began).
         event(40_000 + crate::engine::CLIENT_GRACE_SECS, "client_disconnected", a1, json!({ "reason": "not_seen", "last_seen": 40_000, "last_signal": -80, "essid": "Home", "radio": "na", "joined": 39_000 }));
         event(40_900, "client_connected", a2, json!({ "essid": "Home", "radio": "na", "channel": 44, "signal": -60, "new": false, "joined": 40_010 }));
         for from in [40_000, 40_700] {
             let r = t.store.read(Db::Config, |c| Ok(listed_roams(c, from, 41_000, Some(me))?)).unwrap();
-            assert_eq!(r.iter().map(|r| (r.ts, r.join_ts, r.from.ap.as_str(), r.to.ap.as_str())).collect::<Vec<_>>(), [(40_010, 40_010, a1, a2)], "from {from}");
+            assert_eq!(r.iter().map(|r| (r.ts, r.join_ts, r.from.ap.as_str(), r.to.ap.as_str())).collect::<Vec<_>>(), [(40_750, 40_010, a1, a2)], "from {from}");
         }
     }
 
@@ -1633,10 +1676,11 @@ mod tests {
         let run = run.lock().unwrap().clone();
         assert_eq!(run.len(), 2, "{run:?}");
         c.trace_v2(rusqlite::trace::TraceEventCodes::empty(), None::<fn(rusqlite::trace::TraceEvent)>).unwrap();
-        let seen: Vec<_> = r.iter().map(|r| (r.ts, r.client.as_str(), r.from.ap.as_str(), r.to.ap.as_str())).collect();
-        // Each at its join: the late ones' before the read, the last joined first.
-        let mut want: Vec<_> = late.iter().enumerate().rev().map(|(k, m)| (since - k as Ts, *m, a1, a2)).collect();
-        want.extend([(from + 2060, "me", a1, a2), (from + 2998, "me", a2, a1)]);
+        let seen: Vec<_> = r.iter().map(|r| (r.ts, r.join_ts, r.client.as_str(), r.from.ap.as_str(), r.to.ap.as_str())).collect();
+        // Each at its join; the late ones, joined before the read and listed over `LISTED_LATE` after, at `LISTED_LATE` before
+        // their listing, in the order of their events.
+        let mut want: Vec<_> = late.iter().enumerate().map(|(k, m)| (from + 500 - LISTED_LATE, since - k as Ts, *m, a1, a2)).collect();
+        want.extend([(from + 2060, from + 2060, "me", a1, a2), (from + 2998, from + 2998, "me", a2, a1)]);
         assert_eq!(seen, want);
         assert_eq!(listed_roams(&c, from, to, Some(late[1])).unwrap().len(), 1);
         // Through the `kind` index site-wide (sorting only what it keeps), the client's for one, and the client's for each late one.
@@ -1771,7 +1815,7 @@ mod tests {
     }
 
     #[test]
-    fn a_move_an_ap_listed_long_after_its_join_is_at_its_join_and_in_one_window() {
+    fn a_move_an_ap_listed_long_after_its_join_is_in_one_window_at_a_time_in_it_with_its_join_kept() {
         let t = TestStore::new("roams-restart");
         let c = t.db(Db::Config);
         let (a1, a2, me) = ("02:00:00:00:00:a1", "02:00:00:00:00:a2", "02:00:00:00:10:01");
@@ -1787,12 +1831,87 @@ mod tests {
             let r = t.store.read(Db::Config, |c| Ok(all_roams(c, from, to, None)?)).unwrap();
             r.iter().map(|r| (r.ts, r.join_ts, r.from.ap.clone(), r.to.ap.clone())).collect::<Vec<_>>()
         };
-        // At its join.
-        let roam = (at + 10, at + 10, a1.to_string(), a2.to_string());
-        assert_eq!(seen(at - 1000, at + 4000), std::slice::from_ref(&roam));
-        // A window of its join does not read that far after it: the one that holds `LISTED_LATE` before the listing has it.
+        // At `LISTED_LATE` before the listing, its join kept.
         let edge = at + 3600 - LISTED_LATE;
+        let roam = (edge, at + 10, a1.to_string(), a2.to_string());
+        assert_eq!(seen(at - 1000, at + 4000), std::slice::from_ref(&roam));
+        // A window of its join does not read that far after it: the one that holds `LISTED_LATE` before the listing has it, at a
+        // time in it.
         assert_eq!((seen(at - 1000, edge - 1), seen(edge, at + 4000)), (vec![], vec![roam]));
+    }
+
+    #[test]
+    fn a_roam_listed_days_after_its_join_has_the_reports_around_its_join_read_not_those_since() {
+        let t = TestStore::new("roams-late-reports");
+        let mut c = t.db(Db::Config);
+        let (a1, a2) = ("02:00:00:00:00:a1", "02:00:00:00:00:a2");
+        let (me, you, busy) = ("02:00:00:00:10:01", "02:00:00:00:10:02", "02:00:00:00:10:03");
+        let tx = c.transaction().unwrap();
+        let sql = "INSERT INTO connections (ts, ap_mac, client_mac, vap, essid, radio, event_type, detail) VALUES (?1, ?2, ?3, 'wifi1ap0', 'Home', 'na', ?4, ?5)";
+        // A client's move from a1 to a2 as the reports have it: its leave at `left`, its join a second later.
+        let reported = |client: &str, left: Ts| {
+            tx.execute(sql, rusqlite::params![left, a1, client, "sta_roam", json!({ "avg_rssi": -76 }).to_string()]).unwrap();
+            tx.execute(sql, rusqlite::params![left + 1, a2, client, "association", json!({ "auth_rssi": -58 }).to_string()]).unwrap();
+        };
+        // `me` and `you` let go by a1 at `at`; apctl stopped then, and on its start a week later a2 lists both in associations that
+        // began 10 s after it. The reports paired `me`'s move, not `you`'s.
+        let (at, week) = (1_000_000, 7 * 86400);
+        for client in [me, you] {
+            let event = |ts: Ts, kind: &str, ap: &str, data: Value| {
+                tx.execute("INSERT INTO events (ts, kind, device_mac, client_mac, data) VALUES (?1, ?2, ?3, ?4, ?5)", rusqlite::params![ts, kind, ap, client, data.to_string()]).unwrap();
+            };
+            event(at + crate::engine::CLIENT_GRACE_SECS, "client_disconnected", a1, json!({ "reason": "not_seen", "last_seen": at, "last_signal": -80, "essid": "Home", "radio": "na", "joined": at - 3000 }));
+            event(at + week, "client_connected", a2, json!({ "essid": "Home", "radio": "na", "channel": 44, "signal": -60, "new": false, "joined": at + 10 }));
+        }
+        reported(me, at + 9);
+        // `busy` moves every hour of the week between, and once in the window.
+        for h in 1..7 * 24 {
+            reported(busy, at + h * 3600);
+        }
+        let (from, to) = (at + week - 1000, at + week + 100);
+        reported(busy, from + 500);
+        tx.commit().unwrap();
+        // The report rows a read returns.
+        let rows = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = rows.clone();
+        let trace = move |e: rusqlite::trace::TraceEvent| {
+            if let rusqlite::trace::TraceEvent::Row(s) = e
+                && s.sql().contains("connections")
+            {
+                counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        };
+        c.trace_v2(rusqlite::trace::TraceEventCodes::SQLITE_TRACE_ROW, Some(trace)).unwrap();
+        let r = all_roams(&c, from, to, None).unwrap();
+        c.trace_v2(rusqlite::trace::TraceEventCodes::empty(), None::<fn(rusqlite::trace::TraceEvent)>).unwrap();
+        // `busy`'s move in the window, and `you`'s, which the reports did not pair; `me`'s is the reports' roam at its join.
+        let mut seen: Vec<_> = r.iter().map(|r| (r.client.as_str(), r.join_ts)).collect();
+        seen.sort();
+        assert_eq!(seen, [(you, at + 10), (busy, from + 501)]);
+        // The window's two rows and `me`'s two around its join, none of the week's between.
+        assert_eq!(rows.load(std::sync::atomic::Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn the_reports_of_a_few_spans_are_read_in_one_statement_span_by_span_through_an_index() {
+        assert_eq!(report_spans(1000, 2000, []), [(1000, 2000)]);
+        // Joins near the window widen it, a join far before it is read around it, and two joins whose reads meet are read as one.
+        assert_eq!(report_spans(1000, 2000, [1990, 1010, 500, 560, 100]), [(85, 125), (485, 585), (995, 2015)]);
+        let t = TestStore::new("roam-rows-plan");
+        let c = t.db(Db::Config);
+        let plan = |client: Option<&str>| -> Vec<String> {
+            let sql = format!("EXPLAIN QUERY PLAN {}", roam_rows_sql(client.is_some()));
+            let params: Vec<&dyn rusqlite::ToSql> = match &client {
+                Some(m) => vec![&"[]", m],
+                None => vec![&"[]"],
+            };
+            c.prepare(&sql).unwrap().query_map(params.as_slice(), |r| r.get(3)).unwrap().map(Result::unwrap).collect()
+        };
+        let site = ["SCAN p VIRTUAL TABLE INDEX 1:", "SEARCH connections USING INDEX connections_ts (ts>? AND ts<?)"];
+        let one = ["SCAN p VIRTUAL TABLE INDEX 1:", "SEARCH connections USING INDEX connections_client (client_mac=? AND ts>? AND ts<?)"];
+        let rest = ["SEARCH l EXISTS USING INDEX connections_client (client_mac=? AND ts>? AND ts<?)", "USE TEMP B-TREE FOR ORDER BY"];
+        assert_eq!(plan(None), [&site[..], &rest].concat());
+        assert_eq!(plan(Some("x")), [&one[..], &rest].concat());
     }
 
     #[tokio::test]
@@ -1897,7 +2016,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_lists_roams_of_a_window_ending_now_are_reused_no_longer_than_a_raw_windows_whatever_its_tier() {
+    async fn the_lists_roams_of_a_window_ending_now_or_lately_are_reused_no_longer_than_a_raw_windows_whatever_its_tier() {
         use tower::ServiceExt;
         let (s, _engine, _dir) = crate::api::tests::state();
         let ask = |query: String| {
@@ -1907,14 +2026,17 @@ mod tests {
                 assert_eq!(crate::api::router(s).oneshot(req).await.unwrap().status(), 200);
             }
         };
-        // A day, on the 5-minute tier: ending now, and ending 100 s ago.
+        // A day, on the 5-minute tier: ending now, ending 100 s ago (late listings may still come in), and ending 1000 s ago.
         ask("range=86400".into()).await;
         let now = crate::clock::now_ts();
-        ask(format!("from={}&to={}", now - 100 - 86400, now - 100)).await;
+        for ago in [100, 1000] {
+            ask(format!("from={}&to={}", now - ago - 86400, now - ago)).await;
+        }
         let mut lives = s.memo.lives("connection-roams");
         lives.sort();
         let secs = |s| std::time::Duration::from_secs(s);
-        assert_eq!(lives, [secs(crate::store::TIERS[0].memo_secs), secs(crate::store::TIERS[1].memo_secs)]);
+        let (raw, five) = (secs(crate::store::TIERS[0].memo_secs), secs(crate::store::TIERS[1].memo_secs));
+        assert_eq!(lives, [raw, raw, five]);
     }
 
     #[tokio::test]
