@@ -126,3 +126,35 @@ test("a zoom to the end of a live chart runs from where it starts until now", as
   expect(to).toBeNull();
   expect(Math.abs(Date.now() / 1000 - 1800 - from)).toBeLessThan(120);
 });
+
+test("Yesterday, picked just after midnight, stays the day it was", async ({
+  page,
+}) => {
+  // Half a minute past this day's midnight in the browser's time zone (Europe/London).
+  const midnight = await page.evaluate(() => new Date().setHours(0, 0, 0, 0));
+  await page.clock.setFixedTime(midnight + 30_000);
+  await page.goto("/radios?tab=roaming&range=3600");
+  await page.waitForLoadState("networkidle");
+  const before = await page.evaluate((m) => {
+    const d = new Date(m);
+    d.setDate(d.getDate() - 1);
+    return d.getTime() / 1000;
+  }, midnight);
+  const day = { from: String(before), to: String(midnight / 1000) };
+  const asked = page.waitForRequest((r) => {
+    const u = new URL(r.url());
+    return (
+      u.pathname === "/api/roaming" &&
+      u.searchParams.get("from") === day.from &&
+      u.searchParams.get("to") === day.to
+    );
+  });
+  await page.getByTitle("Pick dates and times").click();
+  await page
+    .getByRole("dialog", { name: "Custom time range" })
+    .getByRole("button", { name: "Yesterday" })
+    .click();
+  await asked;
+  const q = new URL(page.url()).searchParams;
+  expect({ from: q.get("from"), to: q.get("to") }).toEqual(day);
+});

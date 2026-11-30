@@ -69,7 +69,7 @@ function bandChoices(radios: Iterable<string>): (readonly [string, string])[] {
  * the data and band, as a verdict is), the range and the picker on top, then
  * `children` for the chosen band ("all" at first). The picker offers "All
  * radios" and the bands of the data's `radios`; a band picked that the data
- * no longer has is "all" again.
+ * no longer has is "all" again, and stays so if the band returns.
  */
 export function BandInsight<T>({
   q,
@@ -85,16 +85,18 @@ export function BandInsight<T>({
   children: (data: T, band: string) => ReactNode;
 }) {
   const [picked, setPicked] = useState("all");
+  const choices = q.data === undefined ? null : bandChoices(radios(q.data));
+  // A band picked that the data no longer has (another range) is "all" again,
+  // and stays "all" when the band comes back.
+  if (choices && !choices.some(([k]) => k === picked)) setPicked("all");
   return (
     <QueryState q={q} panel>
-      {(data) => {
-        const choices = bandChoices(radios(data));
-        const shown = choices.some(([k]) => k === picked) ? picked : "all";
-        return (
+      {(data) =>
+        choices && (
           <div className="panel">
             <div className="panel-head">
               {typeof title === "function" ? (
-                title(data, shown)
+                title(data, picked)
               ) : (
                 <b>{title}</b>
               )}
@@ -103,14 +105,14 @@ export function BandInsight<T>({
               <Segmented
                 label="Band"
                 options={choices}
-                value={shown}
+                value={picked}
                 onChange={setPicked}
               />
             </div>
-            {children(data, shown)}
+            {children(data, picked)}
           </div>
-        );
-      }}
+        )
+      }
     </QueryState>
   );
 }
