@@ -2380,7 +2380,7 @@ fn retry_pct(v: &ClientView, now: &ClientSample, start: Option<crate::clock::Boo
         // Drops counted on one side only count none, as `insights::Retries::of`; one that went down is a new association.
         dropped: if prev.wifi_tx_dropped.is_some() && now.wifi_tx_dropped.is_some() { step(prev.wifi_tx_dropped, now.wifi_tx_dropped)? } else { 0.0 },
     };
-    Some(r.pct().map_or(0.0, |p| (p * 10.0).round() / 10.0))
+    Some((r.pct() * 10.0).round() / 10.0)
 }
 
 /// When a listed client's association began on the wall clock: the listing's time less its
@@ -2916,7 +2916,7 @@ mod tests {
             assert_eq!((gone.len(), &gone[0]["reason"], &gone[0]["joined"]), (1, &json!("not_seen"), &if restart { Value::Null } else { json!(900) }), "{gone:?}");
             let roams = h.store.read(Db::Config, |c| Ok(crate::connections::listed_roams(c, 0, 1200, None)?)).unwrap();
             let seen: Vec<_> = roams.iter().map(|r| (r.ts, r.join_ts, r.from.ap.as_str(), r.to.ap.as_str())).collect();
-            assert_eq!(seen, if restart { vec![] } else { vec![(1091, 1080, AP1, AP2)] }, "restarted: {restart}");
+            assert_eq!(seen, if restart { vec![] } else { vec![(1080, 1080, AP1, AP2)] }, "restarted: {restart}");
         }
     }
 

@@ -108,7 +108,10 @@ export function RadioPanel({
     (v) => v.tx_retries !== null && v.wifi_tx_attempts !== null,
   );
   const retries = sum("tx_retries", counted);
-  const attempts = sum("wifi_tx_attempts", counted);
+  const sent =
+    retries +
+    sum("wifi_tx_attempts", counted) +
+    sum("wifi_tx_dropped", counted);
   const dropped = sum("tx_dropped");
   const mcast =
     sum("tx_mcast") + sum("rx_mcast") + sum("tx_bcast") + sum("rx_bcast");
@@ -159,11 +162,11 @@ export function RadioPanel({
           {compact(sum("rx_packets"))} packets · {bytes(sum("rx_bytes"))}
         </dd>
         <dt>TX retries</dt>
+        {/* As the server's rate too: 0 when nothing was sent, none without attempt counters. */}
         <dd>
-          {share(
-            retries,
-            retries + attempts + sum("wifi_tx_dropped", counted),
-          )}
+          {counted.length === 0
+            ? "—"
+            : pct1(sent > 0 ? (100 * retries) / sent : 0)}
         </dd>
         <dt>TX dropped</dt>
         <dd>{share(dropped, txPkts + dropped)}</dd>

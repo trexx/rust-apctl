@@ -35,6 +35,7 @@ export function DeploymentDensity() {
     <BandInsight
       q={d}
       span={span}
+      radios={(data) => data.aps.flatMap((ap) => ap.bands.map((b) => b.band))}
       title={(data, band) => (
         <VerdictHead
           verdict={verdictOf(pinsOf(data.aps, band))}

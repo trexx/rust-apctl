@@ -51,6 +51,39 @@ test("a connected client's page has its TX retry rate", async ({ page }) => {
   ).toBeVisible();
 });
 
+test("a client's retry chart is at 0 where it sent nothing, as its retry rate is", async ({
+  page,
+}) => {
+  const mac = await connectedClient(page.request);
+  // Its counters standing still over the whole range: every step's rates are 0.
+  await page.route("**/api/series/client?*", (route) => {
+    const q = new URL(route.request().url()).searchParams;
+    const [from, to] = [Number(q.get("from")), Number(q.get("to"))];
+    const ts = Array.from({ length: 50 }, (_, i) =>
+      Math.round(from + ((to - from) * (i + 1)) / 50),
+    );
+    const counters = ["tx_retries", "wifi_tx_attempts", "wifi_tx_dropped"];
+    const fields = Object.fromEntries(
+      q
+        .get("fields")!
+        .split(",")
+        .map((f) => [f, ts.map(() => (counters.includes(f) ? 0 : null))]),
+    );
+    return route.fulfill({ json: { tier: "raw", ts, fields } });
+  });
+  await page.goto(`/clients/${mac}`);
+  const chart = page.locator(".chart").filter({
+    has: page.locator(".chart-title", { hasText: "TX retry rate" }),
+  });
+  const plot = chart.locator(".u-over");
+  await expect(plot).toBeVisible();
+  const box = (await plot.boundingBox())!;
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await expect(chart.getByRole("button", { name: /TX retries/ })).toContainText(
+    "0.0%",
+  );
+});
+
 test("a successful roam the APs paired and the listings showed too is counted once", async ({
   page,
 }) => {
@@ -133,4 +166,48 @@ test("the signal table says so when no client had time at a signal", async ({
       name: "No client was listed with a signal for any time in this range.",
     }),
   ).toBeVisible();
+});
+
+test("the band picker of the clients by signal offers the bands the answer has, 6 GHz too", async ({
+  page,
+}) => {
+  const row = (radio: string, category: number, tx_retry_pct: number) => ({
+    radio,
+    category,
+    time_pct: 50,
+    tx_retry_pct,
+  });
+  await page.route("**/api/site/client-quality?*", (route) =>
+    route.fulfill({
+      json: {
+        signal: [
+          row("all", 40, 1),
+          row("all", 50, 2),
+          row("ng", 40, 1),
+          row("ng", 50, 3),
+          row("6e", 40, 4),
+          row("6e", 50, 5),
+        ],
+        generations: [
+          { radio: "all", generation: "WIFI_7", clients: 2, satisfaction: 95 },
+          { radio: "6e", generation: "WIFI_7", clients: 1, satisfaction: 99 },
+        ],
+      },
+    }),
+  );
+  await page.goto("/?range=7200");
+  const panel = page
+    .locator(".panel")
+    .filter({ hasText: "Clients by signal and Wi-Fi generation" });
+  const picker = panel.getByRole("group", { name: "Band" });
+  await expect(picker.getByRole("button")).toHaveText([
+    "All radios",
+    "2.4 GHz",
+    "6 GHz",
+  ]);
+  await picker.getByRole("button", { name: "6 GHz" }).click();
+  await expect(
+    panel.locator("table").first().locator("tbody tr td:last-child"),
+  ).toHaveText(["4.0%", "5.0%"]);
+  await expect(panel.getByRole("cell", { name: "99" })).toBeVisible();
 });

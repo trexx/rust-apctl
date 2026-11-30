@@ -2538,7 +2538,7 @@ mod tests {
             let (_, samples) = &loaded["02:00:00:00:00:11"];
             let mut rates = 0;
             for d in crate::series::deltas(samples, RUN.0) {
-                let pct = Retries::of(&d, [0, 1, 2], crate::series::Delta::inc).and_then(Retries::pct);
+                let pct = Retries::of(&d, [0, 1, 2], crate::series::Delta::inc).map(Retries::pct);
                 if (RUN.0 + 7200..RUN.0 + 10_800 + 30).contains(&d.ts) {
                     assert_eq!(pct, None, "at {} on {}", d.ts - RUN.0, name);
                 } else {

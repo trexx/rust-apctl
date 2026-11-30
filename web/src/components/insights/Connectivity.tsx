@@ -16,7 +16,12 @@ export function Connectivity() {
   const [span] = useTimeSpan(86400);
   const c = useConnectivity(span);
   return (
-    <BandInsight q={c} span={span} title="Wi-Fi connectivity">
+    <BandInsight
+      q={c}
+      span={span}
+      title="Wi-Fi connectivity"
+      radios={(d) => Object.keys(d.bands)}
+    >
       {(data, band) => {
         const d = data.bands[band];
         return !d || d.attempts === 0 ? (

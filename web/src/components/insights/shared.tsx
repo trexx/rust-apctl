@@ -5,7 +5,8 @@ import { band, spanText } from "../../format";
 import { QueryState, Segmented } from "../common";
 
 const RADIOS = (["ng", "na"] as const).map((b) => [b, band(b)] as const);
-const BANDS = [["all", "All radios"] as const, ...RADIOS];
+const ALL = ["all", "All radios"] as const;
+const BANDS = [ALL, ...RADIOS];
 
 /** A radio band: 2.4 GHz ("ng") or 5 GHz ("na"). */
 export type Radio = (typeof RADIOS)[number][0];
@@ -48,40 +49,69 @@ export function RadioPicker({
   );
 }
 
+/** The bands in the order the pickers show them; any other after them. */
+const BAND_ORDER = ["ng", "na", "6e"];
+
+const bandRank = (radio: string) => {
+  const i = BAND_ORDER.indexOf(radio);
+  return i < 0 ? BAND_ORDER.length : i;
+};
+
+/** "All radios", then each band of `radios` once, 2.4 GHz first. */
+function bandChoices(radios: Iterable<string>): (readonly [string, string])[] {
+  const present = [...new Set(radios)]
+    .filter((r) => r !== "all")
+    .sort((a, b) => bandRank(a) - bandRank(b) || a.localeCompare(b));
+  return [ALL, ...present.map((r) => [r, band(r)] as const)];
+}
+
 /**
  * An insight panel with a band picker: the title (fixed, or worked out from
  * the data and band, as a verdict is), the range and the picker on top, then
- * `children` for the chosen band ("all" at first).
+ * `children` for the chosen band ("all" at first). The picker offers "All
+ * radios" and the bands of the data's `radios`; a band picked that the data
+ * no longer has is "all" again.
  */
 export function BandInsight<T>({
   q,
   span,
   title,
+  radios,
   children,
 }: {
   q: { data: T | undefined; error: unknown };
   span: TimeSpan;
   title: ReactNode | ((data: T, band: string) => ReactNode);
+  radios: (data: T) => Iterable<string>;
   children: (data: T, band: string) => ReactNode;
 }) {
-  const [picked, setPicked] = useState<BandChoice>("all");
+  const [picked, setPicked] = useState("all");
   return (
     <QueryState q={q} panel>
-      {(data) => (
-        <div className="panel">
-          <div className="panel-head">
-            {typeof title === "function" ? (
-              title(data, picked)
-            ) : (
-              <b>{title}</b>
-            )}
-            <span className="muted small">{spanText(span)}</span>
-            <span className="spacer" />
-            <BandPicker value={picked} onChange={setPicked} />
+      {(data) => {
+        const choices = bandChoices(radios(data));
+        const shown = choices.some(([k]) => k === picked) ? picked : "all";
+        return (
+          <div className="panel">
+            <div className="panel-head">
+              {typeof title === "function" ? (
+                title(data, shown)
+              ) : (
+                <b>{title}</b>
+              )}
+              <span className="muted small">{spanText(span)}</span>
+              <span className="spacer" />
+              <Segmented
+                label="Band"
+                options={choices}
+                value={shown}
+                onChange={setPicked}
+              />
+            </div>
+            {children(data, shown)}
           </div>
-          {children(data, picked)}
-        </div>
-      )}
+        );
+      }}
     </QueryState>
   );
 }

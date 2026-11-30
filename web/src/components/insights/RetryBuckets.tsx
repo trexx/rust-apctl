@@ -12,7 +12,12 @@ export function RetryBuckets() {
   const [span] = useTimeSpan(86400);
   const r = useRetries(span);
   return (
-    <BandInsight q={r} span={span} title="AP radio TX retries">
+    <BandInsight
+      q={r}
+      span={span}
+      title="AP radio TX retries"
+      radios={(d) => d.map((x) => x.radio)}
+    >
       {(data, band) => {
         const radios = data.filter((x) => band === "all" || x.radio === band);
         return (

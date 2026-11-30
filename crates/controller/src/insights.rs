@@ -164,7 +164,9 @@ fn vap_activity<'a>(vaps: impl Iterator<Item = &'a (Vec<String>, Samples)>, from
     const WIFI_DROPPED: usize = 6;
     const DROPPED: usize = 7;
     const MCAST: usize = 8;
-    let mut per: BTreeMap<Ts, HashMap<usize, Bucket<9>>> = BTreeMap::new();
+    // Above 0 where an SSID had retry counters in the bucket.
+    const COUNTED: usize = 9;
+    let mut per: BTreeMap<Ts, HashMap<usize, Bucket<10>>> = BTreeMap::new();
     let (mut down_bytes, mut up_bytes) = (0.0, 0.0);
     for (vap, (_, samples)) in vaps.enumerate() {
         for d in deltas(samples, from) {
@@ -184,6 +186,7 @@ fn vap_activity<'a>(vaps: impl Iterator<Item = &'a (Vec<String>, Samples)>, from
                 r[RETRIES] += x.retries;
                 r[ATTEMPTS] += x.attempts;
                 r[WIFI_DROPPED] += x.dropped;
+                r[COUNTED] += 1.0;
             }
             a.intervals += 1.0;
         }
@@ -208,7 +211,7 @@ fn vap_activity<'a>(vaps: impl Iterator<Item = &'a (Vec<String>, Samples)>, from
         dropped.push(if p + dr > 0.0 { Some(100.0 * dr / (p + dr)) } else { None });
         down.push(d * 8.0);
         up.push(u * 8.0);
-        retry.push(Retries { retries: r, attempts: at, dropped: wd }.pct());
+        retry.push((t[COUNTED] > 0.0).then(|| Retries { retries: r, attempts: at, dropped: wd }.pct()));
         mcast.push(if p + rp > 0.0 { Some((100.0 * mc / (p + rp)).min(100.0)) } else { None });
         clients.push(cl);
     }
@@ -284,10 +287,10 @@ pub(crate) struct ClientWindow {
 pub(crate) type SignalKey = (String, String, u8);
 
 /// The clients' TX retries, attempts and drops in one [`SignalKey`] (the steps with attempt
-/// counters only), and their seconds there (every step's).
+/// counters only: none without such a step), and their seconds there (every step's).
 #[derive(Default, Debug, Clone, Copy, PartialEq)]
 pub(crate) struct SignalSums {
-    pub retries: Retries,
+    pub retries: Option<Retries>,
     pub secs: f64,
 }
 
@@ -566,7 +569,7 @@ pub(crate) fn client_window(c: &Connection, tier: usize, from: Ts, to: Ts) -> an
                     e.secs += (ts - pt.max(from)).min(if tier == 0 { Ts::MAX } else { TIERS[tier].step }) as f64;
                     // The whole step's, as the official's whole delta of an inform is in the window that has the inform.
                     if let (Some(retries), Some(attempts)) = (step[4], step[5]) {
-                        e.retries += Retries { retries, attempts, dropped: step[6].unwrap_or(0.0) };
+                        *e.retries.get_or_insert_default() += Retries { retries, attempts, dropped: step[6].unwrap_or(0.0) };
                     }
                 }
             }
@@ -582,9 +585,7 @@ pub(crate) fn client_window(c: &Connection, tier: usize, from: Ts, to: Ts) -> an
         for On { ap, sums, bands, .. } in cl.on {
             for b in bands {
                 for (cat, e) in SIGNAL_CATEGORIES.iter().zip(b.signal).filter(|(_, e)| *e != SignalSums::default()) {
-                    let o = out.signal.entry((ap.clone(), b.radio.clone(), *cat)).or_default();
-                    o.retries += e.retries;
-                    o.secs += e.secs;
+                    *out.signal.entry((ap.clone(), b.radio.clone(), *cat)).or_default() += e;
                 }
                 for (g, (sum, n)) in GENERATIONS.iter().zip(b.generations).filter(|(_, (_, n))| *n > 0) {
                     let o = out.generations.entry((ap.clone(), b.radio.clone(), g)).or_default();
@@ -664,10 +665,20 @@ impl Retries {
     }
 
     /// The TX retry rate as the share of all transmissions: retries / (retries +
-    /// attempts + dropped); none when nothing was sent.
-    pub fn pct(self) -> Option<f64> {
+    /// attempts + dropped); 0 when nothing was sent, as the official controller's rate
+    /// of nothing is. Only counters that are missing ([`Retries::of`]) have no rate.
+    pub fn pct(self) -> f64 {
         let all = self.retries + self.attempts + self.dropped;
-        (all > 0.0).then(|| 100.0 * self.retries / all)
+        if all > 0.0 { 100.0 * self.retries / all } else { 0.0 }
+    }
+}
+
+impl std::ops::AddAssign for SignalSums {
+    fn add_assign(&mut self, o: SignalSums) {
+        if let Some(r) = o.retries {
+            *self.retries.get_or_insert_default() += r;
+        }
+        self.secs += o.secs;
     }
 }
 
@@ -822,7 +833,7 @@ fn density_of(signals: &Signals, names: &[String], vaps: &Loaded, from: Ts) -> V
     for ((ap, band), &Reports { sum, n, weakest, reports: count, .. }) in signals {
         let traffic = bytes.get(&(ap, band)).copied().unwrap_or(0.0);
         let total = band_total.get(band).copied().unwrap_or(0.0);
-        let retry = retries.get(&(ap, band)).and_then(|r| r.pct());
+        let retry = retries.get(&(ap, band)).map(|r| r.pct());
         let group = json!({
             "band": band,
             "weakest_signal": (weakest / count.max(1) as f64).round(),
@@ -839,8 +850,8 @@ fn density_of(signals: &Signals, names: &[String], vaps: &Loaded, from: Ts) -> V
     out
 }
 
-/// GET /api/site/retries: each AP radio's TX retry rate over the window (a
-/// radio that sent nothing has none, and is left out).
+/// GET /api/site/retries: each AP radio's TX retry rate over the window (0 for a
+/// radio that sent nothing; one whose SSIDs had no attempt counters is left out).
 pub async fn retries(State(s): State<AppState>, Query(q): Query<RangeQuery>) -> Result<Json<Value>, ApiError> {
     let (from, _, _) = window(&q);
     // By AP and band.
@@ -854,8 +865,8 @@ pub async fn retries(State(s): State<AppState>, Query(q): Query<RangeQuery>) -> 
     let live = s.live.read().unwrap();
     let out: Vec<Value> = totals
         .iter()
-        .filter_map(|((ap, band), t)| {
-            Some(json!({ "name": ap_name(&live, ap), "mac": ap, "radio": band, "tx_retry_pct": t.pct()? }))
+        .map(|((ap, band), t)| {
+            json!({ "name": ap_name(&live, ap), "mac": ap, "radio": band, "tx_retry_pct": t.pct() })
         })
         .collect();
     Ok(Json(Value::Array(out)))
@@ -901,8 +912,7 @@ fn quality(w: &ClientWindow, ap: Option<&str>) -> Value {
             .map(|cat| {
                 let mut sum = SignalSums::default();
                 for (_, e) in w.signal.iter().filter(|((a, r, c), _)| mine(a) && on(r) && c == cat) {
-                    sum.retries += e.retries;
-                    sum.secs += e.secs;
+                    sum += *e;
                 }
                 sum
             })
@@ -910,7 +920,7 @@ fn quality(w: &ClientWindow, ap: Option<&str>) -> Value {
         let secs: f64 = per.iter().map(|e| e.secs).sum();
         if secs > 0.0 {
             for (cat, e) in SIGNAL_CATEGORIES.iter().zip(&per) {
-                signal.push(json!({ "radio": radio, "category": cat, "time_pct": tenth(100.0 * e.secs / secs), "tx_retry_pct": e.retries.pct().map(tenth) }));
+                signal.push(json!({ "radio": radio, "category": cat, "time_pct": tenth(100.0 * e.secs / secs), "tx_retry_pct": e.retries.map(|r| tenth(r.pct())) }));
             }
         }
         for g in GENERATIONS {
@@ -1164,7 +1174,7 @@ pub async fn wlans(State(s): State<AppState>, Query(q): Query<RangeQuery>) -> Re
                 let peak = cl.iter().copied().fold(0.0, f64::max);
                 (ts, cl, dn, up, peak)
             });
-            let retry = agg.and_then(|a| a.retry.pct());
+            let retry = agg.and_then(|a| a.retry).map(Retries::pct);
             json!({
                 "essid": essid,
                 "settings": wlan_settings(state.as_deref(), &essid),
@@ -1252,8 +1262,8 @@ struct WlanAgg {
     sig: Mean,
     /// bucket -> SSID (its place among the VAPs loaded) -> its share: bytes per second down and up
     series: BTreeMap<Ts, HashMap<usize, Bucket<2>>>,
-    /// Retries, attempts and drops over all its SSIDs.
-    retry: Retries,
+    /// Retries, attempts and drops over all its SSIDs; none without attempt counters.
+    retry: Option<Retries>,
 }
 
 /// The VAPs' history ([`VAP_COLS`], with [`SITE_VAP_EXTRA`]) summed up per network.
@@ -1282,7 +1292,7 @@ fn wlan_history(vaps: &Loaded, from: Ts, bucket: Ts) -> BTreeMap<String, WlanAgg
             e.rates[1] += d.rate(rx_bytes).unwrap_or(0.0);
             e.intervals += 1.0;
             if let Some(x) = Retries::of(&d, retry_at, Delta::inc) {
-                a.retry += x;
+                *a.retry.get_or_insert_default() += x;
             }
         }
         for (t, v) in samples.since(from) {
@@ -1360,7 +1370,7 @@ pub async fn radios(State(s): State<AppState>, Query(q): Query<RangeQuery>) -> R
 fn radio_vap_avgs(vaps: &Loaded, from: Ts) -> HashMap<String, HashMap<String, RadioAvg>> {
     let mut out: HashMap<String, HashMap<String, RadioAvg>> = HashMap::new();
     for ((ap, band), t) in retry_totals(vaps, cols_at(VAP_COLS, Retries::COLS), from) {
-        out.entry(ap.to_string()).or_default().entry(band.to_string()).or_default().retry_pct = t.pct();
+        out.entry(ap.to_string()).or_default().entry(band.to_string()).or_default().retry_pct = Some(t.pct());
     }
     let [tx, rx, signal] = cols_at(VAP_COLS, ["tx_bytes", "rx_bytes", "avg_client_signal"]);
     for (ex, samples) in vaps.values() {
@@ -1550,12 +1560,51 @@ mod tests {
         let t = retry_totals(&vaps, [0, 1, 2], 0)[&("ap", "na")];
         // 30+20 retries, 100+100 attempts, 10 dropped; the restart at t=20 adds nothing.
         assert_eq!(t, Retries { retries: 50.0, attempts: 200.0, dropped: 10.0 });
-        assert!((t.pct().unwrap() - 100.0 * 50.0 / 260.0).abs() < 1e-9);
-        assert_eq!(Retries::default().pct(), None, "nothing sent: no rate");
+        assert!((t.pct() - 100.0 * 50.0 / 260.0).abs() < 1e-9);
+        assert_eq!(Retries::default().pct(), 0.0, "nothing sent: 0, as the official's rate of nothing");
         // Older rows without attempt counters are left out rather than read as 100 %.
         let mut vaps: Loaded = BTreeMap::new();
         vaps.insert("bss".into(), (vec!["ap".into(), "na".into()], Samples::from_rows(vec![(0, vec![Some(1.0), None, None]), (10, vec![Some(9.0), None, None])])));
         assert!(retry_totals(&vaps, [0, 1, 2], 0).is_empty());
+    }
+
+    #[test]
+    fn a_retry_rate_of_nothing_sent_is_0_and_none_only_without_attempt_counters() {
+        let row = |t: Ts, retries: f64, attempts: Option<f64>| {
+            let mut v = vec![None; VAP_COLS.len()];
+            v[col(VAP_COLS, "tx_retries")] = Some(retries);
+            v[col(VAP_COLS, "wifi_tx_attempts")] = attempts;
+            v[col(VAP_COLS, "num_sta")] = Some(1.0);
+            (t, v)
+        };
+        // An SSID on a1 whose counters stand still, from 0 to 20; one on a2 of an older version, without attempt counters, from 60 to 80.
+        let mut vaps: Loaded = BTreeMap::new();
+        vaps.insert("idle".into(), (vec!["a1".into(), "na".into(), "Home".into()], Samples::from_rows(vec![row(0, 5.0, Some(50.0)), row(10, 5.0, Some(50.0)), row(20, 5.0, Some(50.0))])));
+        vaps.insert("old".into(), (vec!["a2".into(), "na".into(), "Guest".into()], Samples::from_rows(vec![row(60, 5.0, None), row(70, 6.0, None), row(80, 7.0, None)])));
+        let totals = retry_totals(&vaps, cols_at(VAP_COLS, Retries::COLS), 0);
+        assert_eq!((totals.len(), totals[&("a1", "na")].pct()), (1, 0.0));
+        // The chart: 0 in the bucket of the idle SSID, none in the other's.
+        assert_eq!(vap_activity(vaps.values(), 0, 60, false)["tx_retry_pct"], json!([0.0, null]));
+        // The networks and the radios.
+        let wlans = wlan_history(&vaps, 0, 60);
+        assert_eq!((wlans["Home"].retry.map(Retries::pct), wlans["Guest"].retry.map(Retries::pct)), (Some(0.0), None));
+        let radios = radio_vap_avgs(&vaps, 0);
+        assert_eq!((radios["a1"]["na"].retry_pct, radios["a2"]["na"].retry_pct), (Some(0.0), None));
+        // The clients' retries by signal: a client listed with counters that stood still is at 0, one without them has none.
+        let t = TestStore::new("client-quality-idle");
+        let c = t.db(Db::Metrics);
+        for ts in [1000, 1030] {
+            for (mac, signal, attempts) in [("idle", -65.0, Some(50.0)), ("old", -45.0, None)] {
+                c.execute(
+                    "INSERT INTO client_stats (mac, ts, ap_mac, radio, signal, tx_bytes, tx_retries, wifi_tx_attempts, wifi_tx_dropped) VALUES (?1, ?2, 'a1', 'na', ?3, 0, 5, ?4, 0)",
+                    rusqlite::params![mac, ts, signal, attempts],
+                )
+                .unwrap();
+            }
+        }
+        let v = quality(&client_window(&c, 0, 1000, 2000).unwrap(), None);
+        let rate = |cat: u8| v["signal"].as_array().unwrap().iter().find(|e| e["radio"] == "na" && e["category"] == cat).map(|e| e["tx_retry_pct"].clone());
+        assert_eq!((rate(70), rate(50)), (Some(json!(0.0)), Some(Value::Null)));
     }
 
     #[test]
@@ -1751,10 +1800,10 @@ mod tests {
         }
         let w = client_window(&c, 0, 1000, 2000).unwrap();
         let near = w.signal[&("a".to_string(), "na".to_string(), 50)];
-        assert_eq!(near, SignalSums { retries: Retries { retries: 20.0, attempts: 180.0, dropped: 0.0 }, secs: 60.0 });
-        assert_eq!(w.signal[&("a".to_string(), "ng".to_string(), 90)].retries.pct(), Some(30.0));
-        assert_eq!(w.signal[&("a".to_string(), "ng".to_string(), 80)].retries.pct(), Some(25.0));
-        assert_eq!(w.signal[&("b".to_string(), "na".to_string(), 50)], SignalSums { retries: Retries::default(), secs: 30.0 });
+        assert_eq!(near, SignalSums { retries: Some(Retries { retries: 20.0, attempts: 180.0, dropped: 0.0 }), secs: 60.0 });
+        assert_eq!(w.signal[&("a".to_string(), "ng".to_string(), 90)].retries.map(Retries::pct), Some(30.0));
+        assert_eq!(w.signal[&("a".to_string(), "ng".to_string(), 80)].retries.map(Retries::pct), Some(25.0));
+        assert_eq!(w.signal[&("b".to_string(), "na".to_string(), 50)], SignalSums { retries: None, secs: 30.0 });
         assert_eq!(w.signal.len(), 4);
         assert!(w.generations.keys().all(|(ap, ..)| !ap.is_empty()), "{:?}", w.generations.keys());
         let g = &w.generations[&("a".to_string(), "ng".to_string(), "WIFI_4")];
@@ -1809,7 +1858,7 @@ mod tests {
         assert_eq!(secs(0, 16_000, 17_000), Some(10.0));
         // Its retries and attempts are the whole step's (not a sixth), as the official's whole delta of an inform is in the window that has it.
         let r = client_window(&c, 0, 16_000, 17_000).unwrap().signal[&("a".to_string(), "na".to_string(), 50)].retries;
-        assert_eq!((r.retries, r.attempts, r.dropped), (10.0, 100.0, 0.0));
+        assert_eq!(r.map(|r| (r.retries, r.attempts, r.dropped)), Some((10.0, 100.0, 0.0)));
         // A multicast type no longer listed (the multicast totals went down) is no new association: every step counts.
         for (ts, tx, mcast) in [(21_000, 100.0, 50.0), (21_030, 200.0, 60.0), (21_060, 300.0, 5.0), (21_090, 400.0, 8.0)] {
             row("client_stats", "mcast", ts, tx);
@@ -1841,7 +1890,7 @@ mod tests {
             .unwrap();
         }
         let w = client_window(&c, 0, 1000, 2000).unwrap();
-        let at = |cat: u8| w.signal.get(&("a".to_string(), "na".to_string(), cat)).map(|e| (e.secs, e.retries.retries, e.retries.attempts));
+        let at = |cat: u8| w.signal.get(&("a".to_string(), "na".to_string(), cat)).map(|e| (e.secs, e.retries.map_or(0.0, |r| r.retries), e.retries.map_or(0.0, |r| r.attempts)));
         // The steps to the samples at 0 and +3 dBm, and the one to -45 dBm under its own.
         assert_eq!((at(40), at(50)), (Some((60.0, 20.0, 200.0)), Some((30.0, 10.0, 100.0))));
         // The density leaves them out.
