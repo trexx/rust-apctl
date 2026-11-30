@@ -390,9 +390,10 @@ pub(crate) fn client_rises(c: &Connection, tier: usize, from: Ts, to: Ts) -> any
 /// gap over that or a counter of the association that went down (a new one), so the AP the client went
 /// to is the one that began listing it last; one first read in the read's first `AWAY_SECS` (raw, the
 /// read begins twice `AWAY_SECS` before the look-behind) may have been under way when the read began,
-/// and began before any that began later in the read. Of two such, the newer is the one whose
-/// association's counters rose last while the other was listed and its own stood still, as those of
-/// an AP still listing a client gone do; with no difference, both count. (A roll-up's row is of one AP already.)
+/// and is older than one that began later in the read, unless its association's counters rose after
+/// the later one was first read while the later one's stood still (as those of an AP still listing a
+/// client gone do not): then both count. Of two under way, the newer is the one whose counters rose
+/// last so; with no difference, both count. (A roll-up's row is of one AP already.)
 pub(crate) fn client_window(c: &Connection, tier: usize, from: Ts, to: Ts) -> anyhow::Result<ClientWindow> {
     const N: usize = STEP_COLS.len();
     /// A sample's time and counters.
@@ -504,10 +505,17 @@ pub(crate) fn client_window(c: &Connection, tier: usize, from: Ts, to: Ts) -> an
             }
         }
         let (since, first, rose) = (on.since, on.first, on.rose);
+        // Whether counters that last rose at `r` rose after a listing first read at `first`, whose own last rose at `own`, and since it did.
+        let rose_over = |r: Option<Ts>, first: Ts, own: Option<Ts>| r.is_some_and(|r| r > first && own.is_none_or(|own| r > own));
         // An AP that lists the client in an older association than another AP still listing it is not where the client is. Of two
         // listings under way at the read's start, the newer is the one whose association's counters rose last, while the other was
-        // listed and its own stood still (as an AP's that still lists a client gone do); without a difference, both count.
-        let newer = |o: &On| o.since > since || tier == 0 && since == Ts::MIN && o.since == Ts::MIN && o.rose.is_some_and(|r| r > first && rose.is_none_or(|own| r > own));
+        // listed and its own stood still (as an AP's that still lists a client gone do); without a difference, both count. One that
+        // began inside the read is newer than one under way, unless the one under way rose so over it: then both count.
+        let newer = |o: &On| match (tier, since, o.since) {
+            (0, Ts::MIN, Ts::MIN) => rose_over(o.rose, first, rose),
+            (0, Ts::MIN, _) => !rose_over(rose, o.first, o.rose),
+            _ => o.since > since,
+        };
         let newest = !cl.on.iter().any(|o| newer(o) && o.last.is_some_and(|(t, _)| ts - t <= store::AWAY_SECS));
         let on = &mut cl.on[i];
         if ts >= from
@@ -1883,6 +1891,36 @@ mod tests {
         assert_eq!(w.signal.keys().collect::<Vec<_>>(), [&("a2".to_string(), "na".to_string(), 50)]);
         assert_eq!(w.signal.values().next().map(|e| e.secs), Some(10.0 + 5.0 + 2.0 * 16.0 * 30.0));
         assert_eq!(w.generations.iter().map(|(k, g)| (k.0.as_str(), g.n)).collect::<Vec<_>>(), [("a2", 34)]);
+    }
+
+    #[test]
+    fn a_listing_that_began_inside_the_read_is_not_newer_than_one_under_way_whose_counters_rose_over_it() {
+        let t = TestStore::new("client-quality-brief");
+        let c = t.db(Db::Metrics);
+        let row = |ts: Ts, ap: &str, signal: f64, tx: f64| {
+            c.execute(
+                "INSERT INTO client_stats (mac, ts, ap_mac, radio, signal, satisfaction, wifi_gen, tx_bytes, tx_retries, wifi_tx_attempts) VALUES ('c', ?1, ?2, 'na', ?3, 80, 'ax', ?4, ?4 / 10, ?4)",
+                rusqlite::params![ts, ap, signal, tx],
+            )
+            .unwrap();
+        };
+        let (from, to) = (10_000, 10_500);
+        // On `a1` at -65 dBm since long before the read, every 30 s, sending all along; `a2` lists it at -45 dBm for 90 s
+        // across the window's start, past the read's first `AWAY_SECS`, its counters standing still.
+        assert!(from - 60 > from - look_behind(0) - store::AWAY_SECS);
+        for k in 0..84 {
+            row(8005 + 30 * k, "a1", -65.0, 100.0 * (k + 1) as f64);
+        }
+        for k in 0..4 {
+            row(from - 60 + 30 * k, "a2", -45.0, 500.0);
+        }
+        let w = client_window(&c, 0, from, to).unwrap();
+        let at = |ap: &str, cat: u8| w.signal.get(&(ap.to_string(), "na".to_string(), cat)).map(|e| e.secs);
+        let samples = |ap: &str| w.generations.get(&(ap.to_string(), "na".to_string(), "WIFI_6")).map(|g| g.n);
+        // `a1`'s 17 samples in the window all count: its first step from the window's start (15 s), then 16 of 30 s. Its counters
+        // rose while `a2` listed the client and `a2`'s stood still, so `a2`'s listing is not the newer one; `a2`'s 2 samples count too.
+        assert_eq!((at("a1", 70), samples("a1")), (Some(15.0 + 16.0 * 30.0), Some(17)));
+        assert_eq!(samples("a2"), Some(2));
     }
 
     #[test]
