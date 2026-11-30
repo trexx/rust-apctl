@@ -345,9 +345,13 @@ const STEP_COLS: [&str; 9] = ["tx_bytes", "rx_bytes", "mcast_tx_pkts", "mcast_rx
 /// multicast types the AP lists for the client, which go down when it stops listing one.
 const ASSOCIATION_COLS: [&str; 7] = ["tx_bytes", "rx_bytes", "tx_packets", "rx_packets", "tx_retries", "wifi_tx_attempts", "wifi_tx_dropped"];
 
-/// Every client's samples of a tier in a window, in time order (the `ts` index's own).
+/// Every client's samples of a tier in a window, in time order and at one time by client: the
+/// `ts` index's own order, as it holds the table's key (`mac`, `ts`) after `ts`. A client has one
+/// row a second, of one AP (the writer's row of a second AP at the same second replaces the
+/// first's), and [`client_window`] walks each client's rows on its own, so rows at one time come in
+/// a fixed order that changes nothing.
 fn client_rises_sql(suffix: &str) -> String {
-    format!("SELECT mac, ts, ap_mac, radio, signal, satisfaction, wifi_gen, {} FROM client_stats{suffix} WHERE ts >= ?1 AND ts <= ?2 ORDER BY ts", STEP_COLS.join(", "))
+    format!("SELECT mac, ts, ap_mac, radio, signal, satisfaction, wifi_gen, {} FROM client_stats{suffix} WHERE ts >= ?1 AND ts <= ?2 ORDER BY ts, mac", STEP_COLS.join(", "))
 }
 
 /// What each client's counters rose by from `from` to `to`, per AP ([`client_window`]).
@@ -377,7 +381,9 @@ pub(crate) fn client_rises(c: &Connection, tier: usize, from: Ts, to: Ts) -> any
 /// adds a client's up per inform: each step's TX retries, attempts and drops (those with
 /// attempt counters at both ends) and its seconds go to the AP, band and signal category
 /// ([`signal_category`]) of its later sample. Its seconds are those since `from`, and rolled up
-/// at most the tier's step (a row says the client was there in its bucket); raw, a step over
+/// at most the tier's step (a row says the client was there in its bucket); its retries, attempts
+/// and drops are the whole step's, the first step's too, as the official adds an inform's whole
+/// delta to the stats of the interval the inform is in and reads a window's whole intervals. Raw, a step over
 /// [`CLIENT_STATS_KEPT`], or one across a counter of the association that went down (a new one:
 /// [`ASSOCIATION_COLS`]), adds nothing, so a client away is not counted for its time away. And each sample in the window with a
 /// satisfaction and a Wi-Fi generation ([`generation`]) is one of its AP, band and generation's:
@@ -390,9 +396,10 @@ pub(crate) fn client_rises(c: &Connection, tier: usize, from: Ts, to: Ts) -> any
 /// gap over that or a counter of the association that went down (a new one), so the AP the client went
 /// to is the one that began listing it last; one first read in the read's first `AWAY_SECS` (raw, the
 /// read begins twice `AWAY_SECS` before the look-behind) may have been under way when the read began,
-/// and began before any that began later in the read. Of two such, the newer is the one whose
-/// association's counters rose last while the other was listed and its own stood still, as those of
-/// an AP still listing a client gone do; with no difference, both count. (A roll-up's row is of one AP already.)
+/// and is older than one that began later in the read, unless its association's counters rose after
+/// the later one was first read while the later one's stood still (as those of an AP still listing a
+/// client gone do not): then both count. Of two under way, the newer is the one whose counters rose
+/// last so; with no difference, both count. (A roll-up's row is of one AP already.)
 pub(crate) fn client_window(c: &Connection, tier: usize, from: Ts, to: Ts) -> anyhow::Result<ClientWindow> {
     const N: usize = STEP_COLS.len();
     /// A sample's time and counters.
@@ -504,10 +511,17 @@ pub(crate) fn client_window(c: &Connection, tier: usize, from: Ts, to: Ts) -> an
             }
         }
         let (since, first, rose) = (on.since, on.first, on.rose);
+        // Whether counters that last rose at `r` rose after a listing first read at `first`, whose own last rose at `own`, and since it did.
+        let rose_over = |r: Option<Ts>, first: Ts, own: Option<Ts>| r.is_some_and(|r| r > first && own.is_none_or(|own| r > own));
         // An AP that lists the client in an older association than another AP still listing it is not where the client is. Of two
         // listings under way at the read's start, the newer is the one whose association's counters rose last, while the other was
-        // listed and its own stood still (as an AP's that still lists a client gone do); without a difference, both count.
-        let newer = |o: &On| o.since > since || tier == 0 && since == Ts::MIN && o.since == Ts::MIN && o.rose.is_some_and(|r| r > first && rose.is_none_or(|own| r > own));
+        // listed and its own stood still (as an AP's that still lists a client gone do); without a difference, both count. One that
+        // began inside the read is newer than one under way, unless the one under way rose so over it: then both count.
+        let newer = |o: &On| match (tier, since, o.since) {
+            (0, Ts::MIN, Ts::MIN) => rose_over(o.rose, first, rose),
+            (0, Ts::MIN, _) => !rose_over(rose, o.first, o.rose),
+            _ => o.since > since,
+        };
         let newest = !cl.on.iter().any(|o| newer(o) && o.last.is_some_and(|(t, _)| ts - t <= store::AWAY_SECS));
         let on = &mut cl.on[i];
         if ts >= from
@@ -548,6 +562,7 @@ pub(crate) fn client_window(c: &Connection, tier: usize, from: Ts, to: Ts) -> an
                     let e = &mut on.band(radio).signal[SIGNAL_CATEGORIES.iter().position(|c| *c == signal_category(signal)).expect("a category")];
                     // From the window's start on, and rolled up no more than the row's bucket: the client was there in it, not since its row before.
                     e.secs += (ts - pt.max(from)).min(if tier == 0 { Ts::MAX } else { TIERS[tier].step }) as f64;
+                    // The whole step's, as the official's whole delta of an inform is in the window that has the inform.
                     if let (Some(retries), Some(attempts)) = (step[4], step[5]) {
                         e.retries += Retries { retries, attempts, dropped: step[6].unwrap_or(0.0) };
                     }
@@ -1632,6 +1647,23 @@ mod tests {
     }
 
     #[test]
+    fn a_clients_samples_at_one_time_are_one_row_of_one_ap_and_the_clients_come_in_order() {
+        let t = TestStore::new("client-rises-same-ts");
+        let c = t.db(Db::Metrics);
+        for suffix in ["", "_5m", "_1h"] {
+            let table = format!("client_stats{suffix}");
+            let insert = |or: &str, mac: &str, ap: &str| c.execute(&format!("INSERT {or} INTO {table} (mac, ts, ap_mac) VALUES (?1, 1000, ?2)"), [mac, ap]);
+            // Two APs listing one client in the same second: one row, the later one's (as the writer replaces it).
+            insert("", "c", "a1").unwrap();
+            assert!(insert("", "c", "a2").is_err(), "{table}");
+            insert("OR REPLACE", "c", "a2").unwrap();
+            insert("", "b", "a1").unwrap();
+            let rows: Vec<(String, String)> = c.prepare(&client_rises_sql(suffix)).unwrap().query_map([0, 2000], |r| Ok((r.get(0)?, r.get(2)?))).unwrap().map(Result::unwrap).collect();
+            assert_eq!(rows, [("b".to_string(), "a1".to_string()), ("c".to_string(), "a2".to_string())], "{table}");
+        }
+    }
+
+    #[test]
     fn a_clients_step_counts_for_the_ap_of_its_later_sample() {
         let t = TestStore::new("client-rises");
         let c = t.db(Db::Metrics);
@@ -1773,6 +1805,9 @@ mod tests {
             row("client_stats", "early", ts, tx);
         }
         assert_eq!(secs(0, 16_000, 17_000), Some(10.0));
+        // Its retries and attempts are the whole step's (not a sixth), as the official's whole delta of an inform is in the window that has it.
+        let r = client_window(&c, 0, 16_000, 17_000).unwrap().signal[&("a".to_string(), "na".to_string(), 50)].retries;
+        assert_eq!((r.retries, r.attempts, r.dropped), (10.0, 100.0, 0.0));
         // A multicast type no longer listed (the multicast totals went down) is no new association: every step counts.
         for (ts, tx, mcast) in [(21_000, 100.0, 50.0), (21_030, 200.0, 60.0), (21_060, 300.0, 5.0), (21_090, 400.0, 8.0)] {
             row("client_stats", "mcast", ts, tx);
@@ -1883,6 +1918,36 @@ mod tests {
         assert_eq!(w.signal.keys().collect::<Vec<_>>(), [&("a2".to_string(), "na".to_string(), 50)]);
         assert_eq!(w.signal.values().next().map(|e| e.secs), Some(10.0 + 5.0 + 2.0 * 16.0 * 30.0));
         assert_eq!(w.generations.iter().map(|(k, g)| (k.0.as_str(), g.n)).collect::<Vec<_>>(), [("a2", 34)]);
+    }
+
+    #[test]
+    fn a_listing_that_began_inside_the_read_is_not_newer_than_one_under_way_whose_counters_rose_over_it() {
+        let t = TestStore::new("client-quality-brief");
+        let c = t.db(Db::Metrics);
+        let row = |ts: Ts, ap: &str, signal: f64, tx: f64| {
+            c.execute(
+                "INSERT INTO client_stats (mac, ts, ap_mac, radio, signal, satisfaction, wifi_gen, tx_bytes, tx_retries, wifi_tx_attempts) VALUES ('c', ?1, ?2, 'na', ?3, 80, 'ax', ?4, ?4 / 10, ?4)",
+                rusqlite::params![ts, ap, signal, tx],
+            )
+            .unwrap();
+        };
+        let (from, to) = (10_000, 10_500);
+        // On `a1` at -65 dBm since long before the read, every 30 s, sending all along; `a2` lists it at -45 dBm for 90 s
+        // across the window's start, past the read's first `AWAY_SECS`, its counters standing still.
+        assert!(from - 60 > from - look_behind(0) - store::AWAY_SECS);
+        for k in 0..84 {
+            row(8005 + 30 * k, "a1", -65.0, 100.0 * (k + 1) as f64);
+        }
+        for k in 0..4 {
+            row(from - 60 + 30 * k, "a2", -45.0, 500.0);
+        }
+        let w = client_window(&c, 0, from, to).unwrap();
+        let at = |ap: &str, cat: u8| w.signal.get(&(ap.to_string(), "na".to_string(), cat)).map(|e| e.secs);
+        let samples = |ap: &str| w.generations.get(&(ap.to_string(), "na".to_string(), "WIFI_6")).map(|g| g.n);
+        // `a1`'s 17 samples in the window all count: its first step from the window's start (15 s), then 16 of 30 s. Its counters
+        // rose while `a2` listed the client and `a2`'s stood still, so `a2`'s listing is not the newer one; `a2`'s 2 samples count too.
+        assert_eq!((at("a1", 70), samples("a1")), (Some(15.0 + 16.0 * 30.0), Some(17)));
+        assert_eq!(samples("a2"), Some(2));
     }
 
     #[test]

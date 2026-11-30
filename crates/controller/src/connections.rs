@@ -554,10 +554,32 @@ pub const LISTED_WITHIN: Ts = 300;
 /// controller waits for its reports to confirm a move it saw in the listings.
 pub const SAME_ROAM: Ts = 15;
 
-/// The live view's client events a roam is read from ([`listed_roams`]), with their ids: from
-/// `?1` to `?2`, of one client (`?3`) with [`CLIENT_LISTINGS`].
-const LISTINGS: &str = "SELECT ts, kind, device_mac, client_mac, data, id FROM events WHERE kind IN ('client_roamed', 'client_connected', 'client_disconnected') AND ts >= ?1 AND ts <= ?2";
-const CLIENT_LISTINGS: &str = "AND client_mac = ?3";
+/// The live view's client events a roam is read from ([`listed_roams`]): every connect, and a
+/// disconnect or roam of a listing of this run (one that says when its association began,
+/// `joined`; a roam also when the old one did, `from.joined`). The others make no roam and end
+/// none: a client's roam or disconnect comes while it is listed, after a connect or roam of it,
+/// which already ended what a disconnect before it began (the ping-pong of two APs listing a
+/// client without its uptime is such roams). Read through the `kind` (or `client`) index, each
+/// event's data looked at in SQL.
+const LISTED: &str = "kind IN ('client_roamed', 'client_connected', 'client_disconnected') \
+    AND (kind = 'client_connected' OR json_extract(data, '$.joined') IS NOT NULL AND (kind = 'client_disconnected' OR json_extract(data, '$.from.joined') IS NOT NULL))";
+
+/// The events of [`LISTED`] from `?1` to `?2` with their ids, client by client, oldest first; of
+/// one client (`?3`) with [`CLIENT_LISTINGS`].
+fn listings_sql(client: bool) -> String {
+    format!("SELECT ts, kind, device_mac, client_mac, data, id FROM events WHERE {LISTED} AND ts >= ?1 AND ts <= ?2{} ORDER BY client_mac, ts, id", if client { CLIENT_LISTINGS } else { "" })
+}
+const CLIENT_LISTINGS: &str = " AND client_mac = ?3";
+
+/// Each client's last event of [`LISTED`] (with its id) from its own time to `?2`, as
+/// [`listings_sql`] reads them: `?1` is a JSON list of `[client, time]`. A client without
+/// one is left out.
+fn last_listings_sql() -> String {
+    format!(
+        "SELECT e.ts, e.kind, e.device_mac, e.client_mac, e.data, e.id FROM json_each(?1) AS p JOIN events AS e ON e.id = \
+         (SELECT id FROM events WHERE {LISTED} AND client_mac = p.value ->> 0 AND ts >= p.value ->> 1 AND ts <= ?2 ORDER BY ts DESC, id DESC LIMIT 1)"
+    )
+}
 
 /// The roams the APs' client listings show from `from` to `to` (optionally one client's),
 /// oldest first (at one time, in the order of their events): a `client_roamed` to another AP from a listing of this run (one whose
@@ -571,12 +593,12 @@ const CLIENT_LISTINGS: &str = "AND client_mac = ?3";
 /// of the view restored at the start. Each is a success, as the official controller records it, with the band and
 /// signal of either listing; its join is when the new association began. A connect whose AP
 /// listed it late (its association began less than [`LISTED_WITHIN`] after the read's start) is
-/// read with the client's last event before the read, the disconnect it may follow. Only events that
-/// carry that time (`joined`, written by versions after 0.19.0) are read: older ones may hold
-/// the ping-pong of two APs listing one client that 0.18 took for roams.
+/// read with the client's last event before the read, the disconnect it may follow (those of all
+/// such clients in one statement). Only events that carry that time (`joined`, written by versions
+/// after 0.19.0) make a roam or end one ([`LISTED`]): older ones may hold the ping-pong of two APs
+/// listing one client that 0.18 took for roams.
 pub fn listed_roams(c: &rusqlite::Connection, from: Ts, to: Ts, client: Option<&str>) -> rusqlite::Result<Vec<Roam>> {
-    let sql = if client.is_some() { format!("{LISTINGS} {CLIENT_LISTINGS} ORDER BY client_mac, ts, id") } else { format!("{LISTINGS} ORDER BY client_mac, ts, id") };
-    let mut stmt = c.prepare_cached(&sql)?;
+    let mut stmt = c.prepare_cached(&listings_sql(client.is_some()))?;
     let since = from - LISTED_WITHIN - crate::engine::CLIENT_GRACE_SECS - crate::active::MAX_INFORM_INTERVAL;
     /// An event's time, kind, AP, client, data and id.
     type Listing = (Ts, String, Option<String>, Option<String>, Value, i64);
@@ -588,14 +610,33 @@ pub fn listed_roams(c: &rusqlite::Connection, from: Ts, to: Ts, client: Option<&
         Some(m) => stmt.query_map(rusqlite::params![since, to, m], read)?.collect::<rusqlite::Result<_>>()?,
         None => stmt.query_map(rusqlite::params![since, to], read)?.collect::<rusqlite::Result<_>>()?,
     };
+    // The clients whose first event in the read is a connect of an association that began less than `LISTED_WITHIN` after the
+    // read's start (as when its AP listed it late), from when it may have been let go: the disconnect before it may be before the
+    // read, so their last events before it are read, in one statement.
+    let late: Vec<(&str, Ts)> = rows
+        .chunk_by(|a, b| a.3 == b.3)
+        .filter_map(|rows| match &rows[0] {
+            (_, kind, Some(_), Some(client), d, _) if kind == "client_connected" => d["joined"].as_i64().filter(|j| j - LISTED_WITHIN < since).map(|j| (client.as_str(), j - LISTED_WITHIN)),
+            _ => None,
+        })
+        .collect();
+    let mut before: HashMap<String, Listing> = HashMap::new();
+    if !late.is_empty() {
+        let mut stmt = c.prepare_cached(&last_listings_sql())?;
+        let late = serde_json::to_string(&late).expect("a list of pairs");
+        for l in stmt.query_map(rusqlite::params![late, since - 1], read)? {
+            let l = l?;
+            if let Some(client) = l.3.clone() {
+                before.insert(client, l);
+            }
+        }
+    }
     let same_network = |a: &Value, b: &Value| a.as_str().is_none() || b.as_str().is_none() || a == b;
     /// Where a disconnect on `ap` says the client was last listed before it was let go (of a listing of this run): AP, band, signal, network, and when.
     type Left<'a> = (&'a str, &'a Value, &'a Value, &'a Value, Ts);
     fn left_at<'a>(ap: &'a str, d: &'a Value) -> Option<Left<'a>> {
         d["last_seen"].as_i64().filter(|_| d["joined"].is_i64()).map(|seen| (ap, &d["radio"], &d["last_signal"], &d["essid"], seen))
     }
-    // The statement for a client's last event before the read: from `?1` to `?2` (the second before the read).
-    let mut earlier = None;
     // Each roam with the id of the event it was read from, read client by client.
     let mut out: Vec<(i64, Roam)> = Vec::new();
     for rows in rows.chunk_by(|a, b| a.3 == b.3) {
@@ -631,16 +672,10 @@ pub fn listed_roams(c: &rusqlite::Connection, from: Ts, to: Ts, client: Option<&
                 }
                 _ => {
                     // The client's first event in the read, of an association that began less than `LISTED_WITHIN` after the read's
-                    // start (as when its AP listed it late): the disconnect before it may be before the read, so its last event is looked up.
-                    let before: Option<Listing>;
+                    // start (`late`): the disconnect before it may be its last event before the read.
                     let left = match (left.take(), joined) {
                         (None, Some(joined)) if i == 0 && joined - LISTED_WITHIN < since => {
-                            let stmt = match &mut earlier {
-                                Some(stmt) => stmt,
-                                None => earlier.insert(c.prepare_cached(&format!("{LISTINGS} {CLIENT_LISTINGS} ORDER BY ts DESC, id DESC LIMIT 1"))?),
-                            };
-                            before = rusqlite::OptionalExtension::optional(stmt.query_row(rusqlite::params![joined - LISTED_WITHIN, since - 1, client], read))?;
-                            before.as_ref().filter(|b| b.1 == "client_disconnected").and_then(|(_, _, ap, _, d, _)| left_at(ap.as_deref()?, d))
+                            before.get(client).filter(|b| b.1 == "client_disconnected").and_then(|(_, _, ap, _, d, _)| left_at(ap.as_deref()?, d))
                         }
                         (left, _) => left,
                     };
@@ -1464,9 +1499,70 @@ mod tests {
             let r = t.store.read(Db::Config, |c| Ok(listed_roams(c, from, 41_000, Some(me))?)).unwrap();
             assert_eq!(r.iter().map(|r| (r.ts, r.join_ts, r.from.ap.as_str(), r.to.ap.as_str())).collect::<Vec<_>>(), [(40_900, 40_010, a1, a2)], "from {from}");
         }
-        // The client's last event before the read is looked up through its index.
-        let plan: Vec<String> = c.prepare(&format!("EXPLAIN QUERY PLAN {LISTINGS} {CLIENT_LISTINGS} ORDER BY ts DESC, id DESC LIMIT 1")).unwrap().query_map(rusqlite::params![0, 1, me], |r| r.get(3)).unwrap().map(Result::unwrap).collect();
-        assert!(plan[0].contains("USING INDEX events_client (client_mac=? AND ts>? AND ts<?)"), "{plan:?}");
+    }
+
+    #[test]
+    fn the_listings_are_read_only_where_they_can_make_a_roam_and_the_late_ones_looked_behind_in_one_statement() {
+        let t = TestStore::new("listed-roams-read");
+        let mut c = t.db(Db::Config);
+        let (a1, a2) = ("02:00:00:00:00:a1", "02:00:00:00:00:a2");
+        let tx = c.transaction().unwrap();
+        let event = |ts: Ts, kind: &str, ap: &str, client: &str, data: Value| {
+            tx.execute("INSERT INTO events (ts, kind, device_mac, client_mac, data) VALUES (?1, ?2, ?3, ?4, ?5)", rusqlite::params![ts, kind, ap, client, data.to_string()]).unwrap();
+        };
+        let (from, to) = (100_000, 200_000);
+        let since = from - LISTED_WITHIN - crate::engine::CLIENT_GRACE_SECS - crate::active::MAX_INFORM_INTERVAL;
+        let connected = |joined: Ts| json!({ "essid": "Home", "radio": "na", "channel": 44, "signal": -60, "new": false, "joined": joined });
+        let left = |seen: Ts, joined: Option<Ts>| json!({ "reason": "not_seen", "last_seen": seen, "last_signal": -80, "essid": "Home", "radio": "na", "joined": joined });
+        // `pp`: two APs listing it without its uptime for the whole window, taking turns (as 0.18 wrote, and later versions
+        // without uptimes): 20 000 roams without `joined`, none of them read.
+        event(from, "client_connected", a1, "pp", json!({ "essid": "Home", "joined": null }));
+        for k in 0..20_000 {
+            let (f, t) = if k % 2 == 0 { (a1, a2) } else { (a2, a1) };
+            event(from + 1 + k * 5, "client_roamed", t, "pp", json!({ "from": { "ap": f, "essid": "Home", "last_seen": from + k * 5 }, "to": { "ap": t, "essid": "Home" } }));
+        }
+        // `me`: let go by a1 in the window, and listed by a2 120 s later: a roam, as is one the listings show.
+        event(from + 1000, "client_connected", a1, "me", connected(from + 990));
+        event(from + 2000, "client_disconnected", a1, "me", left(from + 1940, Some(from + 990)));
+        event(from + 2060, "client_connected", a2, "me", connected(from + 2060));
+        event(from + 3000, "client_roamed", a1, "me", json!({ "from": { "ap": a2, "radio": "na", "signal": -70, "essid": "Home", "last_seen": from + 2995, "joined": from + 2060 }, "to": { "ap": a1, "radio": "na", "signal": -60, "essid": "Home", "channel": 44 }, "joined": from + 2998 }));
+        // Three clients let go before the read, and listed late by another AP in an association that began soon after the read's start.
+        let late = ["02:00:00:00:10:00", "02:00:00:00:10:01", "02:00:00:00:10:02"];
+        for (k, m) in late.iter().enumerate() {
+            let seen = since - 100 - k as Ts;
+            event(seen + crate::engine::CLIENT_GRACE_SECS, "client_disconnected", a1, m, left(seen, Some(seen - 3600)));
+            event(from + 500, "client_connected", a2, m, connected(seen + 100));
+        }
+        tx.commit().unwrap();
+        let rows = c.prepare(&listings_sql(false)).unwrap().query_map([since, to], |_| Ok(())).unwrap().count();
+        // `pp`'s connect, `me`'s four events and the late connects (their disconnects are before the read).
+        assert_eq!(rows, 1 + 4 + late.len(), "only the events that can make a roam or end one");
+        // The statements a read runs: the range read, and one for the late connects' last events before the read.
+        let run = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let traced = run.clone();
+        let trace = move |e: rusqlite::trace::TraceEvent| {
+            if let rusqlite::trace::TraceEvent::Stmt(_, sql) = e {
+                traced.lock().unwrap().push(sql.to_string());
+            }
+        };
+        c.trace_v2(rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT, Some(trace)).unwrap();
+        let r = listed_roams(&c, from, to, None).unwrap();
+        let run = run.lock().unwrap().clone();
+        assert_eq!(run.len(), 2, "{run:?}");
+        c.trace_v2(rusqlite::trace::TraceEventCodes::empty(), None::<fn(rusqlite::trace::TraceEvent)>).unwrap();
+        let seen: Vec<_> = r.iter().map(|r| (r.ts, r.client.as_str(), r.from.ap.as_str(), r.to.ap.as_str())).collect();
+        let mut want = vec![(from + 2060, "me", a1, a2), (from + 3000, "me", a2, a1)];
+        want.splice(0..0, late.iter().map(|m| (from + 500, *m, a1, a2)));
+        assert_eq!(seen, want);
+        assert_eq!(listed_roams(&c, from, to, Some(late[1])).unwrap().len(), 1);
+        // Through the `kind` index site-wide (sorting only what it keeps), the client's for one, and the client's for each late one.
+        let plan = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> Vec<String> {
+            c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap().query_map(params, |r| r.get(3)).unwrap().map(Result::unwrap).collect()
+        };
+        assert_eq!(plan(&listings_sql(false), &[&0, &1]), ["SEARCH events USING INDEX events_kind (kind=? AND ts>? AND ts<?)", "USE TEMP B-TREE FOR ORDER BY"]);
+        assert_eq!(plan(&listings_sql(true), &[&0, &1, &"x"]), ["SEARCH events USING INDEX events_client (client_mac=? AND ts>? AND ts<?)"]);
+        let last = plan(&last_listings_sql(), &[&"[]", &1]);
+        assert_eq!(last.last().map(String::as_str), Some("SEARCH events USING INDEX events_client (client_mac=? AND ts>? AND ts<?)"), "{last:?}");
     }
 
     #[test]
