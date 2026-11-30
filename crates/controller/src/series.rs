@@ -385,6 +385,16 @@ impl Memo {
         self.lock().iter().filter(|(k, _)| k.view == view).map(|(_, (_, ttl, _))| *ttl).collect()
     }
 
+    /// Makes each read of `view` kept (and its slot) `by` older, as if it had been made that much earlier.
+    #[cfg(test)]
+    pub(crate) fn age(&self, view: &str, by: std::time::Duration) {
+        let back = |t: std::time::Instant| t.checked_sub(by).unwrap();
+        for (_, (made, _, slot)) in self.lock().iter_mut().filter(|(k, _)| k.view == view) {
+            *made = back(*made);
+            *slot = Slot::new(tokio::sync::OnceCell::new_with(slot.get().map(|(at, v)| (back(*at), v.clone()))));
+        }
+    }
+
     /// Sweeps the memo every minute, so what the views read is let go of when the
     /// last tab closes too, not at the next query.
     pub fn spawn_sweep(s: AppState) {
@@ -413,7 +423,11 @@ pub(crate) async fn memo_read<T: Send + Sync + 'static>(
 
 /// [`memo_read`] for a view that reads its series in chart buckets of `bucket` seconds: kept
 /// by the bucket too, as [`chart_bucket`] goes by the APs' intervals now, so that a read made
-/// at another width is not handed out beside series bucketed at this one.
+/// at another width is not handed out beside series bucketed at this one. A read is reused
+/// while it is younger than both the life it was kept with and the caller's (`tier`'s): a
+/// query's life may change as its window ages (`/api/connections` and `/api/roaming` keep a
+/// window that has not settled for the raw tier's), and a read kept for a short life is not
+/// handed out under a longer one.
 pub(crate) async fn memo_read_in<T: Send + Sync + 'static>(
     s: &AppState,
     db: Db,
@@ -430,7 +444,7 @@ pub(crate) async fn memo_read_in<T: Send + Sync + 'static>(
     let slot = {
         let mut m = s.memo.lock();
         match m.get(&key) {
-            Some((_, _, slot)) if slot.get().is_none_or(|(at, _)| at.elapsed() < ttl) => slot.clone(),
+            Some((_, life, slot)) if slot.get().is_none_or(|(at, _)| at.elapsed() < ttl.min(*life)) => slot.clone(),
             _ => {
                 m.remove(&key);
                 Memo::sweep(&mut m);
@@ -468,6 +482,29 @@ mod tests {
         assert_eq!((client_name(&live, Some(a)), client_name(&live, Some(b)), client_name(&live, None)), (Some("phone"), None, None));
         live.aliases.insert(b, crate::engine::Alias { alias: Some("Tablet".into()), note: None });
         assert_eq!(client_name(&live, Some(b)), Some("Tablet"));
+    }
+
+    #[tokio::test]
+    async fn a_read_kept_for_a_short_life_is_not_reused_under_a_longer_one() {
+        let (s, _engine, _dir) = crate::api::tests::state();
+        static READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let q = RangeQuery { range: Some(600), ..Default::default() };
+        // Which read a query on `tier`'s life is handed.
+        let (s, q) = (&s, &q);
+        let read = move |tier| async move { *memo_read(s, Db::Config, "aged", q, tier, |_| Ok(READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed))).await.ok().unwrap() };
+        let secs = std::time::Duration::from_secs;
+        let (raw, five) = (secs(TIERS[0].memo_secs), secs(TIERS[1].memo_secs));
+        // Read on the raw tier's life (a window that has not settled), and asked again on the 5-minute tier's once it has:
+        // reused while younger than the raw tier's life, then read again, and kept for the longer life.
+        assert_eq!(read(0).await, 0);
+        s.memo.age("aged", raw - secs(5));
+        assert_eq!(read(1).await, 0);
+        s.memo.age("aged", secs(10));
+        assert_eq!(read(1).await, 1);
+        assert_eq!(s.memo.lives("aged"), [five]);
+        // Kept for the longer life, it is not handed out past a shorter one asked for.
+        s.memo.age("aged", raw + secs(5));
+        assert_eq!((read(0).await, s.memo.lives("aged")), (2, vec![raw]));
     }
 
     #[test]
