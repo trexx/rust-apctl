@@ -873,9 +873,9 @@ export interface RoamEnd {
 }
 
 export interface Roam {
-  /** The later of the leave and the join; of a roam the client listings show, the join. */
+  /** The later of the leave and the join; of a roam the client listings show, the join, or 150 s before the listing where an AP listed it later than that (apctl stopped in between). Always inside the window asked for. */
   ts: number;
-  /** The join's own report time: the client's association or attempt on `to.ap` that the server paired with the leave (of a roam the client listings show, when its association began). */
+  /** The join's own report time: the client's association or attempt on `to.ap` that the server paired with the leave (of a roam the client listings show, when its association began, which may be before the window). */
   join_ts: number;
   client: Mac;
   from: Pick<RoamEnd, "ap" | "radio" | "rssi">;
