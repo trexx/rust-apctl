@@ -873,9 +873,9 @@ export interface RoamEnd {
 }
 
 export interface Roam {
-  /** The later of the leave and the join. */
+  /** The later of the leave and the join; of a roam the client listings show, the join. */
   ts: number;
-  /** The join's own report time: the client's association or attempt on `to.ap` that the server paired with the leave. */
+  /** The join's own report time: the client's association or attempt on `to.ap` that the server paired with the leave (of a roam the client listings show, when its association began). */
   join_ts: number;
   client: Mac;
   from: Pick<RoamEnd, "ap" | "radio" | "rssi">;

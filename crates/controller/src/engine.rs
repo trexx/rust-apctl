@@ -2916,7 +2916,7 @@ mod tests {
             assert_eq!((gone.len(), &gone[0]["reason"], &gone[0]["joined"]), (1, &json!("not_seen"), &if restart { Value::Null } else { json!(900) }), "{gone:?}");
             let roams = h.store.read(Db::Config, |c| Ok(crate::connections::listed_roams(c, 0, 1200, None)?)).unwrap();
             let seen: Vec<_> = roams.iter().map(|r| (r.ts, r.join_ts, r.from.ap.as_str(), r.to.ap.as_str())).collect();
-            assert_eq!(seen, if restart { vec![] } else { vec![(1091, 1080, AP1, AP2)] }, "restarted: {restart}");
+            assert_eq!(seen, if restart { vec![] } else { vec![(1080, 1080, AP1, AP2)] }, "restarted: {restart}");
         }
     }
 
