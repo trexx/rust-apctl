@@ -715,6 +715,10 @@ pub fn listed_roams(c: &rusqlite::Connection, from: Ts, to: Ts, client: Option<&
 const REPORTS_BEFORE: Ts = 15 + 25;
 const REPORTS_AFTER: Ts = 15;
 
+/// How long after a window's end rows that change its roams ([`all_roams`]) can still come in: the
+/// listings to [`LISTED_LATE`] past it, the reports to [`REPORTS_AFTER`].
+const ROAMS_SETTLE: Ts = if LISTED_LATE > REPORTS_AFTER { LISTED_LATE } else { REPORTS_AFTER };
+
 /// The roams the reports pair ([`roams`]) whose time is in one of these spans (oldest first, and
 /// apart as [`report_spans`] gives them), oldest first, as a read of all the reports would pair
 /// them: so a roam whose leave and join lie across the edge of two windows that meet is in the one
@@ -1070,8 +1074,9 @@ struct WindowRoams {
 /// `limit`; the attempts, read only as far back as the list needs, are read each time, for the
 /// window the roams were read for: one that ends now moves on while they are reused, and an
 /// attempt after its end may be the join of a roam they do not have yet. So for a window that
-/// ends now the roams are reused no longer than the raw tier's are, whatever its tier: the list
-/// is then of a window that ended no more than that long ago.
+/// ends now, or ended less than [`ROAMS_SETTLE`] ago (rows that change its roams still come in),
+/// the roams are reused no longer than the raw tier's are, whatever its tier: the list is then of a
+/// window that ended no more than that long ago, or of roams read no more than that long ago.
 pub async fn list(State(s): State<AppState>, Query(q): Query<ListQuery>) -> Result<Response, ApiError> {
     let range = RangeQuery { range: q.range, from: q.from, to: q.to, band: None, mac: q.client };
     let (from, to, tier) = window(&range);
@@ -1079,8 +1084,8 @@ pub async fn list(State(s): State<AppState>, Query(q): Query<ListQuery>) -> Resu
     let limit = q.limit.unwrap_or(500).min(MOST_LISTED);
     let roams = if q.roams.unwrap_or(true) && limit > 0 {
         let client = client.clone();
-        // The memo's life is its tier's: the raw tier's for a window that ends now.
-        let life = if q.to.is_none_or(|t| t >= crate::clock::now_ts()) { 0 } else { tier };
+        // The memo's life is its tier's: the raw tier's for a window that ends now or has not settled.
+        let life = if to.saturating_add(ROAMS_SETTLE) > crate::clock::now_ts() { 0 } else { tier };
         Some(memo_read(&s, Db::Config, "connection-roams", &range, life, move |c| Ok(WindowRoams { from, to, roams: newest_roams(c, from, to, client.as_deref())? })).await?)
     } else {
         None
@@ -2011,7 +2016,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_lists_roams_of_a_window_ending_now_are_reused_no_longer_than_a_raw_windows_whatever_its_tier() {
+    async fn the_lists_roams_of_a_window_ending_now_or_lately_are_reused_no_longer_than_a_raw_windows_whatever_its_tier() {
         use tower::ServiceExt;
         let (s, _engine, _dir) = crate::api::tests::state();
         let ask = |query: String| {
@@ -2021,14 +2026,17 @@ mod tests {
                 assert_eq!(crate::api::router(s).oneshot(req).await.unwrap().status(), 200);
             }
         };
-        // A day, on the 5-minute tier: ending now, and ending 100 s ago.
+        // A day, on the 5-minute tier: ending now, ending 100 s ago (late listings may still come in), and ending 1000 s ago.
         ask("range=86400".into()).await;
         let now = crate::clock::now_ts();
-        ask(format!("from={}&to={}", now - 100 - 86400, now - 100)).await;
+        for ago in [100, 1000] {
+            ask(format!("from={}&to={}", now - ago - 86400, now - ago)).await;
+        }
         let mut lives = s.memo.lives("connection-roams");
         lives.sort();
         let secs = |s| std::time::Duration::from_secs(s);
-        assert_eq!(lives, [secs(crate::store::TIERS[0].memo_secs), secs(crate::store::TIERS[1].memo_secs)]);
+        let (raw, five) = (secs(crate::store::TIERS[0].memo_secs), secs(crate::store::TIERS[1].memo_secs));
+        assert_eq!(lives, [raw, raw, five]);
     }
 
     #[tokio::test]

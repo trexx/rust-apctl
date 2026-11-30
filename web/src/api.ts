@@ -779,15 +779,17 @@ const onlySpanDiffers = (a: QueryKey, b: QueryKey) => hashKey([a[0], ...a.slice(
  * How often a `useSpanQuery` view refreshes (ms; false: not at all). Every minute, and every 5 minutes where an answer changes only that
  * often: a view of the metric tables (`metrics`) over a window longer than 6 h, which it reads from the roll-ups, written every 5 minutes;
  * and any view over a window longer than 8 days, whose read of the hourly tier the server reuses for 5 minutes, unless the view is
- * `unmemoised` (it reads rows that change at any time). A settled window is not refreshed, except a view that also shows the present
+ * `fresh`: the server reads it for each request (the neighbours; the connection attempts), or reuses a read of a window still changing
+ * (live, or ended less than 150 s before, as rows for it still come in) for at most 15 s (the roams beside the connection attempts), so
+ * a refresh every minute shows something new. A settled window is not refreshed, except a view that also shows the present
  * (`present`: who is connected now, the settings), every 5 minutes for its present parts alone; on a live window such a view refreshes
  * every minute, so its present parts are never older than that.
  */
-function spanPoll(span: TimeSpan, opts: { metrics?: boolean; present?: boolean; unmemoised?: boolean }): number | false {
+function spanPoll(span: TimeSpan, opts: { metrics?: boolean; present?: boolean; fresh?: boolean }): number | false {
   if (settled(span)) return opts.present ? 300_000 : false;
   if (opts.present) return 60_000;
   const len = spanLength(span);
-  return (opts.metrics && len > 6 * 3600) || (!opts.unmemoised && len > 8 * 86400) ? 300_000 : 60_000;
+  return (opts.metrics && len > 6 * 3600) || (!opts.fresh && len > 8 * 86400) ? 300_000 : 60_000;
 }
 
 /**
@@ -802,7 +804,7 @@ function useSpanQuery<T, C extends unknown[] = []>(
   choices: C,
   path: string,
   extra: Record<string, string | number | undefined> = {},
-  opts: { keepAcrossChoices?: boolean; metrics?: boolean; present?: boolean; unmemoised?: boolean; structuralSharing?: (prev: unknown, next: unknown) => unknown } = {},
+  opts: { keepAcrossChoices?: boolean; metrics?: boolean; present?: boolean; fresh?: boolean; structuralSharing?: (prev: unknown, next: unknown) => unknown } = {},
 ) {
   const key = family(span, ...choices);
   return useQuery<T>({
@@ -1010,7 +1012,7 @@ export const useConnections = (span: TimeSpan, opts: { client?: Mac; failed?: bo
     [opts],
     "/api/connections",
     { client: opts.client, failed: opts.failed ? "true" : undefined, limit: opts.limit, roams: opts.roams === false ? "false" : undefined },
-    { keepAcrossChoices: true, unmemoised: true, structuralSharing: sharingRows<Connections>({ attempts: attemptKey, roams: roamKey }) },
+    { keepAcrossChoices: true, fresh: true, structuralSharing: sharingRows<Connections>({ attempts: attemptKey, roams: roamKey }) },
   );
 
 export const useRoaming = (span: TimeSpan) => useSpanQuery<Roaming>(keys.roaming, span, [], "/api/roaming", {}, { structuralSharing: sharingRows<Roaming>({ roams: roamKey }) });
@@ -1136,10 +1138,10 @@ export const useMulticast = (span: TimeSpan, mac?: Mac) => useSpanQuery<SiteMult
 export const useRadios = (range: number) => useSpanQuery<RadioOverview[]>(keys.rfRadios, { last: range }, [], "/api/rf/radios");
 
 export const useNeighbors = (range: number, band: string) =>
-  useSpanQuery<{ neighbors: Neighbor[] }, [string]>(keys.rfNeighbors, { last: range }, [band], "/api/rf/neighbors", { band: bandParam(band), neighbors_only: "true" }, { unmemoised: true });
+  useSpanQuery<{ neighbors: Neighbor[] }, [string]>(keys.rfNeighbors, { last: range }, [band], "/api/rf/neighbors", { band: bandParam(band), neighbors_only: "true" }, { fresh: true });
 
 /** Only how loudly our APs hear each other (no neighbour list). */
-export const useOwnLinks = (range: number) => useSpanQuery<{ own_links: OwnLink[] }>(keys.rfLinks, { last: range }, [], "/api/rf/neighbors", { links_only: "true" }, { unmemoised: true });
+export const useOwnLinks = (range: number) => useSpanQuery<{ own_links: OwnLink[] }>(keys.rfLinks, { last: range }, [], "/api/rf/neighbors", { links_only: "true" }, { fresh: true });
 
 /** `enabled` false waits, for a caller that doesn't know `dfs` yet. */
 export const useChannelPlan = (band: string, dfs: boolean, enabled = true) =>
