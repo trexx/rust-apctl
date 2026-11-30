@@ -719,6 +719,13 @@ const REPORTS_AFTER: Ts = 15;
 /// listings to [`LISTED_LATE`] past it, the reports to [`REPORTS_AFTER`].
 const ROAMS_SETTLE: Ts = if LISTED_LATE > REPORTS_AFTER { LISTED_LATE } else { REPORTS_AFTER };
 
+/// The tier whose memo life the roams of a window ending at `to`, read on `tier`, are kept for:
+/// the raw tier's while the window ends now or ended less than [`ROAMS_SETTLE`] ago (rows that
+/// change its roams still come in), whatever its tier; then its own.
+fn roams_life(to: Ts, tier: usize) -> usize {
+    if to.saturating_add(ROAMS_SETTLE) > crate::clock::now_ts() { 0 } else { tier }
+}
+
 /// The roams the reports pair ([`roams`]) whose time is in one of these spans (oldest first, and
 /// apart as [`report_spans`] gives them), oldest first, as a read of all the reports would pair
 /// them: so a roam whose leave and join lie across the edge of two windows that meet is in the one
@@ -1071,12 +1078,12 @@ struct WindowRoams {
 /// GET /api/connections: connection attempts and roams, newest first. The roams, read from
 /// every listing event and report around a leave in the window, are reused for a while as
 /// `/api/roaming`'s are (by window and client: the query's `mac` keys the client), whatever the
-/// `limit`; the attempts, read only as far back as the list needs, are read each time, for the
-/// window the roams were read for: one that ends now moves on while they are reused, and an
-/// attempt after its end may be the join of a roam they do not have yet. So for a window that
-/// ends now, or ended less than [`ROAMS_SETTLE`] ago (rows that change its roams still come in),
-/// the roams are reused no longer than the raw tier's are, whatever its tier: the list is then of a
-/// window that ended no more than that long ago, or of roams read no more than that long ago.
+/// `limit`: for the raw tier's memo life while the window has not settled ([`roams_life`]), then
+/// its tier's. The attempts, read only as far back as the list needs, are read each time, for
+/// the window the roams were read for: one that ends now moves on while they are reused, and an
+/// attempt after its end may be the join of a roam they do not have yet. So the list is of a
+/// window that ended no more than the raw tier's memo life ago, or of roams read no more than
+/// that long ago, while rows that change them still come in.
 pub async fn list(State(s): State<AppState>, Query(q): Query<ListQuery>) -> Result<Response, ApiError> {
     let range = RangeQuery { range: q.range, from: q.from, to: q.to, band: None, mac: q.client };
     let (from, to, tier) = window(&range);
@@ -1084,9 +1091,7 @@ pub async fn list(State(s): State<AppState>, Query(q): Query<ListQuery>) -> Resu
     let limit = q.limit.unwrap_or(500).min(MOST_LISTED);
     let roams = if q.roams.unwrap_or(true) && limit > 0 {
         let client = client.clone();
-        // The memo's life is its tier's: the raw tier's for a window that ends now or has not settled.
-        let life = if to.saturating_add(ROAMS_SETTLE) > crate::clock::now_ts() { 0 } else { tier };
-        Some(memo_read(&s, Db::Config, "connection-roams", &range, life, move |c| Ok(WindowRoams { from, to, roams: newest_roams(c, from, to, client.as_deref())? })).await?)
+        Some(memo_read(&s, Db::Config, "connection-roams", &range, roams_life(to, tier), move |c| Ok(WindowRoams { from, to, roams: newest_roams(c, from, to, client.as_deref())? })).await?)
     } else {
         None
     };
@@ -1141,11 +1146,13 @@ const CLIENTS_LISTED: usize = 10;
 const TOP_CLIENTS_LISTED: usize = 3;
 
 /// GET /api/roaming: the newest roams in the window (default two days), with totals and
-/// per-AP-pair figures over all of them, and the clients with the most roams.
+/// per-AP-pair figures over all of them, and the clients with the most roams. Reused for a
+/// while: for the raw tier's memo life while the window has not settled ([`roams_life`]), so it
+/// is not short of roams `/api/connections` lists, then its tier's.
 pub async fn roaming(State(s): State<AppState>, Query(q): Query<RoamingQuery>) -> Result<Response, ApiError> {
     let range = RangeQuery { range: q.range.or(Some(2 * 86400)), from: q.from, to: q.to, ..Default::default() };
     let (from, to, tier) = window(&range);
-    let got = memo_read(&s, Db::Config, "roaming", &range, tier, move |c| roaming_figures(c, all_roams(c, from, to, None)?)).await?;
+    let got = memo_read(&s, Db::Config, "roaming", &range, roams_life(to, tier), move |c| roaming_figures(c, all_roams(c, from, to, None)?)).await?;
     let RoamingFigures { roams, total, pairs, clients, stored, aps, shown } = &*got;
     let (ap_names, client_names) = names(stored, &s.live.read().unwrap(), aps.iter().map(String::as_str), shown.iter().map(String::as_str));
     /// The response, written out from the memoised parts as they are (keys in alphabetical order, as `json!` has them).
@@ -2033,6 +2040,30 @@ mod tests {
             ask(format!("from={}&to={}", now - ago - 86400, now - ago)).await;
         }
         let mut lives = s.memo.lives("connection-roams");
+        lives.sort();
+        let secs = |s| std::time::Duration::from_secs(s);
+        let (raw, five) = (secs(crate::store::TIERS[0].memo_secs), secs(crate::store::TIERS[1].memo_secs));
+        assert_eq!(lives, [raw, raw, five]);
+    }
+
+    #[tokio::test]
+    async fn the_roaming_figures_of_a_window_ending_now_or_lately_are_reused_no_longer_than_a_raw_windows_whatever_its_tier() {
+        use tower::ServiceExt;
+        let (s, _engine, _dir) = crate::api::tests::state();
+        let ask = |query: String| {
+            let s = s.clone();
+            async move {
+                let req = axum::http::Request::get(format!("/api/roaming?{query}")).body(axum::body::Body::empty()).unwrap();
+                assert_eq!(crate::api::router(s).oneshot(req).await.unwrap().status(), 200);
+            }
+        };
+        // Two days (the default), on the 5-minute tier: ending now, ending 100 s ago (late listings may still come in), and ending 1000 s ago.
+        ask(String::new()).await;
+        let now = crate::clock::now_ts();
+        for ago in [100, 1000] {
+            ask(format!("from={}&to={}", now - ago - 2 * 86400, now - ago)).await;
+        }
+        let mut lives = s.memo.lives("roaming");
         lives.sort();
         let secs = |s| std::time::Duration::from_secs(s);
         let (raw, five) = (secs(crate::store::TIERS[0].memo_secs), secs(crate::store::TIERS[1].memo_secs));
