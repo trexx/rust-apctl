@@ -919,9 +919,13 @@ fn newest(c: &rusqlite::Connection, from: Ts, to: Ts, client: Option<&str>, limi
 /// The most attempts and roams `/api/connections` lists.
 const MOST_LISTED: usize = 5000;
 
-/// The newest [`MOST_LISTED`] roams in the window, newest first: from the reports around the
-/// window's leaves and from the client listings' events ([`all_roams`]); a window rarely holds a
-/// list's worth of them, and the reports in between need not be read.
+/// The newest [`MOST_LISTED`] roams in the window, newest first, of [`all_roams`]: the whole
+/// window is read (and what that looks at before it), every listing event in it that can make or
+/// end a roam and the reports around each of its leaves (not the other reports), as `/api/roaming`
+/// reads it for its totals. Not
+/// newest first in batches as the attempts ([`newest`]): the read is reused for a while whatever
+/// the `limit` ([`list`]), and a window rarely holds [`MOST_LISTED`] roams, so a batched read would
+/// end at the window's start all the same.
 fn newest_roams(c: &rusqlite::Connection, from: Ts, to: Ts, client: Option<&str>) -> rusqlite::Result<Vec<Roam>> {
     Ok(all_roams(c, from, to, client)?.into_iter().rev().take(MOST_LISTED).collect())
 }
