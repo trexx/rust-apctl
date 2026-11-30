@@ -2380,7 +2380,7 @@ fn retry_pct(v: &ClientView, now: &ClientSample, start: Option<crate::clock::Boo
         // Drops counted on one side only count none, as `insights::Retries::of`; one that went down is a new association.
         dropped: if prev.wifi_tx_dropped.is_some() && now.wifi_tx_dropped.is_some() { step(prev.wifi_tx_dropped, now.wifi_tx_dropped)? } else { 0.0 },
     };
-    Some(r.pct().map_or(0.0, |p| (p * 10.0).round() / 10.0))
+    Some((r.pct() * 10.0).round() / 10.0)
 }
 
 /// When a listed client's association began on the wall clock: the listing's time less its

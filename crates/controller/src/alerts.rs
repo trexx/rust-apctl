@@ -586,7 +586,7 @@ async fn radio_health(store: &Arc<Store>, now: Ts) -> anyhow::Result<HashMap<(Ma
                 h.retries_reported = true;
                 if covered {
                     h.attempts = t.attempts;
-                    h.retry_pct = t.pct();
+                    h.retry_pct = Some(t.pct());
                 }
             }
             Ok(out)
