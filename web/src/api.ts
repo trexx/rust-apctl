@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 import { hashKey, keepPreviousData, replaceEqualDeep, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { QueryKey } from "@tanstack/react-query";
+import type { QueryClient, QueryKey } from "@tanstack/react-query";
 import { canonicalMac } from "./format";
 
 export type Mac = string;
@@ -823,6 +823,10 @@ function useSpanQuery<T, C extends unknown[] = []>(
 
 export const useSiteActivity = (span: TimeSpan, band: string) =>
   useSpanQuery<SiteActivity, [string]>(keys.siteActivity, span, [band], "/api/site/activity", { band: bandParam(band) }, { metrics: true });
+
+/** The bands of the newest site-activity answer in the cache, of any span or band: what its band picker offers before its own answer comes. */
+export const cachedActivityBands = (qc: QueryClient): string[] | undefined =>
+  qc.getQueryCache().findAll({ queryKey: keys.siteActivity() }).filter((q) => q.state.data !== undefined).sort((a, b) => b.state.dataUpdatedAt - a.state.dataUpdatedAt).map((q) => (q.state.data as SiteActivity).bands)[0];
 
 /** One radio's client activity alone (`parts=activity`), with its packet rates and dropped share: the server skips the airtime, which its radio's own series chart. */
 export const useRadioActivity = (span: TimeSpan, band: string, mac: Mac) =>

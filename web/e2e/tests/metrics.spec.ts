@@ -283,3 +283,46 @@ test("the overview's activity offers the bands of the site's SSIDs, 6 GHz too, a
   await expect(six).toHaveAttribute("aria-pressed", "true");
   await expect.poll(() => asked).toContain("6e");
 });
+
+test("the overview's activity offers 2.4 and 5 GHz before its first answer, and a cached answer's bands before another range's", async ({
+  page,
+}) => {
+  // Each answer is held until `release`, and has a 6 GHz radio too.
+  let release = () => {};
+  const hold = () => new Promise<void>((r) => (release = r));
+  let held = hold();
+  await page.route("**/api/site/activity?*", async (route) => {
+    await held;
+    const response = await route.fetch();
+    const json = await response.json();
+    return route.fulfill({
+      response,
+      json: { ...json, bands: ["6e", "na", "ng"] },
+    });
+  });
+  const picker = page
+    .locator(".panel")
+    .filter({ has: page.getByRole("group", { name: "View" }) })
+    .getByRole("group", { name: "Band" });
+  // Nothing cached: the two bands every site has.
+  await page.goto("/?range=7200");
+  await expect(picker.getByRole("button")).toHaveText([
+    "All radios",
+    "2.4 GHz",
+    "5 GHz",
+  ]);
+  release();
+  const all = ["All radios", "2.4 GHz", "5 GHz", "6 GHz"];
+  await expect(picker.getByRole("button")).toHaveText(all);
+  // Back on the overview, in its default range, which nothing has asked for:
+  // the bands of the answer cached.
+  held = hold();
+  const nav = page.locator("header nav");
+  await nav.getByRole("link", { name: "Clients" }).click();
+  await nav.getByRole("link", { name: "Overview" }).click();
+  await expect(page).not.toHaveURL(/range=/);
+  await expect(picker.getByRole("button")).toHaveText(all);
+  await expect(page.getByText("Wi-Fi traffic")).toBeHidden();
+  release();
+  await expect(page.getByText("Wi-Fi traffic")).toBeVisible();
+});
