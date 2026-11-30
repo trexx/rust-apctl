@@ -468,7 +468,7 @@ pub struct RoamFrom {
 pub struct Roam {
     /// The later of the leave and the join; of a roam the listings show ([`listed_roams`]), its join, or
     /// [`LISTED_LATE`] before the listing that showed it where that is later (a listing that late: apctl
-    /// was stopped in between). The window that holds it has the roam.
+    /// was stopped in between). The window that holds it has the roam ([`holds`]: not one that ends at it, unless that ends now).
     pub ts: Ts,
     /// The join's own time: the client's attempt on `to.ap` at this time, if
     /// the join was one, is the one this roam paired; of a roam the listings show, when its new
@@ -594,7 +594,7 @@ fn last_listings_sql() -> String {
 /// roam the reports pair is at about its join): the events are read to [`LISTED_LATE`] past `to`, as an AP
 /// lists a new association that late. One listed later than that after its join (as when apctl was stopped
 /// in between) is at [`LISTED_LATE`] before its event instead (`ts`; its `join_ts` is still the join), so
-/// that every roam is in one of two windows that meet, whatever their edge, and at a time in it. A roam is a `client_roamed` to another AP from a listing of this run (one whose
+/// that every roam is in one of two windows that meet, whatever their edge, and at a time in it ([`holds`]). A roam is a `client_roamed` to another AP from a listing of this run (one whose
 /// association's start is known: `from.joined`, which a view restored at a start lacks) whose
 /// new association began within [`LISTED_WITHIN`] of the old listing (`from.last_seen`), and a
 /// `client_connected` on another AP than the `client_disconnected` before it (of a listing of
@@ -703,9 +703,19 @@ pub fn listed_roams(c: &rusqlite::Connection, from: Ts, to: Ts, client: Option<&
             }
         }
     }
-    out.retain(|(_, r)| (from..=to).contains(&r.ts));
+    let holds = holds(from, to);
+    out.retain(|(_, r)| holds(r.ts));
     out.sort_unstable_by_key(|(id, r)| (r.ts, *id));
     Ok(out.into_iter().map(|(_, r)| r).collect())
+}
+
+/// Whether a window from `from` to `to` has a roam at `ts`: from its start up to, not at, its end, but at its end too when
+/// that is now (or later), so that it has a roam of this second. So a roam at the moment two windows meet is in the later
+/// one alone, whichever source has it ([`listed_roams`], [`report_roams`]), and a window ending now misses none. (The other
+/// views' windows, the attempts' among them, hold both ends: a roam is counted in one window of two, as their sum is.)
+fn holds(from: Ts, to: Ts) -> impl Fn(Ts) -> bool {
+    let now = to >= crate::clock::now_ts();
+    move |ts| from <= ts && (ts < to || now && ts == to)
 }
 
 /// How far before and after a span the reports are read for the roams they pair whose time
@@ -767,7 +777,7 @@ fn report_spans(from: Ts, to: Ts, joins: impl IntoIterator<Item = Ts>) -> Vec<(T
 /// association), wherever that one is. As in the official controller, whose wait for its reports
 /// to confirm a move the listings showed ends only at a successful roam: a move the reports paired
 /// as failed is that failed roam and the listings' successful one. Each source places its roams in
-/// one window of two that meet, and which one wins is the same in both, so a move is in one of them.
+/// one window of two that meet ([`holds`]), and which one wins is the same in both, so a move is in one of them.
 fn all_roams(c: &rusqlite::Connection, from: Ts, to: Ts, client: Option<&str>) -> rusqlite::Result<Vec<Roam>> {
     let listed = listed_roams(c, from, to, client)?;
     // The reports' roams of the window, and for the pairing those around each listed join ([`report_spans`]), in a window
@@ -784,7 +794,7 @@ fn all_roams(c: &rusqlite::Connection, from: Ts, to: Ts, client: Option<&str>) -
         let paired = |l: &Roam| joins.get(&(l.client.as_str(), l.to.ap.as_str())).is_some_and(|j| j.get(j.partition_point(|t| *t < l.join_ts - SAME_ROAM)).is_some_and(|t| *t <= l.join_ts + SAME_ROAM));
         listed.iter().map(paired).collect()
     };
-    out.retain(|r| (from..=to).contains(&r.ts));
+    out.retain(|r| holds(from, to)(r.ts));
     out.extend(listed.into_iter().zip(paired).filter_map(|(l, paired)| (!paired).then_some(l)));
     out.sort_by_key(|r| r.ts);
     Ok(out)
@@ -1506,10 +1516,10 @@ mod tests {
         for (client, failed, limit, with_roams) in cases {
             let (list, r) = t.store.read(Db::Config, |c| Ok(listed(c, from, to, client, limit, failed, with_roams)?)).unwrap();
             let all = t.store.read(Db::Config, |c| Ok(query_rows(c, from, to, client, "", None)?)).unwrap();
-            // The roams of every report around the window whose time is in it.
+            // The roams of every report around the window whose time is in it ([`holds`]).
             let around = t.store.read(Db::Config, |c| Ok(query_rows(c, from - REPORTS_BEFORE, to + REPORTS_AFTER, client, "", None)?)).unwrap();
             let mut want_r = if with_roams { roams(&around) } else { Vec::new() };
-            want_r.retain(|r| (from..=to).contains(&r.ts));
+            want_r.retain(|r| holds(from, to)(r.ts));
             want_r.reverse();
             want_r.truncate(limit);
             let mut want = attempts(all);
@@ -1800,6 +1810,9 @@ mod tests {
         reported(&m(6), b - 3, b + 2);
         c.execute(sql, rusqlite::params![b - 4, a2, m(7), "association", json!({ "auth_rssi": -58 }).to_string()]).unwrap();
         c.execute(sql, rusqlite::params![b + 1, a1, m(7), "sta_roam", json!({ "avg_rssi": -76 }).to_string()]).unwrap();
+        // At the edge itself: listed only, in an association that began at it; reported only, joined at it.
+        listed(&m(8), b, b + 20);
+        reported(&m(9), b - 3, b);
         // Each window's roams, by client: client and time.
         let seen = |(from, to): (Ts, Ts)| {
             let r = t.store.read(Db::Config, |c| Ok(all_roams(c, from, to, None)?)).unwrap();
@@ -1807,14 +1820,17 @@ mod tests {
             r.sort();
             r
         };
+        // A window has a roam at its end only when that is now (or later).
+        let later = crate::clock::now_ts() + 3600;
+        assert_eq!([holds(first.0, first.1)(b), holds(second.0, second.1)(b), holds(b, later)(later)], [false, true, true]);
         let (one, two) = (seen(first), seen(second));
-        for n in 1..=7 {
+        for n in 1..=9 {
             let count = |w: &[(String, Ts)]| w.iter().filter(|r| r.0 == m(n)).count();
             assert_eq!(count(&one) + count(&two), 1, "client {n}: {one:?} {two:?}");
         }
         // The reviewer's case: the reports pair the move after the edge, so the listings' roam is not in the first window.
         assert_eq!(one, [(m(2), b - 5), (m(5), b - 1)]);
-        assert_eq!(two, [(m(1), b + 2), (m(3), b + 2), (m(4), b + 2), (m(6), b + 2), (m(7), b + 1)]);
+        assert_eq!(two, [(m(1), b + 2), (m(3), b + 2), (m(4), b + 2), (m(6), b + 2), (m(7), b + 1), (m(8), b), (m(9), b)]);
         // Over both windows as one, the same roams.
         let mut both = [one, two].concat();
         both.sort();
