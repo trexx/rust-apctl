@@ -45,10 +45,14 @@ const MAX_WINDOW: Ts = 400 * 86400;
 /// ending no later than now (`to`, default now; from `from`, or `range`
 /// seconds back from its end); and the storage tier to read it from.
 pub fn window(q: &RangeQuery) -> (Ts, Ts, usize) {
-    let now = clock::now_ts();
+    window_at(q, clock::now_ts())
+}
+
+/// [`window`] as of `now`, for a caller that decides more by the same moment (whether the window ends now).
+pub(crate) fn window_at(q: &RangeQuery, now: Ts) -> (Ts, Ts, usize) {
     let to = q.to.unwrap_or(now).clamp(0, now);
     let from = q.from.map(|f| f.min(to.saturating_sub(600)));
-    bounded(from, Some(to), q.range.unwrap_or(86400).clamp(600, MAX_WINDOW))
+    bounded_at(from, Some(to), q.range.unwrap_or(86400).clamp(600, MAX_WINDOW), now)
 }
 
 /// A window ending no later than now (`to`, default now) and starting at
@@ -56,7 +60,11 @@ pub fn window(q: &RangeQuery) -> (Ts, Ts, usize) {
 /// it); and the storage tier to read it from. A `from` after `to` is kept:
 /// the window is empty.
 pub(crate) fn bounded(from: Option<Ts>, to: Option<Ts>, range: Ts) -> (Ts, Ts, usize) {
-    let now = clock::now_ts();
+    bounded_at(from, to, range, clock::now_ts())
+}
+
+/// [`bounded`] as of `now`.
+fn bounded_at(from: Option<Ts>, to: Option<Ts>, range: Ts, now: Ts) -> (Ts, Ts, usize) {
     let to = to.unwrap_or(now).clamp(0, now);
     let from = from.unwrap_or(to.saturating_sub(range)).max(to.saturating_sub(MAX_WINDOW));
     (from, to, store::tier_for(from, to, now))
