@@ -2,6 +2,7 @@ import {
   useContext,
   useEffect,
   useEffectEvent,
+  useLayoutEffect,
   useRef,
   useState,
   useSyncExternalStore,
@@ -13,6 +14,7 @@ import { isFixed, spanBounds } from "../api";
 import type { TimeSpan } from "../api";
 import { dayTime, typicalStep } from "../format";
 import { SpanContext, ZoomContext } from "./span";
+import { placeTip } from "./tip";
 
 /** Breaks lines where samples are missing for much longer than usual (an AP
  *  offline, apctl not running), or for over `maxGap` seconds, by inserting a
@@ -83,7 +85,7 @@ interface Drawn {
   span: TimeSpan | null;
 }
 
-/** The sample under the cursor, which the legend shows. */
+/** The sample under the cursor, which the legend and the floating tip show. */
 interface Hover {
   ts: number;
   values: (number | null | undefined)[];
@@ -188,6 +190,10 @@ export function Plot({
   // Not a default in the parameter: the React Compiler can't compile those.
   const height = heightProp ?? 180;
   const box = useRef<HTMLDivElement>(null);
+  const wrap = useRef<HTMLDivElement>(null);
+  const tip = useRef<HTMLDivElement>(null);
+  // Where the cursor is, from the top left of `wrap`: the tip goes beside it.
+  const at = useRef({ x: 0, y: 0 });
   const plot = useRef<uPlot | null>(null);
   const drawn = useRef<Drawn | null>(null);
   const zoom = useContext(ZoomContext);
@@ -245,10 +251,19 @@ export function Plot({
         drag: { x: true, y: false, setScale: !zoom },
       },
       hooks: {
-        // Every mouse move fires this: the legend only re-renders when the
-        // sample under the cursor, or the data, changes.
+        // Every mouse move fires this: the tip follows the cursor without a
+        // render, and the legend and the tip only re-render when the sample
+        // under the cursor, or the data, changes.
         setCursor: [
           (u) => {
+            const { left, top } = u.cursor;
+            const outer = wrap.current;
+            if (outer && left !== undefined && top !== undefined && left >= 0) {
+              const o = u.over.getBoundingClientRect();
+              const b = outer.getBoundingClientRect();
+              at.current = { x: o.left - b.left + left, y: o.top - b.top + top };
+              placeTip(tip.current, at.current.x, at.current.y);
+            }
             const i = u.cursor.idx ?? null;
             if (i === shownIdx && u.data === shownData) return;
             shownIdx = i;
@@ -367,6 +382,8 @@ export function Plot({
     const el = box.current;
     return el ? build(el) : undefined;
   }, [shape]);
+  // The tip is only there while a sample is under the cursor: placed once it has its size.
+  useLayoutEffect(() => placeTip(tip.current, at.current.x, at.current.y), [hover]);
 
   // Callers build `series` on every render: only draw when the data arrays
   // themselves (or the span) change, not on every parent render.
@@ -389,24 +406,45 @@ export function Plot({
   const keys = series
     .map((s, i) => ({ s, i }))
     .sort((a, b) => (a.s.rank ?? a.i) - (b.s.rank ?? b.i));
+  const valueAt = (s: ChartSeries, v: number | null | undefined) =>
+    v === null || v === undefined
+      ? "—"
+      : (s.right ? (formatRight ?? format) : format)(v);
+  const swatch = (s: ChartSeries) => (
+    <i
+      className={s.dashed ? "swatch dashed" : "swatch"}
+      style={{ "--swatch": s.color } as CSSProperties}
+    />
+  );
   return (
     <div className="chart">
       <div className="chart-title">{title}</div>
-      <div
-        ref={box}
-        className={empty ? "chart-plot chart-empty" : "chart-plot"}
-      />
+      <div ref={wrap} className="chart-box">
+        <div
+          ref={box}
+          className={empty ? "chart-plot chart-empty" : "chart-plot"}
+        />
+        {hover && (
+          <div ref={tip} className="chart-tip">
+            <div className="muted">{dayTime(hover.ts)}</div>
+            {keys
+              .filter(({ s }) => !hidden.has(s.label))
+              .map(({ s, i }) => (
+                <div key={s.label} className="chart-tip-row">
+                  {swatch(s)}
+                  {s.label}
+                  <b>{valueAt(s, hover.values[i])}</b>
+                </div>
+              ))}
+          </div>
+        )}
+      </div>
       {empty && (
         <div className="chart-empty-note">No data in this range yet</div>
       )}
       <div className="chart-legend small">
         {keys.map(({ s, i }) => {
-          const v = hover?.values[i];
-          const value = !hover
-            ? s.summary
-            : v === null || v === undefined
-              ? "—"
-              : (s.right ? (formatRight ?? format) : format)(v);
+          const value = hover ? valueAt(s, hover.values[i]) : s.summary;
           const off = hidden.has(s.label);
           return (
             <button
@@ -417,10 +455,7 @@ export function Plot({
               title={off ? "Show on the chart" : "Hide from the chart"}
               onClick={() => toggle(i, s.label)}
             >
-              <i
-                className={s.dashed ? "swatch dashed" : "swatch"}
-                style={{ "--swatch": s.color } as CSSProperties}
-              />
+              {swatch(s)}
               {s.label}
               {value !== undefined && <b>{value}</b>}
             </button>

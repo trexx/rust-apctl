@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
+import type { PointerEvent } from "react";
 import { Link } from "react-router";
 import {
   useChannelAi,
@@ -36,6 +37,7 @@ import {
   useUrlTab,
 } from "../components/common";
 import { ChannelAiPanel, PlanActions } from "../components/ChannelAi";
+import { placeTip } from "../components/tip";
 
 /** Centre frequency (MHz) of a channel of the given width. */
 function centre(
@@ -65,11 +67,18 @@ const AXIS = {
 interface Shape {
   key: string;
   label: string;
+  channel: number;
   freq: number;
   width: number;
   signal: number;
   own: boolean;
 }
+
+/** How many of the networks under the pointer the tip lists. */
+const TIP_ROWS = 6;
+
+const sameKeys = (a: Shape[], b: Shape[]) =>
+  a.length === b.length && a.every((s, i) => s.key === b[i]!.key);
 
 /** Channel occupancy: each network drawn as a trapezoid over the frequencies it uses, as tall as it is loud. */
 function Spectrum({ band, shapes }: { band: "ng" | "na"; shapes: Shape[] }) {
@@ -77,89 +86,151 @@ function Spectrum({ band, shapes }: { band: "ng" | "na"; shapes: Shape[] }) {
   const W = 900;
   const H = 220;
   const pad = { l: 36, r: 8, t: 8, b: 24 };
-  const x = (f: number) =>
-    pad.l + ((f - ax.from) / (ax.to - ax.from)) * (W - pad.l - pad.r);
+  const perMhz = (W - pad.l - pad.r) / (ax.to - ax.from);
+  const x = (f: number) => pad.l + (f - ax.from) * perMhz;
   const y = (s: number) =>
     pad.t +
     ((-20 - Math.max(-100, Math.min(-20, s))) / 80) * (H - pad.t - pad.b);
   const floor = H - pad.b;
   const clip = `spectrum-plot-${band}`;
-  // Quiet ones first, so the loud ones and our own APs are drawn on top.
+  // The networks under the pointer, the one it points at first; where the tip goes.
+  const [hit, setHit] = useState<Shape[]>([]);
+  const wrap = useRef<HTMLDivElement>(null);
+  const tip = useRef<HTMLDivElement>(null);
+  const at = useRef({ x: 0, y: 0 });
+  // The tip is only there once something is under the pointer: placed once it has its size.
+  useLayoutEffect(() => placeTip(tip.current, at.current.x, at.current.y), [hit]);
+
+  const geometry = (s: Shape) => {
+    const half = s.width / 2;
+    return {
+      l: x(s.freq - half),
+      r: x(s.freq + half),
+      top: y(s.signal),
+      // How far in the sloped sides reach at the top.
+      slope: Math.min(2, half / 4) * perMhz,
+    };
+  };
+  // Every network whose trapezoid holds the point (in the chart's own units),
+  // smallest first: a quiet network inside a loud one's span is the one the
+  // eye is on, and the loud one is still there above it.
+  const under = (px: number, py: number) => {
+    if (px < pad.l || px > W - pad.r || py < pad.t || py > floor) return [];
+    const area = (s: Shape) => s.width * (floor - y(s.signal));
+    return shapes
+      .filter((s) => {
+        const g = geometry(s);
+        if (py < g.top) return false;
+        // The sides slope in from the floor to the top.
+        const inset = g.slope * ((floor - py) / Math.max(1, floor - g.top));
+        return px >= g.l + inset && px <= g.r - inset;
+      })
+      .sort((a, b) => area(a) - area(b) || b.signal - a.signal);
+  };
+  const point = (e: PointerEvent<SVGSVGElement>) => {
+    const m = e.currentTarget.getScreenCTM();
+    const box = wrap.current?.getBoundingClientRect();
+    if (!m || !box) return;
+    const p = new DOMPoint(e.clientX, e.clientY).matrixTransform(m.inverse());
+    const found = under(p.x, p.y);
+    at.current = { x: e.clientX - box.left, y: e.clientY - box.top };
+    setHit((prev) => (sameKeys(prev, found) ? prev : found));
+    placeTip(tip.current, at.current.x, at.current.y);
+  };
+
+  const shown = hit[0]?.key;
+  // Quiet ones first, so the loud ones and our own APs are drawn on top, and
+  // the one under the pointer over all of them.
   const sorted = [...shapes].sort(
-    (a, b) => Number(a.own) - Number(b.own) || a.signal - b.signal,
+    (a, b) =>
+      Number(a.key === shown) - Number(b.key === shown) ||
+      Number(a.own) - Number(b.own) ||
+      a.signal - b.signal,
   );
   return (
-    <svg
-      viewBox={`0 0 ${W} ${H}`}
-      className="spectrum"
-      role="img"
-      aria-label={`${bandName(band)} channel occupancy`}
-    >
-      <defs>
-        {/* A block reaching past the axis stays out of the labels. */}
-        <clipPath id={clip}>
-          <rect
-            x={pad.l}
-            y={pad.t}
-            width={W - pad.l - pad.r}
-            height={floor - pad.t}
-          />
-        </clipPath>
-      </defs>
-      {[-30, -50, -70, -90].map((s) => (
-        <g key={s}>
-          <line
-            x1={pad.l}
-            x2={W - pad.r}
-            y1={y(s)}
-            y2={y(s)}
-            className="spectrum-grid"
-          />
+    <div ref={wrap} className="spectrum-wrap">
+      <svg
+        viewBox={`0 0 ${W} ${H}`}
+        className="spectrum"
+        role="img"
+        aria-label={`${bandName(band)} channel occupancy`}
+        onPointerMove={point}
+        onPointerDown={point}
+        // A tap leaves the tip up until the next one.
+        onPointerLeave={(e) => e.pointerType !== "touch" && setHit([])}
+      >
+        <defs>
+          {/* A block reaching past the axis stays out of the labels. */}
+          <clipPath id={clip}>
+            <rect
+              x={pad.l}
+              y={pad.t}
+              width={W - pad.l - pad.r}
+              height={floor - pad.t}
+            />
+          </clipPath>
+        </defs>
+        {[-30, -50, -70, -90].map((s) => (
+          <g key={s}>
+            <line
+              x1={pad.l}
+              x2={W - pad.r}
+              y1={y(s)}
+              y2={y(s)}
+              className="spectrum-grid"
+            />
+            <text
+              x={pad.l - 4}
+              y={y(s) + 4}
+              textAnchor="end"
+              className="spectrum-label"
+            >
+              {s}
+            </text>
+          </g>
+        ))}
+        {ax.ticks.map((c) => (
           <text
-            x={pad.l - 4}
-            y={y(s) + 4}
-            textAnchor="end"
+            key={c}
+            x={x(centre(c, 20, band))}
+            y={H - 6}
+            textAnchor="middle"
             className="spectrum-label"
           >
-            {s}
+            {c}
           </text>
+        ))}
+        <g clipPath={`url(#${clip})`}>
+          {sorted.map((s) => {
+            const g = geometry(s);
+            const pts = [
+              [g.l, floor],
+              [g.l + g.slope, g.top],
+              [g.r - g.slope, g.top],
+              [g.r, floor],
+            ]
+              .map((p) => p.join(","))
+              .join(" ");
+            const cls = `spectrum-shape${s.own ? " own" : ""}${s.key === shown ? " hover" : ""}`;
+            return <polygon key={s.key} points={pts} className={cls} />;
+          })}
         </g>
-      ))}
-      {ax.ticks.map((c) => (
-        <text
-          key={c}
-          x={x(centre(c, 20, band))}
-          y={H - 6}
-          textAnchor="middle"
-          className="spectrum-label"
-        >
-          {c}
-        </text>
-      ))}
-      <g clipPath={`url(#${clip})`}>
-        {sorted.map((s) => {
-          const half = s.width / 2;
-          const edge = Math.min(2, half / 4);
-          const pts = [
-            [x(s.freq - half), floor],
-            [x(s.freq - half + edge), y(s.signal)],
-            [x(s.freq + half - edge), y(s.signal)],
-            [x(s.freq + half), floor],
-          ]
-            .map((p) => p.join(","))
-            .join(" ");
-          return (
-            <polygon
-              key={s.key}
-              points={pts}
-              className={s.own ? "spectrum-shape own" : "spectrum-shape"}
-            >
-              <title>{`${s.label}: ${dbm(s.signal)}, ${s.width} MHz`}</title>
-            </polygon>
-          );
-        })}
-      </g>
-    </svg>
+      </svg>
+      {hit.length > 0 && (
+        <div ref={tip} className="chart-tip">
+          {hit.slice(0, TIP_ROWS).map((s, i) => (
+            <div key={s.key} className={i === 0 ? undefined : "muted"}>
+              {i === 0 ? <b>{s.label}</b> : s.label}{" "}
+              {dbm(s.signal)}
+              {s.own && " at its clients"} · ch {s.channel}, {s.width} MHz
+            </div>
+          ))}
+          {hit.length > TIP_ROWS && (
+            <div className="muted">and {hit.length - TIP_ROWS} more here</div>
+          )}
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -383,6 +454,7 @@ function occupancy(
     out.push({
       key: nb.bssid,
       label: nb.essid || "hidden network",
+      channel: nb.channel,
       freq:
         nb.center_freq && nb.bw && nb.bw > 20
           ? nb.center_freq
@@ -397,6 +469,7 @@ function occupancy(
     out.push({
       key: `own-${radio.mac}`,
       label: `${radio.name ?? radio.mac} (yours)`,
+      channel: radio.channel,
       freq: centre(radio.channel, radio.bw, radio.radio),
       width: radio.bw ?? 20,
       // Our APs are drawn at the level our clients hear them at.

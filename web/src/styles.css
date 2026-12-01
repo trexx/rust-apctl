@@ -474,6 +474,35 @@ input.search {
   margin-top: 4px;
   padding-left: 70px;
 }
+.chart-box {
+  position: relative;
+}
+/* A chart's floating tip: what is under the pointer, beside it. */
+.chart-tip {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 5;
+  pointer-events: none;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15);
+  padding: 6px 8px;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.chart-tip-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.chart-tip-row b {
+  margin-left: auto;
+  padding-left: 12px;
+}
 /* A chart's legend: each series' value under the cursor, or its summary. */
 .chart-legend {
   display: flex;
@@ -493,12 +522,14 @@ input.search {
 .chart-key.off {
   opacity: 0.4;
 }
-.chart-key .swatch {
+.chart-key .swatch,
+.chart-tip .swatch {
   margin-left: 0;
   border-color: var(--swatch);
   background: var(--swatch);
 }
-.chart-key .swatch.dashed {
+.chart-key .swatch.dashed,
+.chart-tip .swatch.dashed {
   border-style: dashed;
   background: color-mix(in srgb, var(--swatch) 15%, transparent);
 }
@@ -835,6 +866,9 @@ input.search {
   background: var(--info-bg);
   color: var(--accent);
 }
+.spectrum-wrap {
+  position: relative;
+}
 .spectrum {
   width: 100%;
   height: auto;
@@ -847,17 +881,20 @@ input.search {
   fill: var(--text-muted);
   font-size: 11px;
 }
+/* The chart finds the network under the pointer itself: the topmost shape is
+   often a loud one covering the quiet one the pointer is on. */
 .spectrum-shape {
   fill: color-mix(in srgb, var(--text-muted) 12%, transparent);
   stroke: var(--text-muted);
   stroke-width: 1;
+  pointer-events: none;
 }
 .spectrum-shape.own {
   fill: color-mix(in srgb, var(--accent) 18%, transparent);
   stroke: var(--accent);
   stroke-width: 2;
 }
-.spectrum-shape:hover {
+.spectrum-shape.hover {
   fill: color-mix(in srgb, var(--c-orange) 30%, transparent);
   stroke: var(--c-orange);
 }
