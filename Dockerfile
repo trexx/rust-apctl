@@ -11,7 +11,7 @@ RUN npm run build
 # .github/workflows/oui.yml and published when it changed: building apctl never
 # downloads the list, so the IEEE server being down fails only a monthly refresh.
 # Renovate brings each new list as a digest bump, which the Image workflow builds.
-FROM ghcr.io/trexx/rust-apctl-oui:latest@sha256:baa3abf78a8b55ee5636f37ed2d37a446f3171b629a3403afa01a65c5de261be AS oui
+FROM ghcr.io/trexx/rust-apctl-oui:latest@sha256:faebb826e38cc8b51ab7824f1ce194fd5ed215efb64509569702d4df7f3e5218 AS oui
 
 # --- controller ---
 # The dependencies build from the manifests alone, every crate's own source replaced by
