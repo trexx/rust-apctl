@@ -63,7 +63,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 RUN mkdir -p /rootfs/data
 
 # --- capture sidecar for shadow mode: tcpdump writing pcap into a FIFO ---
-FROM docker.io/library/alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS capture
+FROM docker.io/library/alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS capture
 RUN apk add --no-cache tcpdump
 # The FIFO must be readable by the non-root controller. Alpine's tcpdump keeps
 # its user (no -Z), which matters: switching user needs CAP_SETUID, and the pod
