@@ -51,15 +51,51 @@ export const notificationsSupported = () =>
   "Notification" in window &&
   window.isSecureContext;
 
-export function show(
+let worker: Promise<ServiceWorkerRegistration | null> | undefined;
+
+/**
+ * The service worker that shows notifications (public/sw.js): Chrome on Android
+ * shows none a page makes itself. Registered once, at the first call; null where
+ * there is none, or none came up within 10 s.
+ */
+export function notificationWorker(): Promise<ServiceWorkerRegistration | null> {
+  worker ??=
+    "serviceWorker" in navigator && window.isSecureContext
+      ? navigator.serviceWorker.register("/sw.js").then(
+          () =>
+            Promise.race([
+              navigator.serviceWorker.ready,
+              new Promise<null>((r) => setTimeout(() => r(null), 10_000)),
+            ]),
+          () => null,
+        )
+      : Promise.resolve(null);
+  return worker;
+}
+
+/**
+ * Shows a notification, through the service worker where there is one (a tap
+ * then opens `link` by way of the worker's message, see `useNotifier`), else
+ * made by the page.
+ */
+export async function show(
   title: string,
   body: string,
   tag: string,
   link: string | null,
   navigate: (to: string) => void,
 ) {
+  const options = { body, tag, icon: icon(), data: { link } };
+  const reg = await notificationWorker();
+  if (reg)
+    try {
+      await reg.showNotification(title, options);
+      return;
+    } catch {
+      // Made by the page instead.
+    }
   try {
-    const n = new Notification(title, { body, tag, icon: icon() });
+    const n = new Notification(title, options);
     n.onclick = () => {
       window.focus();
       if (link) navigate(link);
@@ -88,10 +124,30 @@ export function useNotifier() {
         return;
       // A resolution replaces the open notification (same tag) with the outcome.
       const title = a.action === "resolved" ? `Resolved: ${a.title}` : a.title;
-      show(title, a.message, a.tag, a.link, navigate);
+      void show(title, a.message, a.tag, a.link, navigate);
     };
     window.addEventListener("apctl:alert", onAlert);
     return () => window.removeEventListener("apctl:alert", onAlert);
+  }, [navigate]);
+  useEffect(() => {
+    if (!notificationsSupported() || !("serviceWorker" in navigator)) return;
+    // Up before the first alert, so that one shows too.
+    void notificationWorker();
+    // A tap on one of the worker's notifications: the worker focuses this tab and
+    // names the alert's page.
+    const sw = navigator.serviceWorker;
+    const onMessage = (e: MessageEvent) => {
+      const m = e.data as { type?: string; link?: unknown } | null;
+      if (
+        m?.type === "apctl:navigate" &&
+        typeof m.link === "string" &&
+        m.link.startsWith("/")
+      )
+        navigate(m.link);
+    };
+    sw.addEventListener("message", onMessage);
+    sw.startMessages();
+    return () => sw.removeEventListener("message", onMessage);
   }, [navigate]);
 }
 

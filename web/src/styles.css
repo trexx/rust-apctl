@@ -1299,6 +1299,21 @@ td .tag {
   overflow-y: auto;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
 }
+/* With the header wrapped (as at 700px and below), the bell sits near its left:
+   hung from it, the popup would open off the left edge. It spans the screen under
+   the header instead. */
+@media (max-width: 700px) {
+  .bell-wrap {
+    position: static;
+  }
+  .bell-pop {
+    top: calc(100% + 4px);
+    left: 12px;
+    right: 12px;
+    width: auto;
+    max-width: none;
+  }
+}
 .alert-list {
   list-style: none;
   margin: 0 0 8px;

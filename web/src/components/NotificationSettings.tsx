@@ -78,11 +78,11 @@ export function NotificationSettings() {
               <button
                 className="btn small"
                 onClick={() =>
-                  show(
+                  void show(
                     "apctl test notification",
                     "Notifications from apctl will look like this.",
                     "apctl-test",
-                    "/",
+                    null,
                     () => undefined,
                   )
                 }
