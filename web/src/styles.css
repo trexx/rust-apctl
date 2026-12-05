@@ -325,6 +325,10 @@ main {
   margin-bottom: 6px;
   flex-wrap: wrap;
 }
+/* A panel showing only its head: as much room below it as above. */
+.panel-head:last-child {
+  margin-bottom: 0;
+}
 
 .grid2 {
   display: grid;
@@ -1045,8 +1049,18 @@ input.search {
   background: var(--accent);
   color: var(--on-accent);
 }
-.stats + .banner {
-  margin: 12px 0 0;
+/* The Overview's banners and panels under its stats, 12px apart as the cards are. */
+.notices {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 12px;
+}
+.notices:empty {
+  display: none;
+}
+.notices > .banner {
+  margin: 0;
 }
 .banner-high {
   background: var(--bad-bg);
