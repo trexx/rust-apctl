@@ -632,13 +632,16 @@ pub struct History {
     pub table: &'static str,
     /// The column its rows' time is in (never null).
     pub time: &'static str,
-    /// How long `maintenance` keeps its rows; None for spectrum, whose rows are replaced, not aged out.
-    keep: Option<Ts>,
+    /// How long `maintenance` keeps its rows; None for spectrum, whose rows are replaced, not aged out
+    /// (so a backup's history trim takes them whole: one per channel an AP scanned, dated by the scan).
+    pub keep: Option<Ts>,
     rows: Rows,
 }
 
 /// config.db's history: what `maintenance` deletes once older than its
-/// retention, and what a backup's history trim keeps only the newer rows of.
+/// retention, and what a backup's history trim keeps only the newer rows of;
+/// but spectrum (no retention, see `keep`), which a backup with any history
+/// takes whole and a settings-only one leaves out.
 pub const CONFIG_HISTORY: [History; 5] = [
     History { table: "events", time: "ts", keep: Some(EVENT_RETENTION), rows: Rows::Rowid },
     History { table: "connections", time: "ts", keep: Some(CONNECTION_RETENTION), rows: Rows::Rowid },

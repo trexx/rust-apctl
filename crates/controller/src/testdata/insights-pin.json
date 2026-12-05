@@ -959,9 +959,11 @@
         "clients": 1,
         "current_channel": 44,
         "current_reasons": [
-          "your AP Attic (-60 dBm)"
+          "your AP Attic (-60 dBm)",
+          "the air busy 30% of the time",
+          "interference at -75 dBm"
         ],
-        "current_score": 143.0,
+        "current_score": 95.0,
         "mac": "02:00:00:00:00:a1",
         "name": "Hall",
         "not_allowed": false,
@@ -977,9 +979,11 @@
         "current_channel": 36,
         "current_reasons": [
           "your AP Hall (-60 dBm)",
-          "Other (-70 dBm)"
+          "Other (-70 dBm)",
+          "the air busy 40% of the time",
+          "interference at -85 dBm"
         ],
-        "current_score": 168.0,
+        "current_score": 120.0,
         "mac": "02:00:00:00:00:a2",
         "name": "Attic",
         "not_allowed": false,
@@ -999,9 +1003,11 @@
         "clients": 1,
         "current_channel": 6,
         "current_reasons": [
-          "Neighbour (-55 dBm)"
+          "Neighbour (-55 dBm)",
+          "the air busy 20% of the time",
+          "interference at -85 dBm"
         ],
-        "current_score": 103.0,
+        "current_score": 55.0,
         "mac": "02:00:00:00:00:a1",
         "name": "Hall",
         "not_allowed": false,

@@ -440,8 +440,17 @@ type RadioSettings = (Option<i64>, Option<i64>, Option<i64>);
 /// neighbour, see `same_neighbor`). The database's `last_seen` (read at start,
 /// and for APs not reporting since) can so lag the live view by this much.
 const REFRESH_SECS: Ts = 60;
-/// The same for an unchanged spectrum scan row and its `ts`.
+/// For a spectrum scan row and its `ts` (when the scan ran, its age taken from the
+/// inform's time, so a second or two off from one inform to the next): a scan time
+/// this far from the one written is another scan, written though its figures are the same.
+const SCAN_TIME_SLACK: Ts = 30;
+/// An unchanged spectrum row is written again this often (as any row, so that one a
+/// lost batch held comes back), with the `ts` it had: its scan's, or, for a scan
+/// reported without its age, the time it was first reported (an old scan so ages).
 const SPECTRUM_REFRESH_SECS: Ts = 3600;
+/// A spectrum row as written: its scan's time (if the AP gives its age), the `ts` it
+/// is dated by (that, or when first reported), and its figures.
+type ScanRow = (Option<Ts>, Ts, crate::model::SpectrumSample);
 /// The longest interval a multicast rate is worked out over: a client's or a
 /// network's sample further apart from the one before gives no rate. A raw
 /// sample in `mcast_stats` so covers at most this long before it.
@@ -456,8 +465,8 @@ struct Written {
     clients: HashMap<Mac, Ts>,
     /// Per AP: each neighbour by BSSID.
     neighbors: HashMap<Mac, Rows<String, crate::model::NeighborSample>>,
-    /// Per AP and radio: each scanned channel.
-    spectrum: HashMap<Mac, HashMap<String, Rows<i64, crate::model::SpectrumSample>>>,
+    /// Per AP and radio, each channel's row as written, with its scan's time (if known).
+    spectrum: HashMap<Mac, HashMap<String, Rows<i64, ScanRow>>>,
 }
 
 /// Rows by key.
@@ -2098,7 +2107,9 @@ impl Engine {
         }
         // Scan results repeat in every inform until the next scan: an unchanged
         // neighbour heard again (see `same_neighbor`) is written once a minute (last_seen),
-        // an unchanged spectrum row once an hour. What the AP no longer reports is forgotten here.
+        // a spectrum row when it or its scan is new (`ts` is when the scan ran, so an
+        // old scan reported on does not pass for a recent one). What the AP no longer
+        // reports is forgotten here.
         let rows = self.written.neighbors.entry(s.ap.mac).or_default();
         for mut n in neighbors {
             // When the scan heard it, which is when it was last seen as it is: an entry
@@ -2125,16 +2136,70 @@ impl Engine {
         }
         rows.retain(|_, r| r.seen == ts);
         let radios = self.written.spectrum.entry(s.ap.mac).or_default();
-        for (radio, channels) in spectrum {
+        // Per radio, the channels the AP lists now, in all its scans of it (see the DELETE below).
+        let mut listed: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+        for survey in &spectrum {
+            listed.entry(survey.radio.clone()).or_default().extend(survey.channels.iter().map(|c| c.channel));
+        }
+        // A radio's rows to tidy (see below): one written now, or one whose channels as last
+        // reported (or none, after a restart) are not all listed now.
+        let mut wrote: std::collections::BTreeSet<String> = listed
+            .iter()
+            .filter(|(radio, now)| radios.get(radio.as_str()).is_none_or(|rows| rows.keys().any(|ch| !now.contains(ch))))
+            .map(|(radio, _)| radio.clone())
+            .collect();
+        for model::Survey { radio, at, channels } in spectrum {
             let rows = slot(radios, radio.as_str(), Rows::new);
+            // Dated by the scan, or, without its age, by the inform that first reported it: a
+            // scan is one, so any of its channels changed (or one more listed) makes all of it
+            // new. Another scan is a change.
+            let same = |(wat, wd, w): &ScanRow, (at, d, c): &ScanRow| {
+                w == c && match (wat, at) {
+                    (Some(a), Some(b)) => (a - b).abs() < SCAN_TIME_SLACK,
+                    (None, None) => wd == d,
+                    _ => false,
+                }
+            };
+            let rescanned = at.is_none() && !rows.is_empty() && channels.iter().any(|c| rows.get(&c.channel).is_none_or(|r| r.value.0.is_some() || r.value.2 != *c));
+            // With nothing kept of it (after a restart), only the table tells: see below.
+            let unknown = (at.is_none() && rows.is_empty()).then(|| serde_json::to_string(&channels.iter().map(|c| c.channel).collect::<Vec<_>>()).expect("integers"));
             for c in channels {
-                let Some(c) = report(rows, c, |c| &c.channel, ts, ts, SPECTRUM_REFRESH_SECS, |written, c| written == c) else { continue };
+                let dated = at.unwrap_or_else(|| rows.get(&c.channel).filter(|r| !rescanned && r.value.0.is_none() && r.value.2 == c).map_or(ts, |r| r.value.1));
+                let Some((_, stamp, c)) = report(rows, (at, dated, c), |(_, _, c)| &c.channel, ts, ts, SPECTRUM_REFRESH_SECS, same) else { continue };
+                let stamp = *stamp;
+                // A scan without its age keeps the date the table has for the same figures: what
+                // is kept here of it is lost at a restart, the table's is not (?9: undated, and
+                // not seen to be another scan).
                 self.writer.exec(
                     Db::Config,
-                    "INSERT OR REPLACE INTO spectrum (ap_mac, radio, channel, width, utilization, interference, other_bss_count, ts) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                    vec![mac(), Sql::Text(radio.clone()), Sql::Integer(c.channel), c.width.into(), c.utilization.into(), c.interference.into(), c.other_bss_count.into(), Sql::Integer(ts)],
+                    "INSERT INTO spectrum (ap_mac, radio, channel, width, utilization, interference, other_bss_count, ts) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+                     ON CONFLICT (ap_mac, radio, channel) DO UPDATE SET width = excluded.width, utilization = excluded.utilization, interference = excluded.interference, \
+                     other_bss_count = excluded.other_bss_count, ts = CASE WHEN ?9 AND spectrum.width IS excluded.width AND spectrum.utilization IS excluded.utilization \
+                     AND spectrum.interference IS excluded.interference AND spectrum.other_bss_count IS excluded.other_bss_count THEN MIN(spectrum.ts, excluded.ts) ELSE excluded.ts END",
+                    vec![mac(), Sql::Text(radio.clone()), Sql::Integer(c.channel), c.width.into(), c.utilization.into(), c.interference.into(), c.other_bss_count.into(), Sql::Integer(stamp), Sql::Integer(i64::from(at.is_none() && !rescanned))],
+                );
+                wrote.insert(radio.clone());
+            }
+            // Each channel of a scan without its age kept the table's date for the same figures;
+            // if any of them had new ones (dated now), it is another scan, so all of it is new.
+            if let Some(listed) = unknown {
+                self.writer.exec(
+                    Db::Config,
+                    "UPDATE spectrum SET ts = ?3 WHERE ap_mac = ?1 AND radio = ?2 AND channel IN (SELECT value FROM json_each(?4)) \
+                     AND EXISTS (SELECT 1 FROM spectrum WHERE ap_mac = ?1 AND radio = ?2 AND ts = ?3)",
+                    vec![mac(), Sql::Text(radio.clone()), Sql::Integer(ts), Sql::Text(listed)],
                 );
             }
+        }
+        // A scan replaces the one before whole. The AP lists its latest scan of a radio, so a
+        // channel it lists no longer is an earlier scan's (rows are by channel, so they would
+        // stay, and a plan would mix two scans, an 80 MHz one's and a 20 MHz one's say), or an
+        // older apctl's, or one now left out (a placeholder): it goes. Those it lists are written
+        // over. All of a radio's scans count (an AP listing the radio twice). A radio with no
+        // scan left at all (every channel left out) is no new scan: its rows stay, and age.
+        for radio in wrote {
+            let channels = serde_json::to_string(&listed[&radio]).expect("integers");
+            self.writer.exec(Db::Config, "DELETE FROM spectrum WHERE ap_mac = ?1 AND radio = ?2 AND channel NOT IN (SELECT value FROM json_each(?3))", vec![mac(), Sql::Text(radio), Sql::Text(channels)]);
         }
         radios.retain(|_, rows| {
             rows.retain(|_, r| r.seen == ts);
@@ -4241,6 +4306,133 @@ mod tests {
         h.engine.handle(Input::Tick(400));
         assert_eq!(stored(client).0, 105);
         assert!(h.engine.written.clients.is_empty(), "nothing kept of a client gone");
+    }
+
+    #[test]
+    fn a_scan_row_is_dated_by_the_scan_and_written_again_only_for_another() {
+        let mut h = harness();
+        // At inform time `ts`, a scan `age` seconds old that found the channel `util`% busy.
+        let feed = |h: &mut Harness, ts: Ts, age: i64, util: i64| {
+            let mut p = inform(AP1, 1000 + ts, &[]);
+            p["radio_table"] = json!([{ "radio": "na", "spectrum_table_time": age, "spectrum_table": [{ "channel": 36, "width": 80, "utilization": util, "interference": -90, "total_samples": 0 }] }]);
+            h.engine.handle(Input::Inform { ts, payload: p });
+        };
+        let row = |h: &Harness| -> (i64, i64) {
+            flushed(&h.writer);
+            h.store.read(Db::Config, |c| Ok(c.query_row("SELECT ts, utilization FROM spectrum", [], |r| Ok((r.get(0)?, r.get(1)?)))?)).unwrap()
+        };
+        feed(&mut h, 10_000, 600, 5);
+        assert_eq!(row(&h), (9_400, 5), "when it ran");
+        // The same scan 15 minutes on (its age a second off): not written again.
+        feed(&mut h, 10_900, 1_501, 5);
+        assert_eq!(row(&h), (9_400, 5));
+        // Another scan within the hour with the same figures, and one with others.
+        feed(&mut h, 11_000, 60, 5);
+        assert_eq!(row(&h), (10_940, 5));
+        feed(&mut h, 11_500, 30, 9);
+        assert_eq!(row(&h), (11_470, 9));
+        // A row lost (a batch that failed) comes back within the hour, dated by its scan still.
+        h.writer.exec(Db::Config, "DELETE FROM spectrum", vec![]);
+        feed(&mut h, 11_600, 130, 9);
+        flushed(&h.writer);
+        let n: i64 = h.store.read(Db::Config, |c| Ok(c.query_row("SELECT COUNT(*) FROM spectrum", [], |r| r.get(0))?)).unwrap();
+        assert_eq!(n, 0, "the same scan: not written again yet");
+        feed(&mut h, 15_100, 3_630, 9);
+        assert_eq!(row(&h), (11_470, 9));
+        // Without its age (counted samples alone), dated by the inform that first reported it,
+        // and written again hourly with that date, so an old scan ages; new figures, a new date.
+        let undated = |h: &mut Harness, ts: Ts, util: i64| {
+            let mut p = inform(AP1, 1000 + ts, &[]);
+            p["radio_table"] = json!([{ "radio": "na", "spectrum_table": [{ "channel": 36, "width": 80, "utilization": util, "interference": -90, "total_samples": 120 }] }]);
+            h.engine.handle(Input::Inform { ts, payload: p });
+        };
+        undated(&mut h, 12_000, 7);
+        assert_eq!(row(&h), (12_000, 7));
+        undated(&mut h, 12_100, 7);
+        h.writer.exec(Db::Config, "DELETE FROM spectrum", vec![]);
+        undated(&mut h, 15_500, 7);
+        flushed(&h.writer);
+        let n: i64 = h.store.read(Db::Config, |c| Ok(c.query_row("SELECT COUNT(*) FROM spectrum", [], |r| r.get(0))?)).unwrap();
+        assert_eq!(n, 0, "not every inform");
+        undated(&mut h, 15_600, 7);
+        assert_eq!(row(&h), (12_000, 7), "the hour's write keeps its date");
+        undated(&mut h, 15_700, 8);
+        assert_eq!(row(&h), (15_700, 8));
+        // After a restart (nothing kept in memory), the table's date for the same figures stands.
+        h.engine.written.spectrum.clear();
+        undated(&mut h, 16_000, 8);
+        assert_eq!(row(&h), (15_700, 8), "a restart does not make it new");
+        h.engine.written.spectrum.clear();
+        undated(&mut h, 16_100, 9);
+        assert_eq!(row(&h), (16_100, 9));
+        // A scan is one: a channel whose figures did not change is new with the rest of it.
+        let undated2 = |h: &mut Harness, ts: Ts, util36: i64, util52: i64| {
+            let mut p = inform(AP1, 1000 + ts, &[]);
+            let ch = |ch: i64, util: i64| json!({ "channel": ch, "width": 80, "utilization": util, "interference": -90, "total_samples": 120 });
+            p["radio_table"] = json!([{ "radio": "na", "spectrum_table": [ch(36, util36), ch(52, util52)] }]);
+            h.engine.handle(Input::Inform { ts, payload: p });
+        };
+        let dates = |h: &Harness| -> Vec<(i64, i64)> {
+            flushed(&h.writer);
+            h.store.read(Db::Config, |c| Ok(c.prepare("SELECT channel, ts FROM spectrum ORDER BY channel")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?)).unwrap()
+        };
+        undated2(&mut h, 17_000, 9, 2);
+        assert_eq!(dates(&h), [(36, 17_000), (52, 17_000)]);
+        undated2(&mut h, 18_000, 9, 2);
+        assert_eq!(dates(&h), [(36, 17_000), (52, 17_000)], "the same scan");
+        undated2(&mut h, 19_000, 10, 2);
+        assert_eq!(dates(&h), [(36, 19_000), (52, 19_000)], "52 read the same in the next scan");
+        // So too after a restart, the table telling what is new.
+        h.engine.written.spectrum.clear();
+        undated2(&mut h, 20_000, 11, 2);
+        assert_eq!(dates(&h), [(36, 20_000), (52, 20_000)], "52 is of the new scan too");
+        h.engine.written.spectrum.clear();
+        undated2(&mut h, 21_000, 11, 2);
+        assert_eq!(dates(&h), [(36, 20_000), (52, 20_000)], "the same scan keeps its date");
+    }
+
+    #[test]
+    fn a_new_scan_replaces_the_one_before_whole() {
+        let mut h = harness();
+        // At inform time `ts`, a 5 GHz scan `age` seconds old of these channels and widths.
+        let feed = |h: &mut Harness, ts: Ts, age: i64, channels: &[(i64, i64)]| {
+            let mut p = inform(AP1, 1000 + ts, &[]);
+            let table: Vec<Value> = channels.iter().map(|(ch, w)| json!({ "channel": ch, "width": w, "utilization": 5, "interference": -90, "total_samples": 0 })).collect();
+            p["radio_table"] = json!([{ "radio": "na", "spectrum_table_time": age, "spectrum_table": table }]);
+            h.engine.handle(Input::Inform { ts, payload: p });
+        };
+        let rows = |h: &Harness| -> Vec<(i64, i64, i64)> {
+            flushed(&h.writer);
+            h.store
+                .read(Db::Config, |c| Ok(c.prepare("SELECT channel, width, ts FROM spectrum ORDER BY channel, width")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?))
+                .unwrap()
+        };
+        // An 80 MHz scan of 36 and 52, then a 20 MHz one of 36-48: the 80 MHz one's 52 goes.
+        feed(&mut h, 10_000, 60, &[(36, 80), (52, 80)]);
+        assert_eq!(rows(&h), [(36, 80, 9_940), (52, 80, 9_940)]);
+        feed(&mut h, 20_000, 60, &[(36, 20), (40, 20), (44, 20), (48, 20)]);
+        assert_eq!(rows(&h), [(36, 20, 19_940), (40, 20, 19_940), (44, 20, 19_940), (48, 20, 19_940)]);
+        // The same scan reported again, and its hourly rewrite, keep it whole.
+        feed(&mut h, 20_015, 76, &[(36, 20), (40, 20), (44, 20), (48, 20)]);
+        feed(&mut h, 23_700, 3_760, &[(36, 20), (40, 20), (44, 20), (48, 20)]);
+        assert_eq!(rows(&h).len(), 4);
+        // A row an older apctl dated by the inform, after the next scan ran: it goes too.
+        h.writer.exec(Db::Config, "INSERT INTO spectrum (ap_mac, radio, channel, width, ts) VALUES (?1, 'na', 100, 80, 30000)", vec![Sql::Text(AP1.into())]);
+        feed(&mut h, 40_000, 15_000, &[(36, 20)]);
+        assert_eq!(rows(&h), [(36, 20, 25_000)]);
+        // The same scan listed again without a channel (nothing else changed): that one goes at once.
+        feed(&mut h, 40_015, 15_015, &[(36, 20), (40, 20)]);
+        feed(&mut h, 40_030, 15_030, &[(36, 20)]);
+        assert_eq!(rows(&h), [(36, 20, 25_000)]);
+        // An AP listing the radio twice, each with a scan of its own: neither takes the other's rows.
+        let mut p = inform(AP1, 1000 + 50_000, &[]);
+        let table = |channels: &[i64]| -> Vec<Value> { channels.iter().map(|ch| json!({ "channel": ch, "width": 20, "utilization": 5, "interference": -90 })).collect() };
+        p["radio_table"] = json!([
+            { "radio": "na", "spectrum_table_time": 60, "spectrum_table": table(&[36, 40]) },
+            { "radio": "na", "spectrum_table_time": 3_000, "spectrum_table": table(&[100, 104]) },
+        ]);
+        h.engine.handle(Input::Inform { ts: 50_000, payload: p });
+        assert_eq!(rows(&h).iter().map(|r| r.0).collect::<Vec<_>>(), [36, 40, 100, 104]);
     }
 
     #[test]

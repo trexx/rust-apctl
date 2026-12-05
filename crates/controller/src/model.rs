@@ -425,8 +425,19 @@ fn wifi_gen(sta: &Value) -> Option<&'static str> {
 #[derive(Debug, Default)]
 pub struct Scans {
     pub neighbors: Vec<NeighborSample>,
-    /// Per radio, the channels with survey samples (none until a spectrum scan runs).
-    pub spectrum: Vec<(String, Vec<SpectrumSample>)>,
+    /// Per radio, its latest spectrum scan (none until one runs).
+    pub spectrum: Vec<Survey>,
+}
+
+/// A radio's latest spectrum (channel survey) scan, as the AP reports it in
+/// every inform until the next.
+#[derive(Debug)]
+pub struct Survey {
+    pub radio: String,
+    /// When it ran, as the AP says (`spectrum_table_time` is its age), if it does.
+    pub at: Option<Ts>,
+    /// The channels it measured.
+    pub channels: Vec<SpectrumSample>,
 }
 
 /// Parses an inform payload, without its scans (for tests that want the
@@ -542,22 +553,30 @@ pub fn parse_with_scans(ts: Ts, p: &Value) -> anyhow::Result<(Snapshot, Scans)> 
             });
         }
         let Some(radio) = radio else { continue };
+        // A radio that has scanned says how long ago (`spectrum_table_time`); before that its
+        // table only lists the channels it has. `total_samples` alone is no sign: a U6-Mesh
+        // on 8.8 reports 0 for every channel of a scan that measured them (the official
+        // controller reads no such field), but more than 0 is one. A table that counts
+        // samples on some channels did not survey the others.
+        let table = r["spectrum_table"].as_array().map_or(&[][..], Vec::as_slice);
+        let age = int(&r["spectrum_table_time"]);
+        let samples = |c: &Value| int(&c["total_samples"]).unwrap_or(0);
+        let counted = table.iter().any(|c| samples(c) > 0);
         let mut surveyed = Vec::new();
-        for c in r["spectrum_table"].as_array().into_iter().flatten() {
+        for c in table.iter().filter(|c| if counted { samples(c) > 0 } else { age.is_some() }) {
             let Some(channel) = int(&c["channel"]) else { continue };
-            if int(&c["total_samples"]).unwrap_or(0) == 0 {
-                continue; // no survey has run for this channel
+            // An interference level of 0 dBm or more is no reading (a placeholder): none is that
+            // loud. With it, a utilization of 0 is a placeholder's too.
+            let interference_raw = int(&c["interference"]);
+            let placeholder = interference_raw.is_some_and(|i| i >= 0);
+            let (utilization, interference) = (int(&c["utilization"]).filter(|u| !(placeholder && *u == 0)), interference_raw.filter(|_| !placeholder));
+            if utilization.is_none() && interference.is_none() {
+                continue; // nothing measured on this channel
             }
-            surveyed.push(SpectrumSample {
-                channel,
-                width: int(&c["width"]),
-                utilization: int(&c["utilization"]),
-                interference: int(&c["interference"]),
-                other_bss_count: int(&c["other_bss_count"]),
-            });
+            surveyed.push(SpectrumSample { channel, width: int(&c["width"]), utilization, interference, other_bss_count: int(&c["other_bss_count"]) });
         }
         if !surveyed.is_empty() {
-            spectrum.push((radio.clone(), surveyed));
+            spectrum.push(Survey { radio: radio.clone(), at: age.map(|a| ts - a.clamp(0, ts.max(0))), channels: surveyed });
         }
         let ath = &r["athstats"];
         // Channel, width and power all from the same VAP.
@@ -790,6 +809,35 @@ pub(crate) mod tests {
         });
         let (s, scans) = parse_with_scans(1000, &p).unwrap();
         assert_eq!((s.vaps[0].bssid.as_str(), scans.neighbors[0].bssid.as_str()), ("02:ab:00:00:00:01", "02:cd:00:00:00:01"));
+    }
+
+    #[test]
+    fn a_scanned_spectrum_table_is_kept_though_it_counts_no_samples() {
+        use serde_json::json;
+        // As a U6-Mesh on 8.8 reports a scan: measured, yet `total_samples` 0 throughout.
+        let row = |ch: i64, util: i64, interf: i64| json!({ "channel": ch, "width": 20, "utilization": util, "interference": interf, "other_bss_count": 0, "total_samples": 0 });
+        let p = |time: Option<i64>| {
+            let mut r = json!({ "radio": "ng", "spectrum_table": [row(1, 8, -86), row(6, 4, -83), { "channel": 11, "width": 20, "interference": 0 }, row(13, 0, 0)] });
+            if let Some(t) = time {
+                r["spectrum_table_time"] = json!(t);
+            }
+            json!({ "mac": "02:00:00:00:00:01", "radio_table": [r] })
+        };
+        let (_, scans) = parse_with_scans(100_000, &p(Some(56667))).unwrap();
+        let [Survey { radio, at, channels }] = &scans.spectrum[..] else { panic!("{:?}", scans.spectrum) };
+        let got: Vec<_> = channels.iter().map(|c| (c.channel, c.utilization, c.interference)).collect();
+        assert_eq!((radio.as_str(), *at, got), ("ng", Some(100_000 - 56667), vec![(1, Some(8), Some(-86)), (6, Some(4), Some(-83))]), "dated by its age; a channel with no figures (0 dBm is none, and 0% beside it) is left out");
+        // A radio that has not scanned lists its channels only.
+        assert!(parse_with_scans(100_000, &p(None)).unwrap().1.spectrum.is_empty());
+        // Without the age, a channel that counted samples shows a scan ran (undated). Then the
+        // channels it counted none on were not surveyed, with or without the age.
+        for time in [None, Some(56667)] {
+            let mut q = p(time);
+            q["radio_table"][0]["spectrum_table"][0]["total_samples"] = json!(120);
+            let (_, scans) = parse_with_scans(100_000, &q).unwrap();
+            let got: Vec<_> = scans.spectrum.iter().map(|s| (s.at, s.channels.iter().map(|c| c.channel).collect::<Vec<_>>())).collect();
+            assert_eq!(got, [(time.map(|t| 100_000 - t), vec![1])], "{time:?}");
+        }
     }
 
     #[test]

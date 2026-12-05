@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::api::{ApiError, AppState, Json, Query, read};
 use crate::clock;
 use crate::engine::Live;
+use crate::model::{Ts, hardware_num, same_hardware};
 use crate::series::own_bssid_map;
 use crate::store::Db;
 
@@ -37,7 +38,7 @@ fn block(radio: &str, primary: i64, width: i64) -> Block {
     }
     // 5 GHz: channels are grouped by width from these group starts.
     let starts: &[i64] = match width {
-        w if w >= 160 => &[36, 100],
+        w if w >= 160 => &[36, 100, 149],
         80 => &[36, 52, 100, 116, 132, 149],
         40 => &[36, 44, 52, 60, 100, 108, 116, 124, 132, 140, 149, 157],
         _ => &[],
@@ -46,6 +47,16 @@ fn block(radio: &str, primary: i64, width: i64) -> Block {
     let first = starts.iter().copied().rfind(|s| primary >= *s && primary < s + span * 4).unwrap_or(primary);
     let lo = 5000.0 + 5.0 * first as f64 - 10.0;
     Block { primary, width, lo, hi: lo + width as f64 }
+}
+
+/// The same air: the same span, whatever primary channel.
+fn same_block(a: &Block, b: &Block) -> bool {
+    (a.lo - b.lo).abs() < 1.0 && (a.hi - b.hi).abs() < 1.0
+}
+
+/// `a` lies within `b` (or is it).
+fn inside(a: &Block, b: &Block) -> bool {
+    b.lo <= a.lo + 1.0 && a.hi <= b.hi + 1.0
 }
 
 fn overlap(a: &Block, lo: f64, hi: f64) -> bool {
@@ -227,10 +238,10 @@ pub async fn compute_plan(s: &AppState, radio: String, dfs: bool, allowed: Optio
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         // Scans as recent as the networks heard.
-        let mut stmt = c.prepare("SELECT ap_mac, channel, width, interference, utilization FROM spectrum WHERE radio = ?1 AND ts >= ?2")?;
+        let mut stmt = c.prepare("SELECT ap_mac, ts, channel, width, interference, utilization FROM spectrum WHERE radio = ?1 AND ts >= ?2")?;
         let sp = stmt
-            .query_map(rusqlite::params![r2, since], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, Option<f64>>(3)?, r.get::<_, Option<f64>>(4)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+            .query_map(rusqlite::params![r2, since], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
+            .collect::<rusqlite::Result<Vec<ScanRow>>>()?;
         Ok((n, sp))
     })
     .await?;
@@ -240,18 +251,213 @@ pub async fn compute_plan(s: &AppState, radio: String, dfs: bool, allowed: Optio
         tokio::task::spawn_blocking(move || threats.used_bssids(&store, now)).await??
     };
     // What the plan needs from `live`, copied so the lock is not held while it is worked out.
-    let (aps, own_bssids) = plan_inputs(&s.live.read().unwrap(), &radio, &used);
-    let work = move || plan_channels(radio, dfs, allowed, pinned, aps, own_bssids, neigh, spectrum);
+    let (aps, own_bssids, clients) = plan_inputs(&s.live.read().unwrap(), &radio, &used, since);
+    // What each AP measured of other networks' use of its air while it served
+    // (`cu_interf`), per channel, over the week the neighbours are read for. AP by
+    // AP: a seek on the primary key to its week, where the band and a time alone
+    // would read the whole table (30 days of it).
+    let (r3, macs): (String, Vec<String>) = (radio.clone(), aps.iter().map(|a| a.mac.clone()).collect());
+    let radio_rows = read(&s.store, Db::Metrics, move |c| {
+        let mut stmt = c.prepare("SELECT mac, ts, channel, bw, cu_interf FROM radio_stats_5m WHERE mac = ?1 AND radio = ?2 AND ts >= ?3 AND cu_interf IS NOT NULL ORDER BY ts")?;
+        let mut rows: Vec<RadioRow> = Vec::new();
+        for mac in &macs {
+            let ap = stmt.query_map(rusqlite::params![mac, r3, since], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
+            rows.extend(ap.collect::<rusqlite::Result<Vec<RadioRow>>>()?);
+        }
+        Ok(rows)
+    })
+    .await?;
+    let work = move || {
+        let realized = realized(&radio, &radio_rows, now);
+        let neigh = not_our_clients(neigh, &own_bssids, &clients, &aps, &served_blocks(&radio, &radio_rows));
+        let scans = not_own_air(&radio, spectrum, &radio_rows, &aps, &realized);
+        let measured = Measured { scans, realized };
+        plan_channels(radio, dfs, allowed, pinned, aps, own_bssids, neigh, measured)
+    };
     Ok(tokio::task::spawn_blocking(work).await?)
 }
 
+/// The networks heard that a plan counts: not one that a client of the band
+/// (connected on it this week, as last seen) runs (a BSSID next to the client's MAC, see [`same_hardware`], as an
+/// alarm hub's network or a TV's Wi-Fi Direct is), as its own AP hears it on
+/// the AP's primary channel, or one it served on this week (`served`: a row keeps the
+/// channel it was heard on until the AP scans again). It shares the client's radio, so it is on whatever channel
+/// that AP is, and no move of that AP gets away from it. Others hear it as any
+/// network (it is on that AP's channel); one a client on the other band runs, or
+/// on a second radio of the band (a mesh node's), is on a channel of its own.
+fn not_our_clients(rows: Vec<NeighborRow>, own: &HashMap<String, String>, clients: &[Connected], aps: &[PlanAp], served: &HashMap<String, Vec<Block>>) -> Vec<NeighborRow> {
+    let clients: Vec<(u64, Mac)> = clients.iter().map(|(c, ap)| (hardware_num(c), *ap)).collect();
+    let on: HashMap<Mac, Vec<Block>> = aps
+        .iter()
+        .filter_map(|a| Some((a.mac.parse::<Mac>().ok()?, std::iter::once(a.current).chain(served.get(&a.mac).into_iter().flatten().copied()).collect())))
+        .collect();
+    let followed = |(by, bssid, _, freq, bw, _): &NeighborRow| {
+        let (Ok(by), Ok(b)) = (by.parse::<Mac>(), bssid.parse::<Mac>()) else { return false };
+        // A client's, heard on its AP's primary channel (or not known to be elsewhere): its
+        // radio is tuned there, so at 20 MHz the network is centred on it, wider it holds it.
+        // (A mere overlap is not enough: on 2.4 GHz, channels 5-9 all overlap 6.)
+        let on_primary = |blk: &Block, f: f64, width: f64| {
+            let p = if blk.lo < 3000.0 { 2407.0 } else { 5000.0 } + 5.0 * blk.primary as f64;
+            if width <= 20.0 { (f - p).abs() < 1.0 } else { f - width / 2.0 < p && p < f + width / 2.0 }
+        };
+        clients.iter().any(|(c, ap)| *ap == by && same_hardware(hardware_num(&b), *c))
+            && on.get(&by).is_none_or(|blocks| freq.is_none_or(|f| blocks.iter().any(|blk| on_primary(blk, f, bw.unwrap_or(20.0)))))
+    };
+    rows.into_iter().filter(|r| own.contains_key(&r.1) || !followed(r)).collect()
+}
+
+/// A radio's spectrum scan rows: AP, when it scanned, channel, width, interference (dBm) and utilization (%).
+type ScanRow = (String, Ts, i64, Option<i64>, Option<f64>, Option<f64>);
+
+/// The scan rows as a plan counts them: within the block an AP was serving on when
+/// it scanned, which hear its own network and clients too, without their utilization
+/// where what it measured serving there (`realized`, an hour or more) stands for it.
+/// Their interference stays: it is the only measure there is, and a block the AP
+/// is not on now costs a share for it (see `air`; on the block it is on, what it
+/// measured serving stands for both). The blocks it may have been on are
+/// found from its 5-minute figures (in AP and time order, stamped with the start of
+/// their 5 minutes, each with the channel at their end): the one for the scan's time,
+/// and the one before it, the channel at its start (Channel AI moves an AP within a
+/// minute of its scan); else the nearest within a quarter of an hour (a gap in them);
+/// or, for a scan newer than its figures (one just run, before the next roll-up), the
+/// block it is on now and its last figure's.
+fn not_own_air(radio: &str, scans: Vec<ScanRow>, rows: &[RadioRow], aps: &[PlanAp], realized: &HashMap<String, Vec<Realized>>) -> Vec<SpectrumRow> {
+    let by_ap: HashMap<&str, &[RadioRow]> = rows.chunk_by(|a, b| a.0 == b.0).map(|c| (c[0].0.as_str(), c)).collect();
+    let on = |r: &RadioRow| row_block(radio, r);
+    let served = |ap: &str, ts: Ts| -> Vec<Block> {
+        let rows = by_ap.get(ap).copied().unwrap_or_default();
+        let i = rows.partition_point(|r| r.1 <= ts);
+        if i == rows.len() && rows.last().is_none_or(|r| ts >= r.1 + 300) {
+            let last = rows.last().filter(|r| ts < r.1 + 300 + 900).and_then(on);
+            return aps.iter().find(|a| a.mac == ap).map(|a| a.current).into_iter().chain(last).collect();
+        }
+        if let Some(k) = i.checked_sub(1).filter(|&k| ts < rows[k].1 + 300) {
+            let before = k.checked_sub(1).map(|j| &rows[j]).filter(|r| r.1 == rows[k].1 - 300);
+            return on(&rows[k]).into_iter().chain(before.and_then(on)).collect();
+        }
+        let apart = |r: &RadioRow| if ts < r.1 { r.1 - ts } else { ts - (r.1 + 300) };
+        [i.checked_sub(1), Some(i)].into_iter().flatten().filter_map(|k| rows.get(k)).filter(|r| apart(r) <= 900).min_by_key(|r| apart(r)).and_then(on).into_iter().collect()
+    };
+    let measured = |ap: &str, b: &Block| realized.get(ap).is_some_and(|v| v.iter().any(|r| same_block(&r.block, b)));
+    scans
+        .into_iter()
+        .map(|(ap, ts, ch, width, interference, util)| {
+            let scanned = block(radio, ch, width.unwrap_or(20));
+            // Within it: a wider scan (an 80 MHz one of an AP on 20) measures others' air as well.
+            let own = served(&ap, ts).iter().any(|b| inside(&scanned, b) && measured(&ap, b));
+            (ap, ch, width, interference, util.filter(|_| !own))
+        })
+        .collect()
+}
+
+/// A radio's 5-minute figures: AP, time, channel, width and `cu_interf`.
+type RadioRow = (String, Ts, Option<f64>, Option<f64>, f64);
+
+/// The channel block of a 5-minute figure (at 2.4 GHz always 20 MHz; 80 if its width is not known).
+fn row_block(radio: &str, (_, _, ch, bw, _): &RadioRow) -> Option<Block> {
+    Some(block(radio, ch.map(|c| c as i64)?, if radio == "ng" { 20 } else { bw.map_or(80, |w| w as i64) }))
+}
+
+/// Each AP's blocks of the week, from its 5-minute figures however few: those it served
+/// on, each primary channel it had in them.
+fn served_blocks(radio: &str, rows: &[RadioRow]) -> HashMap<String, Vec<Block>> {
+    let mut out: HashMap<String, Vec<Block>> = HashMap::new();
+    for r in rows {
+        let Some(b) = row_block(radio, r) else { continue };
+        let v = out.entry(r.0.clone()).or_default();
+        if !v.iter().any(|x| x.primary == b.primary && same_block(x, &b)) {
+            v.push(b);
+        }
+    }
+    out
+}
+
+/// The least an AP must have spent on a channel (5-minute figures) for what it measured there to count.
+const REALIZED_MIN_SAMPLES: usize = 12;
+
+/// What an AP measured of other networks' use of a channel block's air while
+/// it served there: the upper quartile of `cu_interf` (percent of airtime), as
+/// the official Radio AI reads it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Realized {
+    block: Block,
+    load: f64,
+    /// Measured on the block it is on now, since it moved there (within a day).
+    now: bool,
+}
+
+/// Each AP's [`Realized`] blocks from its radio's figures (in AP and time order).
+fn realized(radio: &str, rows: &[RadioRow], now: Ts) -> HashMap<String, Vec<Realized>> {
+    let p75 = |mut v: Vec<f64>| -> Option<f64> {
+        if v.len() < REALIZED_MIN_SAMPLES {
+            return None;
+        }
+        v.sort_by(f64::total_cmp);
+        Some(v[(v.len() * 3).div_ceil(4) - 1])
+    };
+    let mut out: HashMap<String, Vec<Realized>> = HashMap::new();
+    for chunk in rows.chunk_by(|a, b| a.0 == b.0) {
+        let at = |r: &RadioRow| row_block(radio, r);
+        let on = |r: &RadioRow, b: &Block| at(r).is_some_and(|a| same_block(&a, b));
+        let mut found = Vec::new();
+        // The run on its latest block (whatever primary channel in it), if that is now (it still reports) and within a day.
+        if let Some(last) = chunk.last().filter(|r| r.1 >= now - 1800)
+            && let Some(here) = at(last)
+        {
+            // Back to where it left the block, or to a gap of more than a quarter of an hour
+            // in its figures (it was down): what came before is not now.
+            let mut run: Vec<f64> = Vec::new();
+            let mut after: Option<Ts> = None;
+            for r in chunk.iter().rev() {
+                if !on(r, &here) || r.1 < now - 86400 || after.is_some_and(|a| a - r.1 > 900) {
+                    break;
+                }
+                run.push(r.4);
+                after = Some(r.1);
+            }
+            if let Some(load) = p75(run) {
+                found.push(Realized { block: here, load, now: true });
+            }
+        }
+        // Every block it was on this week, one entry each (the latest primary channel in it named).
+        let mut by: Vec<(Block, Vec<f64>)> = Vec::new();
+        for r in chunk {
+            let Some(b) = at(r) else { continue };
+            match by.iter_mut().find(|(k, _)| same_block(k, &b)) {
+                Some((k, v)) => {
+                    *k = b;
+                    v.push(r.4);
+                }
+                None => by.push((b, vec![r.4])),
+            }
+        }
+        for (b, v) in by {
+            if let Some(load) = p75(v) {
+                found.push(Realized { block: b, load, now: false });
+            }
+        }
+        out.insert(chunk[0].0.clone(), found);
+    }
+    out
+}
+
+/// What the APs measured of the air: their scans, and their figures while serving.
+#[derive(Default)]
+struct Measured {
+    /// AP, channel, width, interference (dBm) and utilization (%), per channel scanned.
+    scans: Vec<SpectrumRow>,
+    realized: HashMap<String, Vec<Realized>>,
+}
+
 /// What a plan for `radio` takes from `live`: the APs online now with the band,
-/// and our BSSIDs (BSSID → AP): the live VAPs', then those `used` names. An AP
-/// that is offline (down since before a restart too), or a BSSID of ours no
-/// longer broadcast (a removed SSID's), is neither moved nor counted as a
-/// neighbour: what the others hear of it belongs to no AP in the plan, so it
-/// steers nothing.
-fn plan_inputs(live: &Live, radio: &str, used: &[crate::threats::UsedBss]) -> (Vec<PlanAp>, HashMap<String, String>) {
+/// our BSSIDs (BSSID → AP): the live VAPs', then those `used` names, and the
+/// clients last seen on the band since `since` (the week the neighbours are read
+/// for: one reconnecting as the plan runs, say after the scan, is one), each with
+/// the AP it was last on. An AP that is offline (down since before a restart too),
+/// or a BSSID of ours no longer broadcast (a removed SSID's), is neither moved
+/// nor counted as a neighbour: what the others hear of it belongs to no AP in
+/// the plan, so it steers nothing.
+fn plan_inputs(live: &Live, radio: &str, used: &[crate::threats::UsedBss], since: Ts) -> (Vec<PlanAp>, HashMap<String, String>, Vec<Connected>) {
     let state = live.state.as_deref();
     let country = state.map_or(apcfg::DEFAULT_COUNTRY, crate::settings::country);
     // The APs' records in the settings, found once (the first of a MAC listed twice, as `device_doc` finds it).
@@ -290,10 +496,34 @@ fn plan_inputs(live: &Live, radio: &str, used: &[crate::threats::UsedBss]) -> (V
         .collect();
     // Our APs' BSSIDs, to separate own signal from neighbours. The rows read are this
     // band's, so a BSSID of ours heard there is its AP's radio on the band.
-    (aps, own_bssid_map(live, used))
+    let clients = live.clients.values().filter(|v| v.last_seen >= since && v.sample.radio.as_deref() == Some(radio)).map(|v| (v.sample.mac, v.sample.ap_mac)).collect();
+    (aps, own_bssid_map(live, used), clients)
 }
 
 type NeighborRow = (String, String, Option<String>, Option<f64>, Option<f64>, Option<f64>);
+/// A client of the band, and the AP it was last on.
+type Connected = (Mac, Mac);
+/// Per AP, a figure per channel block measured.
+type PerBlock = Vec<Vec<(Block, f64)>>;
+/// Per AP, its scans' utilization per channel block scanned: none where the scan has none
+/// or it is left out (see `not_own_air`).
+type Scanned = Vec<Vec<(Block, Option<f64>)>>;
+
+/// The utilization an AP's scans found in block `b` (see [`measured_load`]). A scan
+/// within it that has none (or has it left out) counts as what the AP measured
+/// serving on a block holding it (`realized`), if it did; where nothing within it
+/// has a figure then, the overlapping channels' (on 2.4 GHz; on 5 GHz blocks only
+/// touch, so nothing, which counts as 0 as it always has).
+fn scanned_util(b: &Block, rows: &[(Block, Option<f64>)], realized: &[Realized]) -> f64 {
+    let figure = |sb: &Block, u: Option<f64>| u.or_else(|| realized.iter().filter(|r| inside(sb, &r.block)).map(|r| r.load).reduce(f64::max));
+    let is_within = |sb: &Block| b.lo <= sb.lo && sb.hi <= b.hi;
+    let within: Vec<f64> = rows.iter().filter(|(sb, _)| is_within(sb)).filter_map(|(sb, u)| figure(sb, *u)).collect();
+    if !within.is_empty() {
+        return within.iter().sum::<f64>() / within.len() as f64;
+    }
+    let some: Vec<(Block, f64)> = rows.iter().filter_map(|(sb, u)| Some((*sb, (*u)?))).collect();
+    measured_load(b, &some)
+}
 type SpectrumRow = (String, i64, Option<i64>, Option<f64>, Option<f64>);
 
 /// The greedy search behind [`compute_plan`], on data copied out of `live`.
@@ -307,7 +537,7 @@ fn plan_channels(
     aps: Vec<PlanAp>,
     own_bssids: HashMap<String, String>,
     neigh: Vec<NeighborRow>,
-    spectrum: Vec<SpectrumRow>,
+    measured: Measured,
 ) -> Plan {
     let n = aps.len();
     let index: HashMap<&str, usize> = aps.iter().enumerate().map(|(i, a)| (a.mac.as_str(), i)).collect();
@@ -332,13 +562,36 @@ fn plan_channels(
             }
         }
     }
-    // Measured load per AP: the channel blocks and what each costs.
-    let mut measured: Vec<Vec<(Block, f64)>> = (0..n).map(|_| Vec::new()).collect();
-    for (m, ch, width, interference, util) in spectrum {
+    // What each AP's scans measured: a scanned channel costs half its utilization (%)
+    // and half its interference's weight.
+    let (mut busy, mut interf): (Scanned, PerBlock) = ((0..n).map(|_| Vec::new()).collect(), (0..n).map(|_| Vec::new()).collect());
+    for (m, ch, width, interference, util) in measured.scans {
         let Some(&i) = index.get(m.as_str()) else { continue };
-        let load = util.unwrap_or(0.0) * 0.5 + interference.map_or(0.0, |i| weight(i) * 0.5);
-        measured[i].push((block(&radio, ch, width.unwrap_or(20)), load));
+        let b = block(&radio, ch, width.unwrap_or(20));
+        // A figure the scan has not (or that is left out, see `not_own_air`) is no 0.
+        busy[i].push((b, util));
+        interf[i].extend(interference.map(|x| (b, weight(x))));
     }
+    let realized: Vec<&[Realized]> = aps.iter().map(|a| measured.realized.get(&a.mac).map_or(&[][..], Vec::as_slice)).collect();
+    // What AP `i` would find of others' use of block `b`. What it measured serving
+    // there (`cu_interf`, a share of airtime as utilization is) stands for the
+    // utilization half. A scan of the block it is on hears its own network and
+    // clients as well, so there only what it measured serving counts (now, else this
+    // week): with no interference half, which leans to staying. Elsewhere the scan,
+    // its utilization raised to what it measured there this week, if more: a scan
+    // is a minute at night. What it measured serving a block counts for the blocks
+    // within it too (at a width it no longer has).
+    // As (the airtime in use, %; the interference's weight), each counting half.
+    let air = |i: usize, b: &Block| -> (f64, f64) {
+        let served = |now: bool| realized[i].iter().filter(|r| r.now == now && inside(b, &r.block)).map(|r| r.load).reduce(f64::max);
+        if same_block(b, &aps[i].current)
+            && let Some(load) = served(true).or_else(|| served(false))
+        {
+            return (load, 0.0);
+        }
+        let util = scanned_util(b, &busy[i], realized[i]);
+        (served(false).map_or(util, |s| s.max(util)), measured_load(b, &interf[i]))
+    };
     // Each AP's candidate blocks, worked out once: among the allowed ones, only
     // those the AP lists and the country allows it, so that the plan can be applied.
     let cands: Vec<Vec<Block>> = aps
@@ -377,7 +630,12 @@ fn plan_channels(
                 why.push((w, format!("your AP {} ({sig:.0} dBm)", aps[o].name.as_deref().unwrap_or(&aps[o].mac))));
             }
         }
-        total + measured_load(b, &measured[i])
+        let (busy, interference) = air(i, b);
+        if let Some(why) = why {
+            // Shown after "hears", as the networks are; only what weighs a point or more.
+            why.extend([(busy * 0.5, format!("the air busy {busy:.0}% of the time")), (interference * 0.5, format!("interference at {:.0} dBm", interference - 95.0))].into_iter().filter(|r| r.0 >= 1.0));
+        }
+        total + busy * 0.5 + interference * 0.5
     };
     let cost = |i: usize, b: &Block, placed: &[Block]| contributions(i, b, placed, None);
     // The cost with the four biggest reasons, for the plan shown.
@@ -404,12 +662,11 @@ fn plan_channels(
     // APs that must move: their channel is not one the settings allow (the
     // whole block at a wider width) or the country allows, and there is one
     // that is. A channel the planner would not pick itself (13, 165) may stay.
-    let same = |a: &Block, b: &Block| (a.lo - b.lo).abs() < 1.0 && (a.hi - b.hi).abs() < 1.0;
     let must: Vec<bool> = aps
         .iter()
         .enumerate()
         .map(|(i, ap)| {
-            let allowed_here = allowed.as_ref().is_none_or(|a| allowed_blocks(&radio, ap.width, a).iter().any(|b| same(b, &ap.current)));
+            let allowed_here = allowed.as_ref().is_none_or(|a| allowed_blocks(&radio, ap.width, a).iter().any(|b| same_block(b, &ap.current)));
             let legal_here = ap.legal.as_ref().is_none_or(|l| l.contains(&ap.current.primary));
             !is_pinned[i] && !cands[i].is_empty() && !(allowed_here && legal_here)
         })
@@ -529,7 +786,15 @@ mod tests {
         let used: Vec<crate::threats::UsedBss> = [("02:00:00:00:01:03", "02:00:00:00:00:03"), ("02:00:00:00:01:04", "02:00:00:00:00:01"), ("02:00:00:00:01:02", "02:00:00:00:00:09"), ("02:00:00:00:01:05", "")]
             .map(|(b, a)| (b.to_string(), a.to_string(), Some("Home".to_string())))
             .into();
-        let (aps, own) = plan_inputs(&live, "ng", &used);
+        // Clients: one on the band connected now, one gone since the week began (as a hub
+        // reconnecting is), one last seen before, and one on the other band.
+        for (n, radio, connected, last_seen) in [(1, "ng", true, 1000), (2, "ng", false, 900), (3, "ng", false, 100), (4, "na", true, 1000)] {
+            let sample = crate::model::ClientSample { mac: format!("00:11:22:33:44:0{n}").parse().unwrap(), ap_mac: "02:00:00:00:00:01".parse().unwrap(), radio: Some(radio.into()), ..Default::default() };
+            live.put_client(crate::engine::ClientView { sample: std::sync::Arc::new(sample), connected, first_seen: 0, last_seen, assoc_start: None, tx_retry_pct: None });
+        }
+        let (_, _, clients) = plan_inputs(&live, "ng", &used, 500);
+        assert_eq!(clients.iter().map(|c| c.0.to_string()).collect::<Vec<_>>(), ["00:11:22:33:44:01", "00:11:22:33:44:02"]);
+        let (aps, own, _) = plan_inputs(&live, "ng", &used, 0);
         assert_eq!(aps.iter().map(|a| (a.mac.as_str(), a.current.primary)).collect::<Vec<_>>(), [("02:00:00:00:00:01", 6)], "the offline AP is not moved");
         // Its BSSID is still ours, so what the others hear of it is no neighbour; with no AP to
         // place in the plan, it steers nothing either. So do the used ones.
@@ -538,7 +803,7 @@ mod tests {
         assert!(!own.contains_key("02:00:00:00:01:05"), "a BSSID with no AP is no AP's");
         let heard = |bssid: &str| ("02:00:00:00:00:01".to_string(), bssid.to_string(), Some("Home".to_string()), Some(2437.0), Some(20.0), Some(-40.0));
         let neigh = vec![heard("02:00:00:00:01:02"), heard("02:00:00:00:01:03")];
-        let plan = plan_channels("ng".into(), false, None, HashSet::new(), aps, own, neigh, vec![]);
+        let plan = plan_channels("ng".into(), false, None, HashSet::new(), aps, own, neigh, Measured::default());
         assert!(plan.plan.iter().all(|p| p.current_reasons.is_empty()), "{plan:?}");
     }
 
@@ -553,7 +818,7 @@ mod tests {
             ("b".to_string(), "bss-a".to_string(), None, None, None, Some(-50.0)),
             ("a".to_string(), "x".to_string(), Some("Next door".to_string()), Some(2412.0), Some(20.0), Some(-60.0)),
         ];
-        let plan = plan_channels("ng".into(), false, None, HashSet::new(), aps, own, neigh, vec![]);
+        let plan = plan_channels("ng".into(), false, None, HashSet::new(), aps, own, neigh, Measured::default());
         assert!(accepted(&plan), "{plan:?}");
         let ch: HashMap<&str, i64> = plan.plan.iter().map(|p| (p.mac.as_str(), p.suggested_channel)).collect();
         assert_ne!(ch["a"], ch["b"]);
@@ -574,7 +839,7 @@ mod tests {
         // "out" is outdoors, where 36-64 are not allowed, so it must leave 36.
         let aps = vec![ap("in", 5, Some(vec![36, 116]), false), ap("out", 1, None, true)];
         let neigh = vec![("in".to_string(), "x".to_string(), Some("Next door".to_string()), Some(5210.0), Some(80.0), Some(-40.0))];
-        let plan = plan_channels("na".into(), true, allowed, HashSet::new(), aps, HashMap::new(), neigh, vec![]);
+        let plan = plan_channels("na".into(), true, allowed, HashSet::new(), aps, HashMap::new(), neigh, Measured::default());
         assert!(accepted(&plan), "{plan:?}");
         let to: HashMap<&str, (i64, bool)> = plan.plan.iter().map(|p| (p.mac.as_str(), (p.suggested_channel, p.not_allowed))).collect();
         assert_eq!((to["in"], to["out"]), ((116, false), (100, true)));
@@ -597,7 +862,7 @@ mod tests {
         // which the settings no longer allow, so the plan is applied.
         let aps = vec![ng_ap("i", 1, 5), ng_ap("j", 6, 2), ng_ap("k", 13, 1)];
         let neigh = vec![ng_neighbour("i", 1, -45.0), ng_neighbour("i", 11, -45.0), ng_neighbour("j", 1, -60.0), ng_neighbour("j", 11, -50.0), ng_neighbour("k", 1, -40.0), ng_neighbour("k", 6, -40.0)];
-        let plan = plan_channels("ng".into(), false, Some(vec![1, 6, 11]), HashSet::new(), aps, HashMap::new(), neigh, vec![]);
+        let plan = plan_channels("ng".into(), false, Some(vec![1, 6, 11]), HashSet::new(), aps, HashMap::new(), neigh, Measured::default());
         assert!(accepted(&plan), "{plan:?}");
         let to: HashMap<&str, (i64, bool)> = plan.plan.iter().map(|p| (p.mac.as_str(), (p.suggested_channel, p.change))).collect();
         assert_eq!(to["k"], (11, true), "{plan:?}");
@@ -622,7 +887,7 @@ mod tests {
         assert_eq!(measured_load(&block("na", 149, 80), &na), 0.0, "nothing measured there");
         // So an AP on 6 alone in an even environment stays there.
         let spectrum: Vec<SpectrumRow> = (1..=13).map(|c| ("a".to_string(), c, Some(20), Some(-80.0), Some(10.0))).collect();
-        let plan = plan_channels("ng".into(), false, None, HashSet::new(), vec![ng_ap("a", 6, 3)], HashMap::new(), vec![], spectrum);
+        let plan = plan_channels("ng".into(), false, None, HashSet::new(), vec![ng_ap("a", 6, 3)], HashMap::new(), vec![], Measured { scans: spectrum, ..Default::default() });
         assert!(!accepted(&plan) && !plan.plan[0].change, "{plan:?}");
     }
 
@@ -632,7 +897,7 @@ mod tests {
         // block without DFS that Europe has, so neither is moved (149-177 holds 165-177, which it has not).
         for legal in [crate::settings::legal_channels(276, "na", 160, false), None] {
             let ap = |mac: &str| PlanAp { mac: mac.into(), name: None, current: block("na", 36, 160), width: 160, clients: 1, available: None, legal: legal.clone() };
-            let plan = plan_channels("na".into(), false, None, HashSet::new(), vec![ap("a"), ap("b")], HashMap::new(), vec![], vec![]);
+            let plan = plan_channels("na".into(), false, None, HashSet::new(), vec![ap("a"), ap("b")], HashMap::new(), vec![], Measured::default());
             assert!(!accepted(&plan) && plan.plan.iter().all(|p| p.suggested_channel == 36 && !p.not_allowed), "{legal:?}: {plan:?}");
         }
     }
@@ -641,16 +906,217 @@ mod tests {
     fn a_channel_the_planner_would_not_pick_is_left_unless_not_allowed() {
         // Channel 13 is not among the planner's own 1, 6 and 11, nor 165 among
         // its 5 GHz blocks; nothing is better elsewhere, so neither moves.
-        let plan = plan_channels("ng".into(), false, None, HashSet::new(), vec![ng_ap("a", 13, 1)], HashMap::new(), vec![], vec![]);
+        let plan = plan_channels("ng".into(), false, None, HashSet::new(), vec![ng_ap("a", 13, 1)], HashMap::new(), vec![], Measured::default());
         assert!(!accepted(&plan) && !plan.plan[0].change && !plan.plan[0].not_allowed, "{plan:?}");
         let ap = PlanAp { mac: "b".into(), name: None, current: block("na", 165, 20), width: 20, clients: 1, available: None, legal: crate::settings::legal_channels(840, "na", 20, false) };
-        let plan = plan_channels("na".into(), false, None, HashSet::new(), vec![ap], HashMap::new(), vec![], vec![]);
+        let plan = plan_channels("na".into(), false, None, HashSet::new(), vec![ap], HashMap::new(), vec![], Measured::default());
         assert!(!accepted(&plan) && !plan.plan[0].change, "{plan:?}");
         // Settings that leave 13 out move it.
-        let plan = plan_channels("ng".into(), false, Some(vec![1, 6, 11]), HashSet::new(), vec![ng_ap("a", 13, 1)], HashMap::new(), vec![], vec![]);
+        let plan = plan_channels("ng".into(), false, Some(vec![1, 6, 11]), HashSet::new(), vec![ng_ap("a", 13, 1)], HashMap::new(), vec![], Measured::default());
         assert!(accepted(&plan) && plan.plan[0].change && plan.plan[0].not_allowed, "{plan:?}");
         // The reply is what the pages read; the totals are kept for Channel AI's run event.
         let v = serde_json::to_value(&plan).unwrap();
         assert_eq!(v.as_object().unwrap().keys().collect::<Vec<_>>(), ["allowed", "plan"]);
+    }
+
+    #[test]
+    fn an_ap_is_not_moved_off_the_channel_it_measured_quietest() {
+        // An AP alone on 2.4 GHz, on 11. A hub connected to it on 2.4 GHz runs a network of
+        // its own (and a Wi-Fi Direct) next to the hub's MAC, so on the AP's channel; the
+        // night's scan hears the AP's own network and clients on 11. While serving, it
+        // measured 11 far quieter than 1 or 6.
+        let t: Ts = 1_000_000;
+        let (ap_mac, hub): (Mac, Mac) = ("02:00:00:00:00:0b".parse().unwrap(), "00:11:22:33:44:f9".parse().unwrap());
+        let net = |by: &str, bssid: &str, essid: &str, ch: i64, signal: f64| -> NeighborRow {
+            (by.into(), bssid.into(), Some(essid.into()), Some(2407.0 + 5.0 * ch as f64), Some(20.0), Some(signal))
+        };
+        let b = "02:00:00:00:00:0b";
+        let rows = vec![
+            net(b, "00:11:22:33:44:fa", "Hub", 11, -65.0),
+            net(b, "02:11:22:33:44:f9", "DIRECT-hub", 11, -70.0),
+            net(b, "02:aa:00:00:00:0b", "Net 11", 11, -85.0),
+            net(b, "02:aa:00:00:00:06", "Net 6", 6, -85.0),
+            net(b, "02:aa:00:00:00:01", "Net 1", 1, -85.0),
+        ];
+        let scans: Vec<SpectrumRow> = [(1, -86.0, 8.0), (6, -83.0, 4.0), (11, -68.0, 2.0)].map(|(c, i, u)| (b.to_string(), c, Some(20), Some(i), Some(u))).into();
+        let allowed = || Some(vec![1, 6, 11]);
+        // Every network of the week, and the scan of its own channel taken as it is: it moves.
+        let old = plan_channels("ng".into(), false, allowed(), HashSet::new(), vec![ng_ap(b, 11, 8)], HashMap::new(), rows.clone(), Measured { scans: scans.clone(), ..Default::default() });
+        assert!(old.plan[0].change, "{old:?}");
+        // The hub's two networks are left out, as this AP hears them; one of our APs'
+        // next to it would not be, nor what another AP hears of them.
+        let own = HashMap::from([("00:11:22:33:44:fa".to_string(), "x".to_string())]);
+        let on = |ch: i64| vec![ng_ap(b, ch, 8)];
+        let none = HashMap::new();
+        assert_eq!(not_our_clients(rows.clone(), &own, &[(hub, ap_mac)], &on(11), &none).len(), 4);
+        let elsewhere: Mac = "02:00:00:00:00:0c".parse().unwrap();
+        assert_eq!(not_our_clients(rows.clone(), &HashMap::new(), &[(hub, elsewhere)], &on(11), &none).len(), 5);
+        // Heard off the AP's channel, it is on a radio of its own (a mesh node's second one);
+        // unless the AP served there this week (moved since, not scanned again).
+        assert_eq!(not_our_clients(rows.clone(), &HashMap::new(), &[(hub, ap_mac)], &on(1), &none).len(), 5);
+        // (40 minutes on 11 is enough: any figure there.)
+        let short: Vec<RadioRow> = (0..8).map(|k| (b.to_string(), k * 300, Some(11.0), Some(20.0), 8.0)).collect();
+        let was_on_11 = served_blocks("ng", &short);
+        assert_eq!(not_our_clients(rows.clone(), &HashMap::new(), &[(hub, ap_mac)], &on(1), &was_on_11).len(), 3);
+        // Only on the AP's primary channel: networks of the hub's on 5, 6, 7 and 9, the AP on 6
+        // (and on 11 earlier): the one on 6 is the hub's own; the others only overlap 6.
+        let near: Vec<NeighborRow> = [5, 6, 7, 9].iter().map(|&ch| net(b, &format!("00:11:22:33:44:f{ch}"), "Hub", ch, -60.0)).collect();
+        let kept: Vec<f64> = not_our_clients(near, &HashMap::new(), &[(hub, ap_mac)], &on(6), &was_on_11).iter().map(|r| r.3.unwrap()).collect();
+        assert_eq!(kept, [2432.0, 2442.0, 2452.0]);
+        let neigh = not_our_clients(rows, &HashMap::new(), &[(hub, ap_mac)], &on(11), &none);
+        assert_eq!(neigh.iter().map(|n| n.2.as_deref().unwrap()).collect::<Vec<_>>(), ["Net 11", "Net 6", "Net 1"]);
+        // A day each on 1 and 6 earlier in the week, and the last day on 11 (5-minute figures).
+        let mut radio: Vec<RadioRow> = Vec::new();
+        for (ch, from, busy) in [(1.0, t - 6 * 86400, 24.0), (6.0, t - 4 * 86400, 28.0), (11.0, t - 86400 + 300, 8.0)] {
+            radio.extend((0..288).map(|k| (b.to_string(), from + k * 300, Some(ch), Some(20.0), busy + (k % 4) as f64)));
+        }
+        let r = realized("ng", &radio, t);
+        let mut got: Vec<(i64, f64, bool)> = r[b].iter().map(|x| (x.block.primary, x.load, x.now)).collect();
+        got.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(got, [(1, 26.0, false), (6, 30.0, false), (11, 10.0, false), (11, 10.0, true)], "the upper quartile");
+        let plan = plan_channels("ng".into(), false, allowed(), HashSet::new(), vec![ng_ap(b, 11, 8)], HashMap::new(), neigh, Measured { scans, realized: r });
+        assert!(!accepted(&plan) && !plan.plan[0].change, "{plan:?}");
+    }
+
+    #[test]
+    fn a_scan_of_the_block_an_ap_served_on_is_left_out() {
+        // 5-minute figures: on 6 from 0 to 18 000, a gap, then on 11 from 20 100 to 30 000 (the
+        // last one, stamped with its start). It is on 1 now: moved since.
+        let mut rows: Vec<RadioRow> = (0..60).map(|k| ("a".to_string(), k * 300, Some(6.0), Some(20.0), 5.0)).collect();
+        rows.extend((0..34).map(|k| ("a".to_string(), 20_100 + k * 300, Some(11.0), Some(20.0), 5.0)));
+        let scan = |ts: Ts, ch: i64| -> ScanRow { ("a".to_string(), ts, ch, Some(20), Some(-70.0), Some(40.0)) };
+        let scans = vec![
+            scan(10_000, 6),
+            scan(10_000, 1),
+            scan(18_800, 6),  // in the gap, 800 s after the last 6 figure's 5 minutes
+            scan(19_500, 11), // in the gap, nearest 11 (within a quarter of an hour)
+            scan(25_000, 11),
+            scan(25_000, 6),
+            scan(30_200, 11), // within the last figure's 5 minutes
+            scan(30_400, 1),  // newer than the figures: it is on 1 now
+            scan(30_400, 11),
+        ];
+        // Another AP: on 6 through the 5 minutes from 300 and from 600, moved to 11 some time in
+        // those from 900. Scanned at 850, on 6 (nearer the 11 figure's start), and at 950, on 6 or 11.
+        rows.extend([("b".to_string(), 300, Some(6.0), Some(20.0), 5.0), ("b".to_string(), 600, Some(6.0), Some(20.0), 5.0), ("b".to_string(), 900, Some(11.0), Some(20.0), 5.0)]);
+        let mut scans = scans;
+        let b_scan = |ts: Ts, ch: i64| -> ScanRow { ("b".to_string(), ts, ch, Some(20), Some(-70.0), Some(40.0)) };
+        scans.extend([b_scan(850, 6), b_scan(850, 11), b_scan(950, 6), b_scan(950, 11), b_scan(950, 1)]);
+        let aps = [ng_ap("a", 1, 3)];
+        // Each scan's channel, and whether its utilization counts (its interference always does).
+        let kept = |realized: &HashMap<String, Vec<Realized>>| -> Vec<(i64, bool)> {
+            let out = not_own_air("ng", scans.clone(), &rows, &aps, realized);
+            assert!(out.iter().all(|r| r.3 == Some(-70.0)));
+            out.into_iter().map(|r| (r.1, r.4.is_some())).collect()
+        };
+        let mut measured = realized("ng", &rows, 30_400);
+        let b_on = |ch: i64| Realized { block: block("ng", ch, 20), load: 5.0, now: false };
+        measured.insert("b".into(), vec![b_on(6), b_on(11)]);
+        // Without an hour served on 1, its scan is the only measure there, so it counts whole.
+        let (on, off) = (true, false);
+        // At 30 400 it is on 1 now, and may still have been on 11 (its last figure's).
+        assert_eq!(kept(&measured), [(6, off), (1, on), (6, off), (11, off), (11, off), (6, on), (11, off), (1, on), (11, off), (6, off), (11, on), (6, off), (11, off), (1, on)]);
+        // With one (served there earlier in the week), the fresh scan of 1 is left out too.
+        measured.get_mut("a").unwrap().push(b_on(1));
+        assert_eq!(kept(&measured)[7], (1, off));
+        assert!(kept(&HashMap::new()).iter().all(|k| k.1), "nothing measured serving: every scan counts");
+        // On 5 GHz at 20 MHz, scanned at 80: the scan of 36-48 measures 40-48 too, so it counts whole.
+        let rows: Vec<RadioRow> = (0..24).map(|k| ("c".to_string(), k * 300, Some(36.0), Some(20.0), 5.0)).collect();
+        let measured = realized("na", &rows, 23 * 300 + 60);
+        let scan = |width: i64| -> ScanRow { ("c".to_string(), 3000, 36, Some(width), Some(-70.0), Some(40.0)) };
+        let got: Vec<bool> = not_own_air("na", vec![scan(80), scan(20)], &rows, &[], &measured).iter().map(|r| r.4.is_some()).collect();
+        assert_eq!(got, [true, false]);
+    }
+
+    #[test]
+    fn the_unii4_160_mhz_block_is_149_to_177_whatever_its_primary() {
+        let (a, b) = (block("na", 149, 160), block("na", 165, 160));
+        assert!(same_block(&a, &b) && a.lo == 5735.0 && a.hi == 5895.0, "{a:?} {b:?}");
+        assert!(same_block(&block("na", 64, 160), &block("na", 36, 160)) && !same_block(&block("na", 100, 160), &a));
+    }
+
+    #[test]
+    fn one_block_is_one_measure_whatever_its_primary_channel() {
+        // A day each on 44 and on 36, the same 80 MHz block; now on 100.
+        let mut rows: Vec<RadioRow> = (0..288).map(|k| ("a".to_string(), k * 300, Some(44.0), Some(80.0), 30.0)).collect();
+        rows.extend((0..288).map(|k| ("a".to_string(), 86_400 + k * 300, Some(36.0), Some(80.0), 10.0)));
+        rows.extend((0..24).map(|k| ("a".to_string(), 172_800 + k * 300, Some(100.0), Some(80.0), 2.0)));
+        let r = realized("na", &rows, 172_800 + 23 * 300 + 60);
+        let mut got: Vec<(i64, f64, bool)> = r["a"].iter().map(|x| (x.block.primary, x.load, x.now)).collect();
+        got.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(got, [(36, 30.0, false), (100, 2.0, false), (100, 2.0, true)]);
+    }
+
+    #[test]
+    fn a_block_whose_scan_is_left_out_costs_what_was_measured_serving_there() {
+        let score = |radio: &str, ap: PlanAp, to: Vec<i64>, scans: Vec<SpectrumRow>, realized: Vec<Realized>| {
+            let measured = Measured { scans, realized: HashMap::from([(ap.mac.clone(), realized)]) };
+            let plan = plan_channels(radio.into(), true, Some(to), HashSet::new(), vec![ap], HashMap::new(), vec![], measured);
+            assert!(plan.plan[0].change, "{plan:?}");
+            plan.plan[0].suggested_score
+        };
+        let was = |radio: &str, ch: i64, width: i64, load: f64| Realized { block: block(radio, ch, width), load, now: false };
+        // On 6 now, on 1 earlier (6% measured); the scan of 1 left out, 2-4 busy (30%): 1 costs
+        // half of 6, not of 2-4's 30 (scores are rounded).
+        let scans: Vec<SpectrumRow> = [(1, None), (2, Some(30.0)), (3, Some(30.0)), (4, Some(30.0))].map(|(c, u)| ("a".to_string(), c, Some(20), None, u)).into();
+        assert_eq!(score("ng", ng_ap("a", 6, 3), vec![1], scans, vec![was("ng", 1, 20, 6.0)]), 3.0);
+        // Not served there: a scan of 1 without its utilization is no 0%; 2-4's figure stands for it.
+        let scans: Vec<SpectrumRow> = [(1, None), (2, Some(30.0)), (3, Some(30.0)), (4, Some(30.0))].map(|(c, u)| ("a".to_string(), c, Some(20), None, u)).into();
+        assert_eq!(score("ng", ng_ap("a", 6, 3), vec![1], scans, vec![]), 15.0);
+        // At 40 MHz now, 36-48 served at 80 earlier (20% measured): its 20 MHz scans of 36 and 40
+        // left out, 36-40 costs half of 20, not nothing.
+        let ap = PlanAp { mac: "b".into(), name: None, current: block("na", 100, 40), width: 40, clients: 1, available: None, legal: None };
+        let scans: Vec<SpectrumRow> = [(36, None), (40, None), (44, Some(50.0)), (48, Some(50.0))].map(|(c, u)| ("b".to_string(), c, Some(20), None, u)).into();
+        assert_eq!(score("na", ap, vec![36, 40], scans, vec![was("na", 36, 80, 20.0)]), 10.0);
+        // The other way: on 100 at 80 now, 36 served at 20 earlier (40%), its scan left out, 40-48
+        // at 5%: 36-48 costs half the mean of 40, 5, 5 and 5 (6.9), not of the three 5s alone.
+        let ap = PlanAp { mac: "c".into(), name: None, current: block("na", 100, 80), width: 80, clients: 1, available: None, legal: None };
+        let scans: Vec<SpectrumRow> = [(36, None), (40, Some(5.0)), (44, Some(5.0)), (48, Some(5.0))].map(|(c, u)| ("c".to_string(), c, Some(20), None, u)).into();
+        assert_eq!(score("na", ap, vec![36, 40, 44, 48], scans, vec![was("na", 36, 20, 40.0)]), 7.0);
+    }
+
+    #[test]
+    fn what_an_ap_measured_serving_weighs_as_a_scans_utilization() {
+        // An AP on 6 measured 30% of airtime taken by others; a scan finds 1 as busy (30%),
+        // with a little interference on top. Like for like, 1 is no better: it stays.
+        let r: Vec<RadioRow> = (0..24).map(|k| ("a".to_string(), 10_000 + k * 300, Some(6.0), Some(20.0), 30.0)).collect();
+        let realized = realized("ng", &r, 10_000 + 23 * 300 + 60);
+        let scans: Vec<SpectrumRow> = vec![("a".to_string(), 1, Some(20), Some(-80.0), Some(30.0))];
+        let plan = plan_channels("ng".into(), false, Some(vec![1, 6]), HashSet::new(), vec![ng_ap("a", 6, 3)], HashMap::new(), vec![], Measured { scans: scans.clone(), realized: realized.clone() });
+        assert!(!plan.plan[0].change, "{plan:?}");
+        assert_eq!((plan.plan[0].current_score, plan.plan[0].suggested_score), (15.0, 15.0));
+        assert_eq!(plan.plan[0].current_reasons, ["the air busy 30% of the time"], "the reasons name what was measured");
+        // Twice as busy on 6: it moves, and the reasons say what 1 has.
+        let busier: Vec<RadioRow> = r.iter().map(|(m, ts, ch, w, _)| (m.clone(), *ts, *ch, *w, 60.0)).collect();
+        let quiet: Vec<SpectrumRow> = vec![("a".to_string(), 1, Some(20), Some(-80.0), Some(10.0))];
+        let moved = plan_channels("ng".into(), false, Some(vec![1, 6]), HashSet::new(), vec![ng_ap("a", 6, 3)], HashMap::new(), vec![], Measured { scans: quiet, realized: super::realized("ng", &busier, 10_000 + 23 * 300 + 60) });
+        assert!(moved.plan[0].change, "{moved:?}");
+        assert_eq!(moved.plan[0].suggested_reasons, ["interference at -80 dBm", "the air busy 10% of the time"]);
+        // Just after a move (no hour on 6 yet), what it measured on 6 earlier in the week counts there, not its scan.
+        let week: HashMap<String, Vec<Realized>> = realized.into_iter().map(|(k, v)| (k, v.into_iter().map(|x| Realized { now: false, ..x }).collect())).collect();
+        let mut loud = scans;
+        loud.push(("a".to_string(), 6, Some(20), Some(-40.0), Some(80.0)));
+        let plan = plan_channels("ng".into(), false, Some(vec![1, 6]), HashSet::new(), vec![ng_ap("a", 6, 3)], HashMap::new(), vec![], Measured { scans: loud, realized: week });
+        assert_eq!((plan.plan[0].current_score, plan.plan[0].change), (15.0, false), "{plan:?}");
+    }
+
+    #[test]
+    fn what_an_ap_measured_serving_needs_an_hour_and_its_latest_channel_now() {
+        let row = |ts: Ts, ch: f64, busy: f64| -> RadioRow { ("a".to_string(), ts, Some(ch), Some(80.0), busy) };
+        // Half an hour on 36, then an hour on 52 that ended two hours ago.
+        let mut rows: Vec<RadioRow> = (0..6).map(|k| row(10_000 + k * 300, 36.0, 5.0)).collect();
+        rows.extend((0..12).map(|k| row(11_800 + k * 300, 52.0, 9.0)));
+        let r = realized("na", &rows, 11_800 + 11 * 300 + 7200);
+        assert_eq!(r["a"].iter().map(|x| (x.block.primary, x.now)).collect::<Vec<_>>(), [(52, false)], "36 too short; 52 not now");
+        let r = realized("na", &rows, 11_800 + 11 * 300 + 60);
+        let mut got: Vec<_> = r["a"].iter().map(|x| (x.block.primary, x.now, x.block.width)).collect();
+        got.sort();
+        assert_eq!(got, [(52, false, 80), (52, true, 80)]);
+        // An hour on 52, down for 20 hours, back on 52 for ten minutes: what came before the gap is not now.
+        let mut rows: Vec<RadioRow> = (0..12).map(|k| row(k * 300, 52.0, 9.0)).collect();
+        let back = 11 * 300 + 20 * 3600;
+        rows.extend((0..2).map(|k| row(back + k * 300, 52.0, 9.0)));
+        let r = realized("na", &rows, back + 600);
+        assert_eq!(r["a"].iter().map(|x| (x.block.primary, x.now)).collect::<Vec<_>>(), [(52, false)]);
     }
 }

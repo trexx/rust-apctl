@@ -639,16 +639,19 @@ impl Sim {
         }
         r["scan_table"] = json!(scan);
         let channels: Vec<i64> = if na { vec![36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140] } else { (1..=13).collect() };
+        // The nightly scan's, at 03:00 UTC: the same figures until the next, as an AP reports them.
+        let scanned = ts - (ts - 3 * 3600).rem_euclid(86400);
+        let jitter = |ch: i64| (scanned / 86400 * 31 + i as i64 * 7 + ch * 3).rem_euclid(5) + 1;
         r["spectrum_table"] = json!(channels
             .iter()
             .map(|ch| {
                 let others = NEIGHBOURS.iter().filter(|n| n.2 == band && (n.3 - ch).abs() <= if na { 12 } else { 2 }).count() as i64;
-                let util = (others * if na { 4 } else { 9 }) + self.rng.range(1, 6) + if *ch == ap.radio(band).channel { self_tx } else { 0 };
+                let util = (others * if na { 4 } else { 9 }) + jitter(*ch) + if *ch == ap.radio(band).channel { if na { 8 } else { 4 } } else { 0 };
                 json!({ "channel": ch, "center_freq": center_freq(band, *ch), "width": 20,
                         "utilization": util.min(90), "interference": -96 + others * 3, "interference_type": [], "other_bss_count": others, "total_samples": 120 })
             })
             .collect::<Vec<_>>());
-        r["spectrum_table_time"] = json!(1800);
+        r["spectrum_table_time"] = json!(ts - scanned);
     }
 
     /// The rest of AP `i`'s report: who it is, its load and uptime, its uplink's counters

@@ -2390,7 +2390,7 @@ mod tests {
             }
             insert(&m, "mcast_stats", &["mac", "type", "ts", "tx_pps", "rx_pps"], rows);
             let c = t.db(Db::Config);
-            let spectrum = [(A1, "na", 36, 80, 30, 20), (A1, "na", 52, 80, 5, 2), (A1, "ng", 1, 20, 50, 40), (A1, "ng", 6, 20, 20, 10), (A2, "na", 36, 80, 40, 10), (A2, "ng", 11, 20, 60, 30)];
+            let spectrum = [(A1, "na", 36, 80, 30, -75), (A1, "na", 52, 80, 5, -93), (A1, "ng", 1, 20, 50, -55), (A1, "ng", 6, 20, 20, -85), (A2, "na", 36, 80, 40, -85), (A2, "ng", 11, 20, 60, -65)];
             let rows = spectrum.iter().map(|(ap, r, ch, w, u, i)| vec![text(ap), text(r), int(*ch), int(*w), int(*u), int(*i), int(2), int(base + 100)]).collect();
             insert(&c, "spectrum", &["ap_mac", "radio", "channel", "width", "utilization", "interference", "other_bss_count", "ts"], rows);
             let heard = [

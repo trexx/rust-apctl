@@ -387,13 +387,17 @@ fn snapshot(src: &Path, dst: &Path) -> Result<()> {
 /// A consistent copy of a live database for a backup without the history
 /// older than `cutoff` (none: all of it). Clients that have a name (alias)
 /// are kept whatever their age, as are open alerts, settings, keys, device
-/// configs and acknowledgements; login sessions never travel.
+/// configs and acknowledgements, and the spectrum scans with any history (a
+/// settings-only backup has none); login sessions never travel.
 fn copy_for_backup(name: &str, src: &Path, dst: &Path, cutoff: Option<Ts>) -> Result<()> {
     match (name, cutoff) {
         ("config.db", Some(t)) => {
             // As retention does: an alert still open travels, so a restore neither raises it again
             // nor loses when it started.
+            // Spectrum, never aged out but replaced, travels whole with any history (an AP's last
+            // scan may be older than the days kept, yet within the week a plan reads); settings only, not at all.
             let take = |table: &str| match store::CONFIG_HISTORY.iter().find(|h| h.table == table) {
+                Some(h) if h.keep.is_none() && t != Ts::MAX => Take::All,
                 Some(h) => Take::Since(h.time),
                 None if table == "sessions" => Take::Nothing,
                 None if table == "clients" => Take::Unless(store::old_clients("live")),
@@ -478,7 +482,7 @@ fn built(name: &str, src: &Path, dst: &Path, t: Ts, take: impl Fn(&str) -> Take)
             // What a DELETE with the condition would keep: NULL is not true (an open alert's resolved_ts).
             Take::Unless(cond) => tx.execute(&format!("{copy} WHERE ({cond}) IS NOT TRUE"), [t])?,
             // The same rows whole when none is older: one probe, through the time column's index (spectrum, a
-            // few rows a radio, has none).
+            // few rows a radio, has none: it comes here only for a settings-only backup, which takes none).
             Take::Since(time) => match tx.query_row(&format!("SELECT EXISTS (SELECT 1 FROM live.\"{table}\" WHERE \"{time}\" < ?1)"), [t], |r| r.get(0))? {
                 true => tx.execute(&format!("{copy} WHERE \"{time}\" >= ?1"), [t])?,
                 false => tx.execute(&copy, [])?,
@@ -1727,6 +1731,19 @@ mod tests {
         // Left out as they are copied, not copied and then deleted: no free pages.
         assert_eq!(count(&cfg, "PRAGMA freelist_count"), 0);
         assert_eq!(schema(&cfg), schema(&src.join("config.db")));
+    }
+
+    #[test]
+    fn a_scan_older_than_the_days_kept_travels_with_the_history_but_not_settings_only() {
+        let src = data("scan-days");
+        let now = clock::now_ts();
+        Connection::open(src.join("config.db")).unwrap().execute(&format!("INSERT INTO spectrum (ap_mac, radio, channel, ts) VALUES ('ap', 'na', 36, {})", now - 3 * 86400), []).unwrap();
+        let scans = |cutoff: Option<Ts>| -> i64 {
+            let dst = dir(&format!("scan-days-{cutoff:?}"));
+            copy_for_backup("config.db", &src.join("config.db"), &dst.join("config.db"), cutoff).unwrap();
+            Connection::open(dst.join("config.db")).unwrap().query_row("SELECT COUNT(*) FROM spectrum", [], |r| r.get(0)).unwrap()
+        };
+        assert_eq!((scans(Some(now - 86400)), scans(Some(Ts::MAX)), scans(None)), (1, 0, 1), "a day's history, settings only, everything");
     }
 
     #[test]
