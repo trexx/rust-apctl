@@ -10,15 +10,33 @@ test("notifications are shown through the service worker", async ({
   context,
 }) => {
   await context.grantPermissions(["notifications"]);
+  // What the page asks for, and how it went: what the browser then displays (its
+  // getNotifications) came back empty now and then in CI, and says nothing of why.
+  await page.addInitScript(() => {
+    const calls: string[] = [];
+    (window as unknown as { calls: string[] }).calls = calls;
+    const shown = ServiceWorkerRegistration.prototype.showNotification;
+    ServiceWorkerRegistration.prototype.showNotification = function (title, options) {
+      return shown.call(this, title, options).then(
+        () => void calls.push(`worker: ${title}`),
+        (e: unknown) => {
+          calls.push(`worker failed: ${String(e)}`);
+          throw e;
+        },
+      );
+    };
+    const Made = window.Notification;
+    window.Notification = class extends Made {
+      constructor(title: string, options?: NotificationOptions) {
+        calls.push(`page: ${title}`);
+        super(title, options);
+      }
+    };
+  });
   await page.goto("/settings#notifications");
   await page.getByRole("button", { name: "Enable notifications" }).click();
   await page.getByRole("button", { name: "Send a test" }).click();
   await expect
-    .poll(() =>
-      page.evaluate(async () => {
-        const reg = await navigator.serviceWorker.getRegistration("/");
-        return (await reg?.getNotifications())?.map((n) => n.title) ?? [];
-      }),
-    )
-    .toEqual(["apctl test notification"]);
+    .poll(() => page.evaluate(() => (window as unknown as { calls: string[] }).calls))
+    .toEqual(["worker: apctl test notification"]);
 });
