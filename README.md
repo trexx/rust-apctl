@@ -20,7 +20,7 @@ so the APs need no changes.
 - SSID, AP and site settings editors with per-AP previews, plus schedules, speed limits
   and SNMP
 - Adoption, firmware upgrades, device and client actions, a browser terminal on the APs
-  (SSH), and encrypted backups
+  (SSH), and backups, encrypted with a key you provide
 
 Tested with U6-Mesh APs on firmware 8.8, against Network Application 10.6.
 
@@ -102,10 +102,16 @@ Choose the country and time zone where the APs are, then:
 3478/udp (STUN). The configs apctl pushes name the ports it listens on, so if you change
 the syslog port with `--syslog-listen`, the APs follow.
 
-**Data.** Everything is in `/data` (`--data-dir`). Encrypted backups are made and
-restored on the Settings page. apctl counts on being started again when it ends: it ends
-itself to apply a restore (exit status 75), and when its engine or its database writer
-has stopped (70). Hence `--restart unless-stopped` above.
+**Data.** Everything is in `/data` (`--data-dir`). Backups are made and restored on the
+Settings page. They hold the APs' keys and the Wi-Fi passphrases, and are encrypted only
+with `--backup-key` (`APCTL_BACKUP_KEY`): a file holding a 64-hex-character key, for
+example from `openssl rand -hex 32`. Keep a copy of the key elsewhere, since an encrypted
+backup can't be restored without it, and with a key apctl restores only backups sealed
+with it.
+
+apctl counts on being started again when it ends: it ends itself to apply a restore (exit
+status 75), and when its engine or its database writer has stopped (70). Hence
+`--restart unless-stopped` above.
 
 **If apctl refuses to start** because its stored settings cannot be read (it would push
 configs made from none), start it once with `--active=false` (`APCTL_ACTIVE=false`),
