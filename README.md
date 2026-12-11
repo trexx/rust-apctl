@@ -57,7 +57,11 @@ These screenshots use mock data from `informdump demo`.
      by uploading its backup.
    - [Start a new site](#starting-a-new-site) from nothing.
 
-Until it has settings, apctl leaves the APs alone.
+Until it has settings, apctl leaves the APs alone. Once it has them, it is the APs'
+controller: whatever informs to it is answered and configured.
+
+apctl uses the same ports as the UniFi Network Application. On the host where that runs,
+download its backup and stop it before starting apctl, or run apctl on another host.
 
 ### Moving from the UniFi Network Application
 
@@ -66,8 +70,9 @@ Until it has settings, apctl leaves the APs alone.
 2. In apctl, upload it on the Overview (or later, on the Settings page). That brings the
    APs and their keys, the SSIDs, the networks and the site settings, and the names of
    your clients.
-3. Stop the other controller. The APs inform to apctl as soon as the name or address they
-   inform to (often `unifi`) reaches apctl's port 8080 instead.
+3. Stop the other controller (already done if apctl took its place on the same host). The
+   APs inform to apctl as soon as the name or address they inform to (often `unifi`)
+   reaches apctl's port 8080 instead.
 
 The file holds the APs' keys and your Wi-Fi passwords, so keep it private.
 
