@@ -45,8 +45,8 @@ The pod's restart policy starts apctl again when it ends itself, to apply a rest
 Behind an ingress, list its addresses with `--trusted-proxies` (`APCTL_TRUSTED_PROXIES`),
 so the login throttle sees each client rather than the ingress.
 
-To keep the accounts in a secret rather than in the data volume, make a file of
-`username:hash` lines (`apctl hash-password` makes a hash), create the secret
+To keep the account in a secret rather than in the data volume, make a file of one
+`username:hash` line (`apctl hash-password` makes the hash), create the secret
 (`kubectl create secret generic apctl --from-file=users`), mount it, and add
 `args: [serve, --users-file, /secret/users]` to the container.
 

@@ -49,7 +49,7 @@ These screenshots use mock data from `informdump demo`.
      -p 8090:8090 -p 8080:8080 -p 5514:5514/udp -p 3478:3478/udp ghcr.io/trexx/rust-apctl
    ```
 
-2. **Make the first account.** Open `http://<host>:8090`. It asks for a setup code: run
+2. **Make the account.** Open `http://<host>:8090`. It asks for a setup code: run
    `docker logs apctl` to see it. apctl prints it at each start until an account exists.
 
 3. **Bring in your site.** The Overview offers two ways:
@@ -121,14 +121,14 @@ only repeats the refusal.
 
 ## Configuration
 
-**Accounts.** apctl keeps them in its data directory (the file `accounts`), and you change
-them on the Settings page. Backups don't include them, so a restore keeps them. Two
-alternatives:
+**The account.** apctl keeps one, in its data directory (the file `accounts`). You change
+its password on the Settings page, which asks for the current one. Backups don't include
+it, so a restore keeps it. Two alternatives:
 
-- `--users-file` (`APCTL_USERS_FILE`) reads the accounts from a file of `username:hash`
-  lines that you keep by hand, for example as a Kubernetes secret. `apctl hash-password`
-  makes a line's hash.
-- `--no-login` (`APCTL_NO_LOGIN`) runs without accounts. Anyone who can reach port 8090
+- `--users-file` (`APCTL_USERS_FILE`) reads the account from a file you keep by hand, for
+  example as a Kubernetes secret: one `username:hash` line, the hash made by
+  `apctl hash-password`.
+- `--no-login` (`APCTL_NO_LOGIN`) runs without an account. Anyone who can reach port 8090
   sees everything except the Wi-Fi passphrases, the SNMP community and backup downloads,
   and can neither change anything nor open an AP terminal.
 
