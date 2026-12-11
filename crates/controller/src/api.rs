@@ -115,7 +115,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/login", axum::routing::post(crate::auth::login))
         .route("/api/logout", axum::routing::post(crate::auth::logout))
         .route("/api/me", get(crate::auth::me))
-        // The first account, with the setup code: before anyone can log in.
+        // The account, made with the setup code: before anyone can log in.
         .route("/api/setup", axum::routing::post(crate::auth::setup));
     // Routes that hand out secrets: withheld in read-only mode.
     let secret = axum::middleware::from_fn_with_state(state.clone(), crate::auth::withhold_in_read_only);
@@ -2248,7 +2248,7 @@ pub(crate) mod tests {
         };
         let setup = |code: &str, user: &str, password: &str| call("POST", "/api/setup", None, Some(json!({ "code": code, "username": user, "password": password })));
 
-        // Nothing is open before the first account; the page is told to offer it.
+        // Nothing is open before the account is made; the page is told to offer it.
         assert_eq!(call("GET", "/api/status", None, None).await.0, StatusCode::UNAUTHORIZED);
         let (status, me, _) = call("GET", "/api/me", None, None).await;
         assert_eq!((status, &me["setup"]), (StatusCode::UNAUTHORIZED, &json!(true)));
@@ -2270,7 +2270,7 @@ pub(crate) mod tests {
 
         // The one account; its password changed in the UI, given the current one.
         let (status, list, _) = call("GET", "/api/accounts", Some(&admin), None).await;
-        assert_eq!((status, list), (StatusCode::OK, json!({ "managed": true, "file": null, "users": ["admin"] })));
+        assert_eq!((status, list), (StatusCode::OK, json!({ "managed": true, "file": null, "user": "admin" })));
         let login = || call("POST", "/api/login", None, Some(json!({ "username": "admin", "password": "correct horse" })));
         let (status, _, other) = login().await;
         assert_eq!(status, StatusCode::OK);
@@ -2304,7 +2304,7 @@ pub(crate) mod tests {
         // The next start reads them, keeps the session made under the current password, and has no setup code.
         flushed(&state.writer);
         let users = Users::managed(&dir).unwrap();
-        assert!(users.verify("admin", "a new password") && users.names() == ["admin"]);
+        assert!(users.verify("admin", "a new password") && users.name() == Some("admin"));
         let next = Auth::new(users, &state.store, state.writer.clone(), Default::default()).unwrap();
         assert!(next.setup_code().is_none());
         assert_eq!(next.session_of(admin.split_once('=').unwrap().1).map(|s| s.user), Some("admin".into()));
@@ -2320,7 +2320,7 @@ pub(crate) mod tests {
         };
         let list = send(Request::get("/api/accounts"), Value::Null).await.unwrap();
         let list: Value = serde_json::from_slice(&axum::body::to_bytes(list.into_body(), 1 << 16).await.unwrap()).unwrap();
-        assert_eq!((&list["managed"], &list["users"]), (&json!(false), &json!(["admin"])));
+        assert_eq!((&list["managed"], &list["user"]), (&json!(false), &json!("admin")));
         assert!(list["file"].as_str().is_some_and(|f| f.ends_with("users")));
         let req = Request::put("/api/account/password").extension(axum::extract::ConnectInfo(std::net::SocketAddr::from(([192, 0, 2, 7], 40000))));
         assert_eq!(send(req, json!({ "current": "x", "password": "long enough" })).await.unwrap().status(), StatusCode::CONFLICT);

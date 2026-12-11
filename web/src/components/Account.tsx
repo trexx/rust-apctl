@@ -2,8 +2,8 @@ import { useState } from "react";
 import { changePassword, keys, useAccounts, useCanEdit, useMe } from "../api";
 import { Outcome, QueryState, TextField, useRunner } from "./common";
 
-/** Who logs in: apctl's one account, whose password changes here given the
- *  current one, or where the accounts come from instead. */
+/** Who logs in: apctl's account, whose password changes here given the
+ *  current one, or where the account comes from instead. */
 export function Account() {
   const accounts = useAccounts();
   const canEdit = useCanEdit();
@@ -20,12 +20,12 @@ export function Account() {
             <p className="muted">
               {a.file ? (
                 <>
-                  The accounts ({a.users.join(", ")}) come from the users file{" "}
-                  <code>{a.file}</code>: change them there (lines made with{" "}
+                  The account ({a.user}) comes from the users file{" "}
+                  <code>{a.file}</code>: change it there (its hash made with{" "}
                   <code>apctl hash-password</code>) and restart apctl.
                 </>
               ) : (
-                "apctl runs without login (--no-login): there are no accounts."
+                "apctl runs without login (--no-login): there is no account."
               )}
             </p>
           ) : (

@@ -1,9 +1,9 @@
-//! Built-in login: accounts kept as `username:argon2-hash` lines, and cookie
-//! sessions. The lines come from one of three places ([`Source`]): apctl's own
-//! accounts file in the data directory, which the UI keeps (the first account is
-//! made with a one-time setup code printed at the start); a users file kept by
-//! hand (`--users-file`), which the UI cannot change; or none (`--no-login`), and
-//! then the API is read-only for anyone.
+//! Built-in login: one account, kept as a `username:argon2-hash` line, and cookie
+//! sessions. The line comes from one of three places ([`Source`]): apctl's own
+//! accounts file in the data directory, which the UI keeps (the account is made
+//! with a one-time setup code printed at the start); a users file kept by hand
+//! (`--users-file`), which the UI cannot change; or none (`--no-login`), and then
+//! the API is read-only for anyone.
 //!
 //! Session tokens are 256 random bits. Only their SHA-256 is kept (in memory
 //! and in `config.db`), so a copy of the database cannot be used to log in.
@@ -52,7 +52,7 @@ pub fn hash_password(password: &str) -> Result<String> {
     Ok(Argon2::default().hash_password(password.as_bytes()).map_err(|e| anyhow::anyhow!("{e}"))?.to_string())
 }
 
-/// Where the accounts come from, and so whether the UI may change them.
+/// Where the account comes from, and so whether the UI may change it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Source {
     /// None (`--no-login`): nobody logs in, and the API is read-only.
@@ -67,17 +67,16 @@ pub enum Source {
 /// The name of apctl's own accounts file, in the data directory.
 pub const ACCOUNTS_FILE: &str = "accounts";
 
+/// The account that logs in: apctl has one, from its own accounts file or a users file.
 #[derive(Default)]
 pub struct Users {
-    hashes: HashMap<String, String>,
-    /// What an unknown username is checked against: the first user's hash, so
-    /// it costs the same as a known one whatever parameters the file uses.
-    dummy: String,
+    /// Its name and Argon2 hash; None before it is made (or without login).
+    account: Option<(String, String)>,
     source: Source,
 }
 
 impl Users {
-    /// apctl's own accounts, from its file in `data_dir` (none yet without one).
+    /// apctl's own account, from its file in `data_dir` (none yet without one).
     pub fn managed(data_dir: &Path) -> Result<Users> {
         let path = data_dir.join(ACCOUNTS_FILE);
         let mut users = if path.exists() { Users::load(&path)? } else { Users::default() };
@@ -89,85 +88,53 @@ impl Users {
         &self.source
     }
 
-    /// The usernames, sorted.
-    pub fn names(&self) -> Vec<String> {
-        let mut names: Vec<String> = self.hashes.keys().cloned().collect();
-        names.sort_unstable();
-        names
+    /// The account's username.
+    pub fn name(&self) -> Option<&str> {
+        self.account.as_ref().map(|(name, _)| name.as_str())
     }
 
-    /// Adds a user, or gives one a new hash.
-    fn set(&mut self, user: &str, hash: String) {
-        if self.dummy.is_empty() {
-            self.dummy = hash.clone();
-        }
-        self.hashes.insert(user.to_string(), hash);
-    }
-
-    /// The accounts file's text: a line per user, sorted.
+    /// The accounts file's text.
     fn text(&self) -> String {
-        let mut text = String::from("# apctl's accounts, kept by its web UI (Settings > Accounts): username:argon2-hash\n");
-        for name in self.names() {
-            text.push_str(&format!("{name}:{}\n", self.hashes[&name]));
+        let mut text = String::from("# apctl's account, kept by its web UI (Settings > Account): username:argon2-hash\n");
+        if let Some((name, hash)) = &self.account {
+            text.push_str(&format!("{name}:{hash}\n"));
         }
         text
     }
 
-    /// Reads `username:hash` lines; blank lines and `#` comments are ignored.
-    /// A line that is not `username:hash` stops the start. Lines that could
-    /// never log in (no username, a name listed again, a hash other than
-    /// Argon2) are skipped with a warning, as `--keys` does with its entries;
-    /// a file left without users then is an error, not read-only mode.
+    /// Reads the account: one `username:hash` line, with an Argon2 hash (blank lines
+    /// and `#` comments aside). Anything else stops the start, a second account too;
+    /// a file with no account is read as none (for apctl's own file, before the setup).
     pub fn load(path: &Path) -> Result<Users> {
         let text = std::fs::read_to_string(path).with_context(|| format!("reading users from {}", path.display()))?;
         let mut users = Users { source: Source::File(path.to_path_buf()), ..Users::default() };
-        let mut skipped = 0;
-        for (n, line) in text.lines().enumerate() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let at = format!("{}:{}", path.display(), n + 1);
-            let Some((user, hash)) = line.split_once(':') else { bail!("{at}: expected username:hash") };
-            let parsed = PasswordHash::new(hash).map_err(|e| anyhow::anyhow!("{at}: invalid hash: {e}"))?;
-            let why = if user.is_empty() {
-                Some("no username".to_string())
-            } else if users.hashes.contains_key(user) {
-                Some(format!("{user:?} is listed already (the first line counts)"))
-            } else if argon2::Algorithm::try_from(parsed.algorithm.as_str()).is_err() {
-                Some(format!("{user:?} has a {} hash, and only Argon2 ones can log in (see apctl hash-password)", parsed.algorithm.as_str()))
-            } else {
-                None
-            };
-            if let Some(why) = why {
-                tracing::warn!("{at}: skipping the line: {why}");
-                skipped += 1;
-                continue;
-            }
-            if users.hashes.is_empty() {
-                users.dummy = hash.to_string();
-            }
-            users.hashes.insert(user.to_string(), hash.to_string());
+        let mut lines = text.lines().enumerate().map(|(n, line)| (n + 1, line.trim())).filter(|(_, line)| !line.is_empty() && !line.starts_with('#'));
+        let Some((n, line)) = lines.next() else { return Ok(users) };
+        let at = format!("{}:{n}", path.display());
+        if let Some((second, _)) = lines.next() {
+            bail!("{}:{second}: a second account: apctl has one (keep one username:hash line)", path.display());
         }
-        if users.is_empty() && skipped > 0 {
-            bail!("{}: no user can log in (see the warnings above)", path.display());
+        let Some((user, hash)) = line.split_once(':') else { bail!("{at}: expected username:hash") };
+        let parsed = PasswordHash::new(hash).map_err(|e| anyhow::anyhow!("{at}: invalid hash: {e}"))?;
+        if user.is_empty() {
+            bail!("{at}: no username");
         }
+        if argon2::Algorithm::try_from(parsed.algorithm.as_str()).is_err() {
+            bail!("{at}: a {} hash, and only Argon2 ones can log in (see apctl hash-password)", parsed.algorithm.as_str());
+        }
+        users.account = Some((user.to_string(), hash.to_string()));
         Ok(users)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.hashes.is_empty()
+        self.account.is_none()
     }
 
-    pub fn len(&self) -> usize {
-        self.hashes.len()
-    }
-
-    /// A fingerprint of a user's hash line, stored with each session made under it
-    /// (see `Auth::new`): the first 16 hex characters of its SHA-256. None for a
-    /// user not in the file.
+    /// A fingerprint of the account's hash line, stored with each session made under it
+    /// (see `Auth::new`): the first 16 hex characters of its SHA-256. None for any
+    /// other user.
     fn cred(&self, user: &str) -> Option<String> {
-        self.hashes.get(user).map(|h| hex::encode(&Sha256::digest(h.as_bytes())[..8]))
+        self.account.as_ref().filter(|(name, _)| name == user).map(|(_, h)| hex::encode(&Sha256::digest(h.as_bytes())[..8]))
     }
 
     /// Checks a password, as a login does.
@@ -177,14 +144,14 @@ impl Users {
         known && password_matches(&hash, password)
     }
 
-    /// What a login as `user` is checked against, and whether the user is known: copied,
-    /// so that the slow check runs without the lock. Unknown users cost the same as wrong
-    /// passwords, so timing does not reveal which usernames exist: they are checked
-    /// against a real user's hash, which no password can pass for them.
+    /// What a login as `user` is checked against, and whether it is the account: copied,
+    /// so that the slow check runs without the lock. Any other name is checked against
+    /// the account's hash too, which it cannot pass, so that timing does not reveal the
+    /// username.
     fn check_against(&self, user: &str) -> (String, bool) {
-        match self.hashes.get(user) {
-            Some(h) => (h.clone(), true),
-            None => (self.dummy.clone(), false),
+        match &self.account {
+            Some((name, hash)) => (hash.clone(), name == user),
+            None => (String::new(), false),
         }
     }
 }
@@ -211,11 +178,11 @@ struct Session {
 pub struct Auth {
     users: RwLock<Users>,
     /// Whether the API needs a login (not `--no-login`): fixed while apctl runs, so
-    /// that a request need not wait for the accounts while they change.
+    /// that a request need not wait for the account while it changes.
     enabled: bool,
-    /// While apctl's own accounts file has no account: the code that makes the first.
+    /// While apctl's own accounts file has no account: the code that makes it.
     setup_code: Mutex<Option<String>>,
-    /// Held while the accounts change, so that changes (and two first accounts) do not race.
+    /// Held while the account changes, so that changes (and two setups) do not race.
     changing: tokio::sync::Mutex<()>,
     sessions: Mutex<HashMap<String, Session>>,
     failures: Mutex<Failures>,
@@ -277,7 +244,7 @@ impl Auth {
         self.enabled
     }
 
-    /// The code that makes the first account, while apctl's own accounts file has none.
+    /// The code that makes the account, while apctl's own accounts file has none.
     pub fn setup_code(&self) -> Option<String> {
         self.setup_code.lock().unwrap().clone()
     }
@@ -291,23 +258,17 @@ impl Auth {
         want.len() == got.len() && want.iter().zip(&got).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
     }
 
-    /// Writes apctl's accounts with `user` set to `hash` (or, None, removed), then
-    /// takes them on. Only apctl's own accounts can change.
-    fn store(&self, user: &str, hash: Option<String>) -> Result<(), ApiError> {
-        let (path, mut next) = {
+    /// Writes apctl's account as `user` with `hash`, then takes it on. Only apctl's own
+    /// account can change.
+    fn store(&self, user: &str, hash: String) -> Result<(), ApiError> {
+        let (path, next) = {
             let users = self.users.read().unwrap();
             let Source::Managed(path) = &users.source else { return Err(ApiError::conflict(not_managed(&users.source))) };
-            (path.clone(), Users { hashes: users.hashes.clone(), dummy: users.dummy.clone(), source: users.source.clone() })
+            (path.clone(), Users { account: Some((user.to_string(), hash)), source: users.source.clone() })
         };
-        match hash {
-            Some(h) => next.set(user, h),
-            None => {
-                next.hashes.remove(user);
-            }
-        }
         write_private(&path, next.text().as_bytes()).map_err(|e| {
             tracing::error!("writing {}: {e:#}", path.display());
-            ApiError::internal("the accounts could not be saved")
+            ApiError::internal("the account could not be saved")
         })?;
         *self.users.write().unwrap() = next;
         Ok(())
@@ -809,7 +770,7 @@ pub struct SetupBody {
     password: String,
 }
 
-/// Makes the first of apctl's own accounts, with the setup code from its log, and
+/// Makes apctl's own account, with the setup code from its log, and
 /// logs it in. Throttled as logins are, as it is one: a guess at the code.
 pub async fn setup(
     State(s): State<AppState>,
@@ -841,22 +802,21 @@ pub async fn setup(
     if auth.setup_code().is_none() {
         return Err(ApiError::conflict("apctl has an account already: log in"));
     }
-    auth.store(&body.username, Some(hash))?;
+    auth.store(&body.username, hash)?;
     *auth.setup_code.lock().unwrap() = None;
     let token = auth.create(&body.username);
-    tracing::info!("{} made the first account from {ip}", body.username);
+    tracing::info!("{} made the account from {ip}", body.username);
     Ok(([(header::SET_COOKIE, cookie(&auth, &headers, Some(peer.ip()), &token, SESSION_SECS))], Json(json!({ "user": body.username }))).into_response())
 }
 
-/// The accounts (apctl keeps one; a users file may hold several), and whether the UI
-/// may change the password.
+/// The account, where it comes from, and whether the UI may change its password.
 pub async fn accounts(State(s): State<AppState>) -> Json<serde_json::Value> {
     let users = s.auth.users.read().unwrap();
     let file = match &users.source {
         Source::File(p) => Some(p.display().to_string()),
         _ => None,
     };
-    Json(json!({ "managed": matches!(users.source, Source::Managed(_)), "file": file, "users": users.names() }))
+    Json(json!({ "managed": matches!(users.source, Source::Managed(_)), "file": file, "user": users.name() }))
 }
 
 #[derive(Deserialize)]
@@ -914,7 +874,7 @@ pub async fn set_password(
     if auth.users.read().unwrap().cred(&user) != cred {
         return Err(ApiError::conflict("the password changed meanwhile: try again"));
     }
-    auth.store(&user, Some(hash))?;
+    auth.store(&user, hash)?;
     auth.end_sessions(&user, Some(&session.hash));
     tracing::info!("{user} changed their password from {ip}");
     Ok(Json(json!({ "ok": true })))
@@ -955,7 +915,7 @@ pub async fn me(State(s): State<AppState>, req: Request) -> Response {
     }
     match session(&s.auth, req.headers(), peer_of(req.extensions())) {
         Some((session, cookie)) => renewed(Json(json!({ "auth": true, "user": session.user, "read_only": false })).into_response(), cookie),
-        // `setup`: no account yet, so the page offers to make the first.
+        // `setup`: no account yet, so the page offers to make it.
         None => (StatusCode::UNAUTHORIZED, Json(json!({ "auth": true, "user": null, "setup": s.auth.setup_code().is_some() }))).into_response(),
     }
 }
@@ -979,26 +939,28 @@ mod tests {
     fn users_file_and_verification() {
         let dir = TestDir::new("users");
         let file = dir.join("users");
-        std::fs::write(&file, format!("# admins\nadmin:{}\n\n", hash_password("correct horse").unwrap())).unwrap();
+        let (first, second) = (hash_password("correct horse").unwrap(), hash_password("second").unwrap());
+        std::fs::write(&file, format!("# admins\nadmin:{first}\n\n")).unwrap();
         let users = Users::load(&file).unwrap();
-        assert_eq!(users.len(), 1);
+        assert_eq!(users.name(), Some("admin"));
         assert!(users.verify("admin", "correct horse"));
         assert!(!users.verify("admin", "wrong"));
         assert!(!users.verify("nobody", "correct horse"));
-        std::fs::write(&file, "admin:not-a-hash\n").unwrap();
-        assert!(Users::load(&file).is_err());
-        // Lines that could never log in are skipped; the first of a name counts.
-        let (first, second) = (hash_password("first").unwrap(), hash_password("second").unwrap());
+        assert_eq!(users.check_against("nobody"), (first.clone(), false), "another name costs what the account does");
+        // One account, and one that can log in; anything else stops the start.
         let pbkdf2 = "$pbkdf2-sha256$i=600000$c2FsdHNhbHQ$aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNoaGFzaGhhc2g";
-        std::fs::write(&file, format!("admin:{first}\nadmin:{second}\n:{second}\nold:{pbkdf2}\n")).unwrap();
-        let users = Users::load(&file).unwrap();
-        assert_eq!(users.len(), 1);
-        assert!(users.verify("admin", "first") && !users.verify("admin", "second"));
-        assert_eq!(users.dummy, first, "unknown names cost what a real user does");
-        assert!(!users.verify("old", "anything") && !users.verify("nobody", "first"));
-        // Nobody left who could log in: an error, not an open read-only API.
-        std::fs::write(&file, format!("old:{pbkdf2}\n")).unwrap();
-        assert!(Users::load(&file).is_err());
+        for (text, why) in [
+            (format!("admin:{first}\n# more\nguest:{second}\n"), "users:3: a second account: apctl has one"),
+            (format!("admin:{first}\nadmin:{second}\n"), "users:2: a second account"),
+            ("admin:not-a-hash\n".into(), "users:1: invalid hash"),
+            (format!(":{first}\n"), "users:1: no username"),
+            (format!("old:{pbkdf2}\n"), "users:1: a pbkdf2-sha256 hash"),
+            ("admin\n".into(), "users:1: expected username:hash"),
+        ] {
+            std::fs::write(&file, text).unwrap();
+            let e = format!("{:#}", Users::load(&file).map(|_| ()).unwrap_err());
+            assert!(e.contains(why), "{e}");
+        }
         std::fs::write(&file, "# nobody yet\n").unwrap();
         assert!(Users::load(&file).unwrap().is_empty());
     }
@@ -1006,8 +968,7 @@ mod tests {
     #[test]
     fn sessions_are_hashed_checked_and_revoked() {
         let t = TestStore::new("sessions");
-        let mut users = Users::default();
-        users.hashes.insert("admin".into(), hash_password("x").unwrap());
+        let users = Users { account: Some(("admin".into(), hash_password("x").unwrap())), ..Users::default() };
         let auth = Auth::new(users, &t.store, t.writer, Default::default()).unwrap();
         let token = auth.create("admin");
         assert_eq!(token.len(), 64);
@@ -1035,11 +996,10 @@ mod tests {
     #[test]
     fn a_login_checked_against_a_replaced_password_gets_no_session() {
         let t = TestStore::new("sessions-race");
-        let mut users = Users::default();
-        users.hashes.insert("admin".into(), hash_password("old password").unwrap());
+        let users = Users { account: Some(("admin".into(), hash_password("old password").unwrap())), ..Users::default() };
         let auth = Auth::new(users, &t.store, t.writer, Default::default()).unwrap();
         let checked = auth.users.read().unwrap().cred("admin");
-        auth.users.write().unwrap().hashes.insert("admin".into(), hash_password("new password").unwrap());
+        auth.users.write().unwrap().account = Some(("admin".into(), hash_password("new password").unwrap()));
         assert_eq!(auth.start("admin", Some(&checked)), None);
         assert!(auth.sessions.lock().unwrap().is_empty());
         let now = auth.users.read().unwrap().cred("admin");
@@ -1047,14 +1007,14 @@ mod tests {
     }
 
     #[test]
-    fn a_start_keeps_only_the_sessions_made_under_their_users_current_hash_line() {
+    fn a_start_keeps_only_the_sessions_made_under_the_accounts_current_hash_line() {
         use crate::model::tests::flushed;
         let t = TestStore::new("sessions-cred");
-        let users = |lines: &[(&str, &str)]| Users { hashes: lines.iter().map(|(user, hash)| (user.to_string(), hash.to_string())).collect(), dummy: String::new(), source: Source::default() };
         // A start reads what the run before it stored.
-        let start = |lines: &[(&str, &str)]| {
+        let start = |account: Option<(&str, &str)>| {
             flushed(&t.writer);
-            Auth::new(users(lines), &t.store, t.writer.clone(), Default::default()).unwrap()
+            let users = Users { account: account.map(|(user, hash)| (user.to_string(), hash.to_string())), ..Users::default() };
+            Auth::new(users, &t.store, t.writer.clone(), Default::default()).unwrap()
         };
         let stored = || -> Vec<(String, Option<String>)> {
             flushed(&t.writer);
@@ -1062,30 +1022,29 @@ mod tests {
             let mut stmt = c.prepare("SELECT username, cred FROM sessions ORDER BY username").unwrap();
             stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap()
         };
-        let (first, second, guests) = ("$argon2id$v=19$m=19456,t=2,p=1$c2FsdDE$aGFzaDE", "$argon2id$v=19$m=19456,t=2,p=1$c2FsdDI$aGFzaDI", "$argon2id$v=19$m=19456,t=2,p=1$c2FsdDM$aGFzaDM");
-        let auth = start(&[("admin", first), ("guest", guests)]);
-        let (admin, guest) = (auth.create("admin"), auth.create("guest"));
+        let (first, second) = ("$argon2id$v=19$m=19456,t=2,p=1$c2FsdDE$aGFzaDE", "$argon2id$v=19$m=19456,t=2,p=1$c2FsdDI$aGFzaDI");
+        let auth = start(Some(("admin", first)));
+        let admin = auth.create("admin");
         let cred = |hash: &str| Some(hex::encode(&Sha256::digest(hash.as_bytes())[..8]));
-        assert_eq!(stored(), [("admin".into(), cred(first)), ("guest".into(), cred(guests))], "16 hex characters of the line's SHA-256");
-        // The same file at the next start: both go on.
-        let auth = start(&[("admin", first), ("guest", guests)]);
-        assert!(auth.check(&admin).is_some() && auth.check(&guest).is_some());
-        assert_eq!(stored().len(), 2);
+        assert_eq!(stored(), [("admin".into(), cred(first))], "16 hex characters of the line's SHA-256");
+        // The same file at the next start: it goes on.
+        let auth = start(Some(("admin", first)));
+        assert!(auth.check(&admin).is_some());
         // A row from before sessions carried a fingerprint, and one already expired.
         let far = clock::now_ts() + SESSION_SECS;
         for (token, expires) in [("made-before", far), ("expired", 5)] {
             t.writer.exec(Db::Config, "INSERT INTO sessions (token_hash, username, created, expires) VALUES (?1, 'admin', 0, ?2)", vec![Sql::Text(token_hash(token)), Sql::Integer(expires)]);
         }
-        // admin has a new line (the same password hashed again is one), guest is gone from the file.
-        let auth = start(&[("admin", second)]);
-        assert!(auth.check(&admin).is_none() && auth.check(&guest).is_none() && auth.check("made-before").is_none());
+        // admin has a new line (the same password hashed again is one).
+        let auth = start(Some(("admin", second)));
+        assert!(auth.check(&admin).is_none() && auth.check("made-before").is_none());
         assert_eq!(stored(), [("admin".into(), None)], "their rows are deleted; the expired one is the hourly retention's");
         let again = auth.create("admin");
-        // guest is put back with the line it had: the session it had does not come back.
-        let auth = start(&[("admin", second), ("guest", guests)]);
-        assert!(auth.check(&guest).is_none() && auth.check(&again).is_some());
-        // With no users at all (read-only), no session is left.
-        start(&[]);
+        // Renamed with the same hash: the old name's session does not carry over.
+        let auth = start(Some(("root", second)));
+        assert!(auth.check(&again).is_none());
+        // With no account at all (read-only), no session is left.
+        start(None);
         assert_eq!(stored(), [("admin".into(), None)]);
     }
 

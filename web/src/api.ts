@@ -517,15 +517,15 @@ export const useMe = () =>
 /** Whether this user may change things: false until /api/me has answered. */
 export const useCanEdit = () => useMe().data?.read_only === false;
 
-/** Makes the first account with the setup code from apctl's log, and signs in. */
+/** Makes the account with the setup code from apctl's log, and signs in. */
 export const setupAccount = (code: string, username: string, password: string) =>
   send<{ user: string }>("POST", "/api/setup", { code, username, password }, { handles401: true });
 
-/** The accounts; `managed` when apctl keeps its one account (else they come from `file`, or there is no login). */
+/** The account; `managed` when apctl keeps it (else it comes from `file`, or there is no login). */
 export interface Accounts {
   managed: boolean;
   file: string | null;
-  users: string[];
+  user: string | null;
 }
 
 export const useAccounts = () => useQuery({ queryKey: keys.accounts(), queryFn: getting<Accounts>("/api/accounts") });

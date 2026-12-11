@@ -120,12 +120,12 @@ struct ServeArgs {
     /// its port, 5514) out of the capture.
     #[arg(long, env = "APCTL_SYSLOG_LISTEN")]
     pub syslog_listen: Option<SocketAddr>,
-    /// File of `username:argon2-hash` lines (see `apctl hash-password`), kept by
-    /// hand. Without it apctl keeps its own accounts, made in the web UI: the first
-    /// with the setup code it prints at the start.
+    /// File of the account, one `username:argon2-hash` line (see `apctl hash-password`),
+    /// kept by hand. Without it apctl keeps its own account, made in the web UI with the
+    /// setup code it prints at the start.
     #[arg(long, env = "APCTL_USERS_FILE")]
     pub users_file: Option<PathBuf>,
-    /// No accounts and no login: anyone who reaches the web UI sees everything but
+    /// No account and no login: anyone who reaches the web UI sees everything but
     /// the secrets (Wi-Fi passphrases, backups, terminals), and can change nothing.
     #[arg(long, env = "APCTL_NO_LOGIN")]
     pub no_login: bool,
@@ -248,7 +248,7 @@ async fn serve(args: ServeArgs) -> Result<u8> {
     let users = match &users_file {
         Some(p) => {
             let users = auth::Users::load(p)?;
-            anyhow::ensure!(!users.is_empty(), "{}: no users (add one with apctl hash-password, or start without --users-file to make accounts in the web UI)", p.display());
+            anyhow::ensure!(!users.is_empty(), "{}: no account (add a username:hash line, the hash from apctl hash-password; or start without --users-file to make the account in the web UI)", p.display());
             users
         }
         None if no_login => auth::Users::default(),
@@ -276,9 +276,12 @@ async fn serve(args: ServeArgs) -> Result<u8> {
     let keys = Arc::new(keys);
     match users.source() {
         auth::Source::NoLogin => tracing::warn!("--no-login: the API is read-only and needs no login"),
-        auth::Source::File(p) => tracing::info!("login enabled for {} user(s) from {}", users.len(), p.display()),
-        auth::Source::Managed(_) if users.is_empty() => {}
-        auth::Source::Managed(_) => tracing::info!("login enabled for {} account(s)", users.len()),
+        auth::Source::File(p) => tracing::info!("login enabled for {} from {}", users.name().unwrap_or_default(), p.display()),
+        auth::Source::Managed(_) => {
+            if let Some(name) = users.name() {
+                tracing::info!("login enabled for {name}");
+            }
+        }
     }
     if backups.key.is_none() {
         tracing::warn!("no --backup-key: backups are written unencrypted");
@@ -406,7 +409,7 @@ async fn serve(args: ServeArgs) -> Result<u8> {
 
     let auth = Arc::new(auth::Auth::new(users, &store, writer.clone(), proxies)?);
     if let Some(code) = auth.setup_code() {
-        tracing::warn!("no accounts yet: open the web UI and make the first one with the setup code {code}");
+        tracing::warn!("no account yet: open the web UI and make it with the setup code {code}");
     }
     let threat_state: Arc<threats::ThreatState> = Default::default();
     threats::watch(store.clone(), threat_state.clone(), live.clone(), in_tx.clone(), writer.clone());

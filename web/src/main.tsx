@@ -156,7 +156,7 @@ function Login() {
   );
 }
 
-/** The first account, made with the setup code apctl prints in its log. */
+/** The account, made with the setup code apctl prints in its log. */
 function Setup() {
   const qc = useQueryClient();
   const [code, setCode] = useState("");
@@ -179,7 +179,7 @@ function Setup() {
       >
         <div className="brand">apctl</div>
         <p className="muted small">
-          Welcome. Make the first account: the setup code is in apctl's log
+          Welcome. Make your account: the setup code is in apctl's log
           (for example <code>docker logs apctl</code>), printed at each start
           until an account exists.
         </p>
