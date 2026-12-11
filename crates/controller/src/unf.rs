@@ -43,6 +43,14 @@ const MAX_INFLATED: u64 = 4 << 30;
 /// settings-only backup's are some kilobytes, a large site's a few megabytes.
 const MAX_KEPT: u64 = 64 << 20;
 
+/// The most fields (values, in documents and arrays) one document may hold when it is
+/// read, and those an import keeps between them. Read, a field takes about 100 bytes
+/// however small it is in BSON, so these hold a document to some 10 MB and what is kept
+/// to some 100 MB. An SSID's document has a few hundred, an AP's with its statistics
+/// some thousands.
+const MAX_DOC_FIELDS: usize = 100_000;
+const MAX_KEPT_FIELDS: usize = 1_000_000;
+
 /// The most `db.gz` may inflate to, inside the zip (it is kept in memory).
 const MAX_DB_GZ: u64 = MAX_FILE as u64;
 
@@ -187,8 +195,8 @@ fn snapshot(mut db: impl Read) -> Result<(Value, Counts)> {
     // The snapshot collection the documents now read belong to, if one is read.
     let mut current: Option<usize> = None;
     let mut doc = Vec::new();
-    // What the database inflated to, and what of it is kept.
-    let (mut inflated, mut kept) = (0u64, 0u64);
+    // What the database inflated to, and what of it is kept, in bytes and fields.
+    let (mut inflated, mut kept, mut kept_fields) = (0u64, 0u64, 0usize);
     while read_doc(&mut db, &mut doc)? {
         inflated += doc.len() as u64;
         ensure!(inflated <= MAX_INFLATED, "the backup's settings database inflates to more than apctl reads");
@@ -200,12 +208,14 @@ fn snapshot(mut db: impl Read) -> Result<(Value, Counts)> {
             }
             continue;
         };
-        let value = parse(&doc)?;
+        let (value, fields) = parse_counted(&doc)?;
         let (name, docs, read) = &mut collections[at];
         *read += 1;
         if let Some(d) = apcfg::snapshot::keep(name, value) {
             kept += doc.len() as u64;
             ensure!(kept <= MAX_KEPT, "the backup holds more settings than apctl reads ({} MiB)", MAX_KEPT >> 20);
+            kept_fields += fields;
+            ensure!(kept_fields <= MAX_KEPT_FIELDS, "the backup holds more settings than apctl reads ({MAX_KEPT_FIELDS} fields)");
             docs.push(d);
         }
     }
@@ -246,15 +256,22 @@ fn read_doc(r: &mut impl Read, buf: &mut Vec<u8>) -> Result<bool> {
 
 /// A whole BSON document as relaxed Extended JSON.
 fn parse(doc: &[u8]) -> Result<Value> {
-    let mut c = Cursor { b: doc, at: 0 };
+    Ok(parse_counted(doc)?.0)
+}
+
+/// The same, with how many fields it holds (at most [`MAX_DOC_FIELDS`]).
+fn parse_counted(doc: &[u8]) -> Result<(Value, usize)> {
+    let mut c = Cursor { b: doc, at: 0, fields: 0 };
     let v = c.document(0, false)?;
     ensure!(c.at == doc.len(), "a BSON document is followed by {} stray bytes", doc.len() - c.at);
-    Ok(v)
+    Ok((v, c.fields))
 }
 
 struct Cursor<'a> {
     b: &'a [u8],
     at: usize,
+    /// The fields read so far.
+    fields: usize,
 }
 
 impl<'a> Cursor<'a> {
@@ -305,6 +322,8 @@ impl<'a> Cursor<'a> {
             if kind == 0 {
                 break;
             }
+            self.fields += 1;
+            ensure!(self.fields <= MAX_DOC_FIELDS, "a document in the backup holds more than {MAX_DOC_FIELDS} fields");
             let name = self.cstring()?;
             let value = self.value(kind, depth)?;
             if array {
@@ -636,6 +655,31 @@ mod tests {
         assert!(e.contains("more settings than apctl reads"), "{e}");
         let (s, _) = snapshot(docs("stat_5minutes", 70)).unwrap();
         assert_eq!(s["wlanconf"], json!([]));
+    }
+
+    /// Small fields take far more memory read than in BSON: a document is held to
+    /// [`MAX_DOC_FIELDS`] of them, and what is kept to [`MAX_KEPT_FIELDS`].
+    #[test]
+    fn what_a_backup_may_keep_is_bounded_in_fields_too() {
+        // BSON of `n` one-letter booleans.
+        let flags = |n: usize| {
+            let mut body = Vec::new();
+            for _ in 0..n {
+                body.extend_from_slice(&[0x08, b'f', 0, 1]);
+            }
+            let mut doc = ((body.len() + 5) as i32).to_le_bytes().to_vec();
+            doc.extend(body);
+            doc.push(0);
+            doc
+        };
+        let e = parse(&flags(MAX_DOC_FIELDS + 1)).unwrap_err().to_string();
+        assert!(e.contains("more than 100000 fields"), "{e}");
+        assert_eq!(parse_counted(&flags(MAX_DOC_FIELDS)).unwrap().1, MAX_DOC_FIELDS);
+        // Ten such documents' worth kept, and one more.
+        let docs = |n| Repeated { head: std::io::Cursor::new(select("wlanconf")), doc: flags(MAX_DOC_FIELDS), left: n, at: 0 };
+        assert_eq!(snapshot(docs(10)).unwrap().0["wlanconf"].as_array().unwrap().len(), 10);
+        let e = snapshot(docs(11)).unwrap_err().to_string();
+        assert!(e.contains("1000000 fields"), "{e}");
     }
 
     #[test]
