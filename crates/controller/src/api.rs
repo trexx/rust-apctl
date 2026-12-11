@@ -2246,6 +2246,7 @@ pub(crate) mod tests {
         assert_eq!(setup("2222-2222-2222-2222", "admin", "correct horse").await.0, StatusCode::UNAUTHORIZED, "a wrong code");
         assert_eq!(setup(&code, "admin", "short").await.0, StatusCode::BAD_REQUEST);
         assert_eq!(setup(&code, "ad:min", "correct horse").await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(setup(&code, "#admin", "correct horse").await.0, StatusCode::BAD_REQUEST, "the file would read it as a comment");
         // The code as typed: any case, without its dashes.
         let (status, body, cookie) = setup(&code.replace('-', "").to_lowercase(), "admin", "correct horse").await;
         assert_eq!((status, &body["user"]), (StatusCode::OK, &json!("admin")), "{body}");
@@ -2263,7 +2264,13 @@ pub(crate) mod tests {
         assert_eq!((status, list), (StatusCode::OK, json!({ "managed": true, "file": null, "users": ["admin"] })));
         let add = |user: &str, password: &str| call("POST", "/api/accounts", Some(&admin), Some(json!({ "username": user, "password": password })));
         assert_eq!(add("guest", "short").await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(add("#ops", "guest password").await.0, StatusCode::BAD_REQUEST);
+        // A temporary file left over, readable by all: the accounts written through it are not.
+        let tmp = file.with_extension("tmp");
+        std::fs::write(&tmp, "").unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(add("guest", "guest password").await.0, StatusCode::OK);
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(add("guest", "guest password").await.0, StatusCode::CONFLICT);
         let (status, _, guest) = call("POST", "/api/login", None, Some(json!({ "username": "guest", "password": "guest password" }))).await;
         assert_eq!(status, StatusCode::OK);

@@ -123,7 +123,7 @@ struct ServeArgs {
     /// File of `username:argon2-hash` lines (see `apctl hash-password`), kept by
     /// hand. Without it apctl keeps its own accounts, made in the web UI: the first
     /// with the setup code it prints at the start.
-    #[arg(long, env = "APCTL_USERS_FILE", conflicts_with = "no_login")]
+    #[arg(long, env = "APCTL_USERS_FILE")]
     pub users_file: Option<PathBuf>,
     /// No accounts and no login: anyone who reaches the web UI sees everything but
     /// the secrets (Wi-Fi passphrases, backups, terminals), and can change nothing.
@@ -170,12 +170,14 @@ struct ServeArgs {
 }
 
 impl ServeArgs {
-    /// What the arguments rule out between them. Active and shadow mode are checked
-    /// here, on the parsed values, not by clap: to clap a flag set in the environment
-    /// is given whatever its value, so `APCTL_ACTIVE=false` beside a shadow source
-    /// would be refused.
+    /// What the arguments rule out between them. Active and shadow mode, and a users
+    /// file and no login, are checked here, on the parsed values, not by clap: to clap
+    /// a flag set in the environment is given whatever its value, so `APCTL_ACTIVE=false`
+    /// beside a shadow source, or `APCTL_NO_LOGIN=false` beside a users file, would be
+    /// refused.
     fn check(&self) -> Result<()> {
         anyhow::ensure!(!(self.active == Some(true) && self.shadowing()), "--active cannot be combined with shadow mode (--shadow, --shadow-cmd)");
+        anyhow::ensure!(!(self.no_login && self.users_file.is_some()), "--users-file cannot be combined with --no-login");
         Ok(())
     }
 
@@ -969,6 +971,10 @@ mod tests {
             let e = serve(&[&["--active"], &source[..]].concat()).check().unwrap_err();
             assert!(e.to_string().starts_with("--active cannot be combined with shadow mode"), "{source:?}: {e}");
         }
+        // A users file and no login rule each other out, as parsed.
+        let e = serve(&["--no-login", "--users-file", "users"]).check().unwrap_err();
+        assert_eq!(e.to_string(), "--users-file cannot be combined with --no-login");
+        assert!(serve(&["--users-file", "users"]).check().is_ok() && serve(&["--no-login"]).check().is_ok());
         // Active by default; `--active` is still taken, and `--active=false` starts neither mode.
         for (args, active) in [(&[][..], true), (&["--active"], true), (&["--active=true"], true), (&["--active=false"], false), (&["--active=no"], false)] {
             let a = serve(args);

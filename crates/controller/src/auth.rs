@@ -316,11 +316,22 @@ impl Auth {
     }
 
     pub(crate) fn create(&self, user: &str) -> String {
+        self.start(user, None).expect("a session not tied to a checked password always starts")
+    }
+
+    /// A session for `user`, whose password was checked against the hash `checked` names
+    /// (its [`Users::cred`]); `None` if the password has changed since. The accounts stay
+    /// as they are until the session is in: a change after it ends it ([`Self::end_sessions`]).
+    fn start(&self, user: &str, checked: Option<&Option<String>>) -> Option<String> {
+        let users = self.users.read().unwrap();
+        let cred = users.cred(user);
+        if checked.is_some_and(|c| *c != cred) {
+            return None;
+        }
         let token = crate::random_hex::<32>();
         let now = clock::now_ts();
         let session = Session { user: user.to_string(), expires: now + SESSION_SECS };
         let hash = token_hash(&token);
-        let cred = self.users.read().unwrap().cred(user);
         self.writer.exec(
             Db::Config,
             "INSERT OR REPLACE INTO sessions (token_hash, username, created, expires, cred) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -331,7 +342,8 @@ impl Auth {
         // session starts here, so this keeps the map to the live ones.
         sessions.retain(|_, s| s.expires > now);
         sessions.insert(hash, session);
-        token
+        drop((sessions, users));
+        Some(token)
     }
 
     /// Returns the session of a valid session token (with its user), extending it,
@@ -678,12 +690,16 @@ pub async fn login(
     // many addresses) makes the others wait a few seconds at most, and a login
     // turned away unchecked does not count against its address.
     let verifier = auth.clone();
-    let check = move || (verifier.users.read().unwrap().verify(&body.username, &body.password), body.username);
+    // With the hash the password was checked against: a session starts only if it is still the user's.
+    let check = move || {
+        let users = verifier.users.read().unwrap();
+        (users.verify(&body.username, &body.password), users.cred(&body.username), body.username)
+    };
     let Some(checked) = in_slot(&ARGON2, Duration::from_secs(5), check).await else {
         auth.refund(ip);
         return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, "too many logins at once, try again shortly".into()));
     };
-    let (ok, user) = checked?;
+    let (ok, cred, user) = checked?;
     if !ok {
         // The name is the client's, up to the whole body: the log gets its start.
         let shown = &user[..user.floor_char_boundary(64)];
@@ -691,7 +707,10 @@ pub async fn login(
         return Err(ApiError::unauthorized("wrong username or password"));
     }
     auth.refund(ip);
-    let token = auth.create(&user);
+    let Some(token) = auth.start(&user, Some(&cred)) else {
+        // The password changed while it was checked.
+        return Err(ApiError::unauthorized("wrong username or password"));
+    };
     tracing::info!("{user} logged in from {ip}");
     Ok(([(header::SET_COOKIE, cookie(&auth, &headers, Some(peer.ip()), &token, SESSION_SECS))], Json(json!({ "user": user }))).into_response())
 }
@@ -725,6 +744,9 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut f = options.open(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+    // The mode above only applies to a new file: one left over keeps its own.
+    #[cfg(unix)]
+    f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600)).with_context(|| format!("making {} private", tmp.display()))?;
     f.write_all(bytes)?;
     f.sync_all()?;
     std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
@@ -742,10 +764,11 @@ fn not_managed(source: &Source) -> String {
     }
 }
 
-/// A username a users file can hold: 1 to 64 characters, no colon, space or control character.
+/// A username a users file can hold: 1 to 64 characters, no colon, space or control
+/// character, and not starting with `#` (the file's comments).
 fn check_username(name: &str) -> Result<(), ApiError> {
-    let ok = (1..=64).contains(&name.chars().count()) && !name.chars().any(|c| c == ':' || c.is_whitespace() || c.is_control());
-    if ok { Ok(()) } else { Err(ApiError::bad("a username has 1 to 64 characters, and no colon, space or control character")) }
+    let ok = (1..=64).contains(&name.chars().count()) && !name.starts_with('#') && !name.chars().any(|c| c == ':' || c.is_whitespace() || c.is_control());
+    if ok { Ok(()) } else { Err(ApiError::bad("a username has 1 to 64 characters, does not start with #, and has no colon, space or control character")) }
 }
 
 /// A password as `apctl hash-password` takes one: at least 8 characters (and not huge).
@@ -993,6 +1016,22 @@ mod tests {
         auth.create("admin");
         assert!(!auth.sessions.lock().unwrap().contains_key(&token_hash(&old)));
         assert_eq!(auth.sessions.lock().unwrap().len(), 1);
+    }
+
+    /// A login whose password was checked against a hash the user no longer has (it
+    /// changed while the slow check ran) gets no session: the change ended them all.
+    #[test]
+    fn a_login_checked_against_a_replaced_password_gets_no_session() {
+        let t = TestStore::new("sessions-race");
+        let mut users = Users::default();
+        users.hashes.insert("admin".into(), hash_password("old password").unwrap());
+        let auth = Auth::new(users, &t.store, t.writer, Default::default()).unwrap();
+        let checked = auth.users.read().unwrap().cred("admin");
+        auth.users.write().unwrap().hashes.insert("admin".into(), hash_password("new password").unwrap());
+        assert_eq!(auth.start("admin", Some(&checked)), None);
+        assert!(auth.sessions.lock().unwrap().is_empty());
+        let now = auth.users.read().unwrap().cred("admin");
+        assert!(auth.start("admin", Some(&now)).is_some());
     }
 
     #[test]
