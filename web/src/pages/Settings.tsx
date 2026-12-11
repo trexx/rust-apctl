@@ -42,9 +42,15 @@ function ControllerSettings() {
 
   const onFile = (file: File) => {
     void run(async () => {
-      if (file.name.toLowerCase().endsWith(".json")) {
+      const name = file.name.toLowerCase();
+      if (name.endsWith(".json")) {
         await importState(JSON.parse(await file.text()));
         return `Imported ${file.name}.`;
+      }
+      if (!name.endsWith(".unf")) {
+        throw new Error(
+          `${file.name} is neither a backup (.unf) nor a snapshot (.json).`,
+        );
       }
       if (file.size > MAX_BACKUP_IMPORT) {
         throw new Error(
@@ -97,7 +103,7 @@ function ControllerSettings() {
             passwords, so keep it private.
           </p>
           <FileButton
-            accept=".unf,application/json,.json"
+            accept=".unf,.json"
             disabled={busy}
             onFile={onFile}
           >

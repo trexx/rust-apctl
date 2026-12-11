@@ -34,13 +34,15 @@ const IV: &[u8; 16] = b"ubntenterpriseap";
 /// far larger, and only its settings are read.
 pub const MAX_FILE: usize = 64 << 20;
 
-/// The most the zip's entries, read and skipped, may inflate to between them, and the
-/// most `db.gz` may then gunzip to: a bomb stops here, before time runs out (what is
-/// inflated is not kept, beyond `db.gz` itself and [`MAX_KEPT`]).
-const MAX_INFLATED: u64 = 4 << 30;
+/// The most a backup may inflate to, its zip's entries (read and skipped) and then
+/// `db.gz`'s settings database between them: a bomb stops here, after a few seconds'
+/// work (what is inflated is not kept, beyond `db.gz` itself and [`MAX_KEPT`]). An
+/// upload of at most [`MAX_FILE`] that is a real backup inflates to far less.
+const MAX_INFLATED: u64 = 1 << 30;
 
-/// The most the documents an import keeps may take between them, as BSON: a
-/// settings-only backup's are some kilobytes, a large site's a few megabytes.
+/// The most the documents an import keeps may take between them, as kept (their names
+/// and values, see [`measure`]): a settings-only backup's are some kilobytes, a large
+/// site's a few megabytes.
 const MAX_KEPT: u64 = 64 << 20;
 
 /// The most fields (values, in documents and arrays) one document may hold when it is
@@ -83,7 +85,7 @@ pub fn read(mut zip: Vec<u8>) -> Result<(Value, Info)> {
         ensure!(format == "bson", "this backup is in the `{format}` format, which apctl cannot read yet; a backup from a Network Application that writes the `bson` format can be imported");
     }
     let db = entries.db.context("not a backup of the UniFi Network Application: it holds no settings database (db.gz)")?;
-    let (snapshot, counts) = snapshot(flate2::read::MultiGzDecoder::new(&db[..]))?;
+    let (snapshot, counts) = snapshot(flate2::read::MultiGzDecoder::new(&db[..]), MAX_INFLATED - entries.inflated)?;
     // Every backup holds its controller's sites: without any, nothing was read that an
     // import could replace apctl's settings with (an empty database, or one laid out
     // as a later Network Application may lay it out).
@@ -102,6 +104,8 @@ struct Entries {
     version: Option<String>,
     /// `db.gz`, still gzipped.
     db: Option<Vec<u8>>,
+    /// What the entries inflated to, of [`MAX_INFLATED`].
+    inflated: u64,
 }
 
 /// Reads the zip's entries from their local headers, up to the first that isn't one
@@ -150,6 +154,7 @@ fn entries(zip: &[u8]) -> Result<Entries> {
         }
         at = if described { past_descriptor(zip, end).with_context(|| format!("the backup's zip entry {name} has no data descriptor"))? } else { end };
     }
+    found.inflated = inflated;
     Ok(found)
 }
 
@@ -190,7 +195,8 @@ fn inflate(data: &[u8], keep: u64, inflated: &mut u64) -> Result<(Vec<u8>, usize
 }
 
 /// Builds the snapshot from the settings database's BSON stream.
-fn snapshot(mut db: impl Read) -> Result<(Value, Counts)> {
+/// The database may inflate to at most `budget` bytes (what is left of [`MAX_INFLATED`]).
+fn snapshot(mut db: impl Read, budget: u64) -> Result<(Value, Counts)> {
     let mut collections: Vec<(&'static str, Vec<Value>, usize)> = apcfg::COLLECTIONS.iter().map(|&c| (c, Vec::new(), 0)).collect();
     // The snapshot collection the documents now read belong to, if one is read.
     let mut current: Option<usize> = None;
@@ -199,7 +205,7 @@ fn snapshot(mut db: impl Read) -> Result<(Value, Counts)> {
     let (mut inflated, mut kept, mut kept_fields) = (0u64, 0u64, 0usize);
     while read_doc(&mut db, &mut doc)? {
         inflated += doc.len() as u64;
-        ensure!(inflated <= MAX_INFLATED, "the backup's settings database inflates to more than apctl reads");
+        ensure!(inflated <= budget, "the backup inflates to more than apctl reads");
         let cmd = is_cmd(&doc);
         let Some(at) = current.filter(|_| !cmd) else {
             if cmd {
@@ -208,11 +214,13 @@ fn snapshot(mut db: impl Read) -> Result<(Value, Counts)> {
             }
             continue;
         };
-        let (value, fields) = parse_counted(&doc)?;
+        let value = parse(&doc)?;
         let (name, docs, read) = &mut collections[at];
         *read += 1;
         if let Some(d) = apcfg::snapshot::keep(name, value) {
-            kept += doc.len() as u64;
+            // As kept: of a device, say, only the few fields rendering reads, not its statistics.
+            let (fields, bytes) = measure(&d);
+            kept += bytes;
             ensure!(kept <= MAX_KEPT, "the backup holds more settings than apctl reads ({} MiB)", MAX_KEPT >> 20);
             kept_fields += fields;
             ensure!(kept_fields <= MAX_KEPT_FIELDS, "the backup holds more settings than apctl reads ({MAX_KEPT_FIELDS} fields)");
@@ -252,6 +260,18 @@ fn read_doc(r: &mut impl Read, buf: &mut Vec<u8>) -> Result<bool> {
     buf.resize(n as usize, 0);
     r.read_exact(&mut buf[4..]).context("the backup's settings database ends in a document")?;
     Ok(true)
+}
+
+/// The fields under a value (as [`parse_counted`] counts them) and the bytes of their
+/// names and values: a string's or a name's length, 8 for any other value.
+fn measure(v: &Value) -> (usize, u64) {
+    let add = |(f, b): (usize, u64), (f2, b2): (usize, u64)| (f + f2, b + b2);
+    match v {
+        Value::Object(o) => o.iter().map(|(k, v)| add((1, k.len() as u64), measure(v))).fold((0, 0), add),
+        Value::Array(a) => a.iter().map(|v| add((1, 0), measure(v))).fold((0, 0), add),
+        Value::String(s) => (0, s.len() as u64),
+        _ => (0, 8),
+    }
 }
 
 /// A whole BSON document as relaxed Extended JSON.
@@ -651,9 +671,12 @@ mod tests {
     fn what_a_backup_may_keep_is_bounded() {
         let big = bson(&[("name", Bson::Str(Box::leak("x".repeat(1 << 20).into_boxed_str())))]);
         let docs = |collection, n| Repeated { head: std::io::Cursor::new(select(collection)), doc: big.clone(), left: n, at: 0 };
-        let e = snapshot(docs("wlanconf", 70)).unwrap_err().to_string();
+        let e = snapshot(docs("wlanconf", 70), MAX_INFLATED).unwrap_err().to_string();
         assert!(e.contains("more settings than apctl reads"), "{e}");
-        let (s, _) = snapshot(docs("stat_5minutes", 70)).unwrap();
+        let (s, _) = snapshot(docs("stat_5minutes", 70), MAX_INFLATED).unwrap();
+        // The budget left after the zip's entries holds for the database too.
+        let e = snapshot(docs("stat_5minutes", 70), 60 << 20).unwrap_err().to_string();
+        assert!(e.contains("inflates to more than apctl reads"), "{e}");
         assert_eq!(s["wlanconf"], json!([]));
     }
 
@@ -661,11 +684,13 @@ mod tests {
     /// [`MAX_DOC_FIELDS`] of them, and what is kept to [`MAX_KEPT_FIELDS`].
     #[test]
     fn what_a_backup_may_keep_is_bounded_in_fields_too() {
-        // BSON of `n` one-letter booleans.
+        // BSON of `n` booleans, each of its own name.
         let flags = |n: usize| {
             let mut body = Vec::new();
-            for _ in 0..n {
-                body.extend_from_slice(&[0x08, b'f', 0, 1]);
+            for i in 0..n {
+                body.push(0x08);
+                body.extend_from_slice(format!("{i}").as_bytes());
+                body.extend_from_slice(&[0, 1]);
             }
             let mut doc = ((body.len() + 5) as i32).to_le_bytes().to_vec();
             doc.extend(body);
@@ -676,10 +701,13 @@ mod tests {
         assert!(e.contains("more than 100000 fields"), "{e}");
         assert_eq!(parse_counted(&flags(MAX_DOC_FIELDS)).unwrap().1, MAX_DOC_FIELDS);
         // Ten such documents' worth kept, and one more.
-        let docs = |n| Repeated { head: std::io::Cursor::new(select("wlanconf")), doc: flags(MAX_DOC_FIELDS), left: n, at: 0 };
-        assert_eq!(snapshot(docs(10)).unwrap().0["wlanconf"].as_array().unwrap().len(), 10);
-        let e = snapshot(docs(11)).unwrap_err().to_string();
+        let docs = |collection, n| Repeated { head: std::io::Cursor::new(select(collection)), doc: flags(MAX_DOC_FIELDS), left: n, at: 0 };
+        assert_eq!(snapshot(docs("wlanconf", 10), MAX_INFLATED).unwrap().0["wlanconf"].as_array().unwrap().len(), 10);
+        let e = snapshot(docs("wlanconf", 11), MAX_INFLATED).unwrap_err().to_string();
         assert!(e.contains("1000000 fields"), "{e}");
+        // Devices, of which only a few fields are kept: as many count as what is kept.
+        let (s, _) = snapshot(docs("device", 11), MAX_INFLATED).unwrap();
+        assert_eq!(s["devices"].as_array().unwrap().len(), 11);
     }
 
     #[test]

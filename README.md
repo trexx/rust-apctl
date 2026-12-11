@@ -64,7 +64,7 @@ for Docker, `podman unshare chown 65532 users` for rootless Podman.
 
 Then open port 8090, log in, and on the Settings page import the other controller's
 settings: in the UniFi Network Application, download a settings-only backup (a `.unf`
-file) and upload it, or upload a snapshot made with `informdump import`. That brings the
+file) and upload it, or upload a snapshot made with `informdump import` (a `.json` file). That brings the
 APs' keys, the SSIDs, the settings editor and the client names. An import names the
 clients apctl has not named after the other controller's names, and keeps the names set
 in apctl. Of the other controller's clients, an import keeps only those with a name, a
