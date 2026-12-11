@@ -34,9 +34,14 @@ const IV: &[u8; 16] = b"ubntenterpriseap";
 /// far larger, and only its settings are read.
 pub const MAX_FILE: usize = 64 << 20;
 
-/// The most the entries read and skipped may inflate to between them: a zip bomb
-/// stops here, well before memory or time runs out.
+/// The most the zip's entries, read and skipped, may inflate to between them, and the
+/// most `db.gz` may then gunzip to: a bomb stops here, before time runs out (what is
+/// inflated is not kept, beyond `db.gz` itself and [`MAX_KEPT`]).
 const MAX_INFLATED: u64 = 4 << 30;
+
+/// The most the documents an import keeps may take between them, as BSON: a
+/// settings-only backup's are some kilobytes, a large site's a few megabytes.
+const MAX_KEPT: u64 = 64 << 20;
 
 /// The most `db.gz` may inflate to, inside the zip (it is kept in memory).
 const MAX_DB_GZ: u64 = MAX_FILE as u64;
@@ -177,7 +182,11 @@ fn snapshot(mut db: impl Read) -> Result<(Value, Counts)> {
     // The snapshot collection the documents now read belong to, if one is read.
     let mut current: Option<usize> = None;
     let mut doc = Vec::new();
+    // What the database inflated to, and what of it is kept.
+    let (mut inflated, mut kept) = (0u64, 0u64);
     while read_doc(&mut db, &mut doc)? {
+        inflated += doc.len() as u64;
+        ensure!(inflated <= MAX_INFLATED, "the backup's settings database inflates to more than apctl reads");
         let cmd = is_cmd(&doc);
         let Some(at) = current.filter(|_| !cmd) else {
             if cmd {
@@ -189,7 +198,11 @@ fn snapshot(mut db: impl Read) -> Result<(Value, Counts)> {
         let value = parse(&doc)?;
         let (name, docs, read) = &mut collections[at];
         *read += 1;
-        docs.extend(apcfg::snapshot::keep(name, value));
+        if let Some(d) = apcfg::snapshot::keep(name, value) {
+            kept += doc.len() as u64;
+            ensure!(kept <= MAX_KEPT, "the backup holds more settings than apctl reads ({} MiB)", MAX_KEPT >> 20);
+            docs.push(d);
+        }
     }
     let counts = collections.iter().map(|(c, docs, read)| (*c, *read, docs.len())).collect();
     let mut snapshot = Map::new();
@@ -575,6 +588,42 @@ mod tests {
         assert!(e(&no_db).contains("no settings database"));
         let cut = backup();
         assert!(read(cut[..cut.len() / 2 / 16 * 16].to_vec()).is_err(), "a backup cut short");
+    }
+
+    /// `n` copies of `doc` after `head`, read without holding them all.
+    struct Repeated {
+        head: std::io::Cursor<Vec<u8>>,
+        doc: Vec<u8>,
+        left: usize,
+        at: usize,
+    }
+
+    impl Read for Repeated {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.head.read(buf)?;
+            if n > 0 || self.left == 0 {
+                return Ok(n);
+            }
+            let n = buf.len().min(self.doc.len() - self.at);
+            buf[..n].copy_from_slice(&self.doc[self.at..self.at + n]);
+            self.at += n;
+            if self.at == self.doc.len() {
+                (self.at, self.left) = (0, self.left - 1);
+            }
+            Ok(n)
+        }
+    }
+
+    /// A backup that holds more of the collections an import keeps than any site has
+    /// is refused before it fills memory; as much of the others is only read past.
+    #[test]
+    fn what_a_backup_may_keep_is_bounded() {
+        let big = bson(&[("name", Bson::Str(Box::leak("x".repeat(1 << 20).into_boxed_str())))]);
+        let docs = |collection, n| Repeated { head: std::io::Cursor::new(select(collection)), doc: big.clone(), left: n, at: 0 };
+        let e = snapshot(docs("wlanconf", 70)).unwrap_err().to_string();
+        assert!(e.contains("more settings than apctl reads"), "{e}");
+        let (s, _) = snapshot(docs("stat_5minutes", 70)).unwrap();
+        assert_eq!(s["wlanconf"], json!([]));
     }
 
     #[test]

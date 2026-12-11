@@ -4,7 +4,8 @@
 //! the fields below, of clients only those [`keeps_client`] keeps, and of the settings
 //! only [`crate::SETTING_KEYS`]. [`keep`] applies all of it to one document.
 
-use serde_json::Value;
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 
 /// What a snapshot's `source` says it was read from.
 pub const SOURCE: &str = "unifi-network-application";
@@ -77,7 +78,7 @@ pub fn trim_settings(settings: &mut [Value]) {
 pub fn keep(collection: &str, mut doc: Value) -> Option<Value> {
     let project = |doc: &mut Value, fields: &[&str]| {
         if let Some(o) = doc.as_object_mut() {
-            o.retain(|k, _| k == "_id" || fields.contains(&k.as_str()));
+            project_object(o, &paths(fields.iter().copied().chain(["_id"])));
         }
     };
     match collection {
@@ -99,10 +100,70 @@ pub fn keep(collection: &str, mut doc: Value) -> Option<Value> {
     Some(doc)
 }
 
+/// Fields to keep, as a tree of their names: a field with nothing under it is kept whole,
+/// one with fields under it (`network_table.mac`) only with those.
+#[derive(Default)]
+struct Paths<'a>(BTreeMap<&'a str, Paths<'a>>);
+
+fn paths<'a>(fields: impl IntoIterator<Item = &'a str>) -> Paths<'a> {
+    let mut root = Paths::default();
+    for f in fields {
+        f.split('.').fold(&mut root, |node, name| node.0.entry(name).or_default());
+    }
+    root
+}
+
+/// Keeps the fields of `o` that `keep` names, as a MongoDB projection does: a dotted
+/// field keeps its parent with only the named fields, of an object or of each object in
+/// an array (other values in that array go, and a parent that is neither goes too).
+fn project_object(o: &mut Map<String, Value>, keep: &Paths) {
+    o.retain(|k, v| keep.0.get(k.as_str()).is_some_and(|sub| project_value(v, sub)));
+}
+
+/// Projects one value by `keep`; false when nothing of it is kept.
+fn project_value(v: &mut Value, keep: &Paths) -> bool {
+    if keep.0.is_empty() {
+        return true;
+    }
+    match v {
+        Value::Object(o) => {
+            project_object(o, keep);
+            true
+        }
+        Value::Array(items) => {
+            items.retain_mut(|item| item.as_object_mut().map(|o| project_object(o, keep)).is_some());
+            true
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A gateway's MACs, read from fields of its tables, are kept with only those fields,
+    /// as the MongoDB projection of `informdump import` keeps them.
+    #[test]
+    fn a_gateway_keeps_only_the_named_fields_of_its_tables() {
+        let gateway = json!({
+            "_id": "g", "mac": "02:00:00:00:00:09", "type": "ugw", "x_ssh_password": "secret", "stat": { "bytes": 1 },
+            "network_table": [{ "mac": "02:00:00:00:00:0a", "networkgroup": "LAN", "ip": "192.168.1.1", "dhcpd_start": "x" }, "odd"],
+            "vap_table": [{ "bssid": "02:00:00:00:00:0b", "essid": "Home", "sta_table": [] }],
+            "vwire_vap_table": { "bssid": "02:00:00:00:00:0c", "radio": "na" },
+            "ethernet_table": [{ "mac": "02:00:00:00:00:0d", "name": "eth0" }],
+        });
+        assert_eq!(keep("devices", gateway).unwrap(), json!({
+            "_id": "g", "mac": "02:00:00:00:00:09", "type": "ugw",
+            "network_table": [{ "mac": "02:00:00:00:00:0a", "networkgroup": "LAN" }],
+            "vap_table": [{ "bssid": "02:00:00:00:00:0b" }],
+            "vwire_vap_table": { "bssid": "02:00:00:00:00:0c" },
+            "ethernet_table": [{ "mac": "02:00:00:00:00:0d", "name": "eth0" }],
+        }));
+        // A table that is not one, as a projection drops it.
+        assert_eq!(keep("devices", json!({ "_id": "g", "network_table": "none" })).unwrap(), json!({ "_id": "g" }));
+    }
 
     #[test]
     fn element_adoption_keeps_only_whether_it_is_on() {

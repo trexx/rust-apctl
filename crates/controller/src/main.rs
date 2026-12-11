@@ -115,7 +115,7 @@ struct ServeArgs {
     #[arg(long, env = "APCTL_LISTEN", default_value = "127.0.0.1:8090")]
     pub listen: SocketAddr,
     /// UDP address to receive AP syslog on; in active mode 0.0.0.0:5514 unless this
-    /// says otherwise. Shadow mode also picks syslog sent to the other controller (on
+    /// says otherwise (then, if that port is taken, apctl runs without). Shadow mode also picks syslog sent to the other controller (on
     /// its port, 5514) out of the capture.
     #[arg(long, env = "APCTL_SYSLOG_LISTEN")]
     pub syslog_listen: Option<SocketAddr>,
@@ -234,6 +234,7 @@ async fn serve(args: ServeArgs) -> Result<u8> {
     // Only active mode gives it out (to APs adopted over SSH, and in configs).
     let inform_url = inform_url.filter(|_| active);
     // The APs' syslog reaches an active apctl on the official port unless told otherwise.
+    let syslog_chosen = syslog_listen.is_some();
     let syslog_listen = syslog_listen.or_else(|| active.then(|| SocketAddr::from(([0, 0, 0, 0], apcfg::Controller::default().syslog_port))));
     let inform_at = inform_url.as_deref().map(inform_address).transpose()?;
     let users = match &users_file {
@@ -273,10 +274,20 @@ async fn serve(args: ServeArgs) -> Result<u8> {
     // (active) --inform-listen that cannot be bound stops the start here. Connections
     // and datagrams wait until they are served.
     let listener = tokio::net::TcpListener::bind(listen).await.with_context(|| format!("binding {listen}"))?;
+    // A port given that cannot be had stops the start; the default only goes without:
+    // something else on the host may hold it, and syslog is not needed to run.
     let syslog_socket = match syslog_listen {
-        Some(addr) => Some((tokio::net::UdpSocket::bind(addr).await.with_context(|| format!("binding syslog {addr}"))?, addr)),
+        Some(addr) => match tokio::net::UdpSocket::bind(addr).await {
+            Ok(socket) => Some((socket, addr)),
+            Err(e) if !syslog_chosen => {
+                tracing::warn!("no AP syslog: cannot listen on {addr} ({e}); --syslog-listen picks another address");
+                None
+            }
+            Err(e) => return Err(anyhow::Error::new(e).context(format!("binding syslog {addr}"))),
+        },
         None => None,
     };
+    let syslog_listen = syslog_socket.as_ref().map(|(_, addr)| *addr);
     let inform_socket = if active { Some(tokio::net::TcpListener::bind(inform_listen).await.with_context(|| format!("binding {inform_listen}"))?) } else { None };
 
     // A restore chosen in the UI is applied now, before the databases are opened.
