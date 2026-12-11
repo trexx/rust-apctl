@@ -288,7 +288,11 @@ async fn serve(args: ServeArgs) -> Result<u8> {
         None => None,
     };
     let syslog_listen = syslog_socket.as_ref().map(|(_, addr)| *addr);
-    let inform_socket = if active { Some(tokio::net::TcpListener::bind(inform_listen).await.with_context(|| format!("binding {inform_listen}"))?) } else { None };
+    // Most often taken by the controller apctl replaces, on the same host.
+    let taken = |what: &str, addr: SocketAddr| {
+        format!("binding {what} {addr}: if another controller (the UniFi Network Application) runs here, stop it first, or start apctl with --active=false for the web UI only")
+    };
+    let inform_socket = if active { Some(tokio::net::TcpListener::bind(inform_listen).await.with_context(|| taken("inform", inform_listen))?) } else { None };
 
     // A restore chosen in the UI is applied now, before the databases are opened.
     backup::apply_pending(&backups);

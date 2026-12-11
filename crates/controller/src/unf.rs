@@ -76,6 +76,10 @@ pub fn read(mut zip: Vec<u8>) -> Result<(Value, Info)> {
     }
     let db = entries.db.context("not a backup of the UniFi Network Application: it holds no settings database (db.gz)")?;
     let (snapshot, counts) = snapshot(flate2::read::MultiGzDecoder::new(&db[..]))?;
+    // Every backup holds its controller's sites: without any, nothing was read that an
+    // import could replace apctl's settings with (an empty database, or one laid out
+    // as a later Network Application may lay it out).
+    ensure!(snapshot["sites"].as_array().is_some_and(|s| !s.is_empty()), "the backup holds no sites: it is not a settings backup that apctl can read");
     Ok((snapshot, Info { version: entries.version, counts }))
 }
 
@@ -107,6 +111,7 @@ fn entries(zip: &[u8]) -> Result<Entries> {
         let name = zip.get(at + 30..at + 30 + name_len).context("the backup's zip ends in an entry's name")?;
         let name = String::from_utf8_lossy(name).into_owned();
         let start = at + 30 + name_len + extra_len;
+        ensure!(start <= zip.len(), "the backup's zip ends in an entry's extra field");
         ensure!(flags & 1 == 0, "the backup's zip entry {name} is encrypted");
         // Only db.gz is kept; the small text entries are read too, the rest skipped.
         let keep = match name.as_str() {
@@ -588,6 +593,13 @@ mod tests {
         assert!(e(&no_db).contains("no settings database"));
         let cut = backup();
         assert!(read(cut[..cut.len() / 2 / 16 * 16].to_vec()).is_err(), "a backup cut short");
+        // A header whose extra field runs past the end.
+        let mut header = zip(&[("db.gz", b"x")])[..30 + 5].to_vec();
+        header[28..30].copy_from_slice(&1000u16.to_le_bytes());
+        assert!(e(&unf(&header)).contains("ends in an entry's extra field"), "{}", e(&unf(&header)));
+        // A settings database without the controller's sites.
+        let empty = unf(&zip(&[("db.gz", &gzip(&[])), ("format", b"bson")]));
+        assert!(e(&empty).contains("holds no sites"), "{}", e(&empty));
     }
 
     /// `n` copies of `doc` after `head`, read without holding them all.
