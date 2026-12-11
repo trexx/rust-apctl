@@ -7,12 +7,15 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+# Reading the official controller's backups (AES-128-CBC).
+aes.workspace = true
 aes-gcm.workspace = true
 anyhow.workspace = true
 apcfg.workspace = true
 argon2 = "0.6.0"
 axum = { version = "0.8.9", features = ["ws"] }
 base64 = "0.23"
+cbc.workspace = true
 clap = { workspace = true, features = ["derive", "env"] }
 flate2.workspace = true
 futures-util.workspace = true

@@ -1,6 +1,6 @@
 //! Read-only snapshot of an existing controller's MongoDB: the collections rendering
 //! reads ([`apcfg::COLLECTIONS`]), devices with their authkeys. Only `find` is ever issued.
-//! What is read and kept, without the driver, is in [`crate::snapshot`].
+//! What is read and kept, without the driver, is in [`apcfg::snapshot`].
 //!
 //! The output contains secrets (device authkeys, WLAN passphrases): it is
 //! written with mode 0600 and must never be committed.
@@ -13,7 +13,7 @@ use mongodb::bson::{Bson, Document, doc};
 use mongodb::options::{ClientOptions, FindOptions};
 use serde_json::{Value, json};
 
-use crate::snapshot::{client_fields, device_fields, keeps_client, source, trim_settings};
+use apcfg::snapshot::{SOURCE, client_fields, device_fields, source};
 
 pub async fn run(uri: &str, db: &str, out: &Path) -> Result<()> {
     let mut opts = ClientOptions::parse(uri).await.context("parsing MongoDB URI")?;
@@ -24,7 +24,7 @@ pub async fn run(uri: &str, db: &str, out: &Path) -> Result<()> {
 
     let keep = |fields: Vec<&str>| -> Document { fields.into_iter().map(|f| (f.to_string(), Bson::Int32(1))).collect() };
     let mut snapshot = serde_json::Map::new();
-    snapshot.insert("source".into(), json!("unifi-network-application"));
+    snapshot.insert("source".into(), json!(SOURCE));
     let mut read = Vec::new();
     for &c in apcfg::COLLECTIONS {
         let (filter, projection) = match c {
@@ -35,13 +35,10 @@ pub async fn run(uri: &str, db: &str, out: &Path) -> Result<()> {
             "clients" => (doc! {}, keep(client_fields())),
             _ => (doc! {}, doc! {}),
         };
-        let mut docs = find_all(&db, source(c), filter, projection).await?;
+        // The query leaves out most of what `snapshot::keep` would; it does the rest.
+        let docs = find_all(&db, source(c), filter, projection).await?;
         let found = docs.len();
-        match c {
-            "setting" => trim_settings(&mut docs),
-            "clients" => docs.retain(keeps_client),
-            _ => {}
-        }
+        let docs: Vec<Value> = docs.into_iter().filter_map(|d| apcfg::snapshot::keep(c, d)).collect();
         read.push(if docs.len() < found { format!("{} {c} ({} left out: no settings or name)", docs.len(), found - docs.len()) } else { format!("{} {c}", docs.len()) });
         snapshot.insert(c.to_string(), Value::Array(docs));
     }

@@ -1,9 +1,9 @@
 //! apctl (working title): a controller for Ubiquiti access points.
 //!
-//! It runs in one of two modes. In shadow mode it learns everything from a
-//! capture of another controller's traffic and never talks to the APs itself;
-//! in active mode (`--active`) it answers the APs' informs, pushes their
-//! config, answers STUN and adopts APs over SSH.
+//! It runs in one of two modes. In active mode (the default) it answers the APs'
+//! informs, pushes their config, answers STUN and adopts APs over SSH; in shadow
+//! mode (`--shadow`, `--shadow-cmd`) it learns everything from a capture of another
+//! controller's traffic and never talks to the APs itself.
 
 mod actions;
 mod adopt;
@@ -33,6 +33,7 @@ mod store;
 mod syslog;
 mod terminal;
 mod threats;
+mod unf;
 mod usergroups;
 mod vendor;
 mod web;
@@ -96,7 +97,9 @@ struct ServeArgs {
     /// Directory for config.db, metrics.db and logs.db.
     #[arg(long, env = "APCTL_DATA_DIR", default_value = "data")]
     pub data_dir: PathBuf,
-    /// Device keys: an `informdump import` snapshot or a MAC->key JSON map.
+    /// Device keys: an `informdump import` snapshot or a MAC->key JSON map. Shadow
+    /// mode reads informs with them; active mode takes each AP's from the imported
+    /// settings, and these only for an AP whose record has none.
     #[arg(long, env = "APCTL_KEYS")]
     pub keys: Option<String>,
     /// Shadow mode: pcap stream to read ("-" for stdin, or a file/FIFO path).
@@ -111,8 +114,9 @@ struct ServeArgs {
     /// Address for the web UI and API.
     #[arg(long, env = "APCTL_LISTEN", default_value = "127.0.0.1:8090")]
     pub listen: SocketAddr,
-    /// UDP address to receive AP syslog on (e.g. 0.0.0.0:5514). Shadow mode also
-    /// picks syslog sent to the other controller (on its port, 5514) out of the capture.
+    /// UDP address to receive AP syslog on; in active mode 0.0.0.0:5514 unless this
+    /// says otherwise. Shadow mode also picks syslog sent to the other controller (on
+    /// its port, 5514) out of the capture.
     #[arg(long, env = "APCTL_SYSLOG_LISTEN")]
     pub syslog_listen: Option<SocketAddr>,
     /// File of `username:argon2-hash` lines (see `apctl hash-password`).
@@ -123,10 +127,12 @@ struct ServeArgs {
     /// compares with the existing controller, so this should match its version.
     #[arg(long, env = "APCTL_EMULATE_VERSION", default_value = EMULATE_VERSION)]
     pub emulate_version: String,
-    /// Active mode: answer the APs' informs and push config. Off by default;
-    /// cannot be combined with shadow mode.
-    #[arg(long, env = "APCTL_ACTIVE")]
-    pub active: bool,
+    /// Active mode: answer the APs' informs and push config. The default unless a
+    /// shadow source is given; `--active=false` (`APCTL_ACTIVE=false`) starts
+    /// neither mode, only the UI over what is stored. `--active` cannot be combined
+    /// with shadow mode.
+    #[arg(long, env = "APCTL_ACTIVE", num_args = 0..=1, require_equals = true, default_missing_value = "true", value_parser = clap::builder::BoolishValueParser::new())]
+    pub active: Option<bool>,
     /// IEEE MAC prefix registry (oui.csv) for manufacturer names; optional.
     #[arg(long, env = "APCTL_OUI_FILE", default_value = "/usr/share/apctl/oui.csv")]
     pub oui_file: PathBuf,
@@ -163,8 +169,17 @@ impl ServeArgs {
     /// is given whatever its value, so `APCTL_ACTIVE=false` beside a shadow source
     /// would be refused.
     fn check(&self) -> Result<()> {
-        anyhow::ensure!(!(self.active && (self.shadow.is_some() || self.shadow_cmd.is_some())), "--active cannot be combined with shadow mode (--shadow, --shadow-cmd)");
+        anyhow::ensure!(!(self.active == Some(true) && self.shadowing()), "--active cannot be combined with shadow mode (--shadow, --shadow-cmd)");
         Ok(())
+    }
+
+    fn shadowing(&self) -> bool {
+        self.shadow.is_some() || self.shadow_cmd.is_some()
+    }
+
+    /// Whether apctl is the active controller: as `--active` says, else unless it shadows.
+    fn is_active(&self) -> bool {
+        self.active.unwrap_or(!self.shadowing())
     }
 }
 
@@ -208,8 +223,9 @@ async fn main() -> Result<()> {
 /// its engine or writer thread ([`core_stopped`]); returns the exit status.
 async fn serve(args: ServeArgs) -> Result<u8> {
     args.check()?;
+    let active = args.is_active();
     let ServeArgs {
-        data_dir, keys, shadow, shadow_cmd, inform_ports, listen, syslog_listen, users_file, emulate_version, active, inform_listen,
+        data_dir, keys, shadow, shadow_cmd, inform_ports, listen, syslog_listen, users_file, emulate_version, active: _, inform_listen,
         oui_file, backup_key, inform_url, stun_listen, trusted_proxies,
     } = args;
     // The configuration is read first: a mistake in it stops the start before
@@ -217,6 +233,8 @@ async fn serve(args: ServeArgs) -> Result<u8> {
     let proxies = Arc::new(auth::Proxies::parse(&trusted_proxies)?);
     // Only active mode gives it out (to APs adopted over SSH, and in configs).
     let inform_url = inform_url.filter(|_| active);
+    // The APs' syslog reaches an active apctl on the official port unless told otherwise.
+    let syslog_listen = syslog_listen.or_else(|| active.then(|| SocketAddr::from(([0, 0, 0, 0], apcfg::Controller::default().syslog_port))));
     let inform_at = inform_url.as_deref().map(inform_address).transpose()?;
     let users = match &users_file {
         Some(p) => auth::Users::load(p)?,
@@ -284,7 +302,7 @@ async fn serve(args: ServeArgs) -> Result<u8> {
             shadow::spawn(src, inform_ports, syslog_port, keys.clone(), in_tx.clone(), clock.clone());
         }
         None if active => {}
-        None => tracing::warn!("no shadow source configured: nothing will be ingested"),
+        None => tracing::warn!("neither active nor shadow mode (--active=false): nothing will be ingested"),
     }
 
     if let Some((socket, addr)) = syslog_socket {
@@ -304,14 +322,8 @@ async fn serve(args: ServeArgs) -> Result<u8> {
         // Without --inform-url, the name `unifi` and the inform listener's port.
         let (host, inform_port) = inform_at.clone().unwrap_or_else(|| ("unifi".into(), inform_listen.port()));
         let official = dryrun::controller(emulate_version, reporter_id(&store)?);
-        // Syslog "to this controller" goes where apctl listens; without a listener, to the official port.
-        let syslog_port = match syslog_listen {
-            Some(addr) => addr.port(),
-            None => {
-                tracing::warn!("active mode without --syslog-listen: APs sending syslog to this controller send it to port {}, where apctl does not listen", official.syslog_port);
-                official.syslog_port
-            }
-        };
+        // Syslog "to this controller" goes where apctl listens (active mode always does).
+        let syslog_port = syslog_listen.map_or(official.syslog_port, |a| a.port());
         apcfg::Controller { host, inform_port, stun_port: stun_listen.port(), syslog_port, ..official }
     } else {
         dryrun::controller(emulate_version, String::new())
@@ -419,8 +431,9 @@ fn restore(engine: &mut Engine, store: &store::Store, active: bool) -> Result<()
     let Some(e) = engine.restore(store)? else { return Ok(()) };
     if active {
         return Err(e.context(
-            "active mode does not start without its settings (it would push configs made from none): start apctl without --active, restore a backup \
-             (Settings > Backups, POST /api/backups/restore) or import the settings again, then start it in active mode",
+            "active mode does not start without its settings (it would push configs made from none): start apctl with --active=false \
+             (APCTL_ACTIVE=false), restore a backup (Settings > Backups, POST /api/backups/restore) or import the settings again, then start it in \
+             active mode",
         ));
     }
     tracing::error!("{e:#}: running without settings until a backup is restored (Settings > Backups, POST /api/backups/restore) or they are imported again");
@@ -918,14 +931,19 @@ mod tests {
             Ok(Cmd::Serve(a)) => a,
             _ => panic!("{args:?} does not parse"),
         };
-        // Active mode off (as `APCTL_ACTIVE=false` leaves it) beside a shadow source is shadow mode.
+        // A shadow source makes shadow mode, also beside `--active=false` (as `APCTL_ACTIVE=false` sets it).
         for source in [["--shadow", "-"], ["--shadow-cmd", "tcpdump"]] {
-            let args = serve(&source);
-            assert!(!args.active && args.check().is_ok(), "{source:?}");
+            for args in [serve(&source), serve(&[&["--active=false"], &source[..]].concat())] {
+                assert!(!args.is_active() && args.check().is_ok(), "{source:?}");
+            }
             let e = serve(&[&["--active"], &source[..]].concat()).check().unwrap_err();
             assert!(e.to_string().starts_with("--active cannot be combined with shadow mode"), "{source:?}: {e}");
         }
-        assert!(serve(&["--active"]).check().is_ok());
+        // Active by default; `--active` is still taken, and `--active=false` starts neither mode.
+        for (args, active) in [(&[][..], true), (&["--active"], true), (&["--active=true"], true), (&["--active=false"], false), (&["--active=no"], false)] {
+            let a = serve(args);
+            assert!(a.check().is_ok() && a.is_active() == active, "{args:?}");
+        }
     }
 
     #[tokio::test]

@@ -37,6 +37,7 @@ mod meta;
 mod mgmt;
 mod net;
 mod system;
+pub mod snapshot;
 pub mod tz;
 
 pub use json::{as_int, bool_of, flag, int_of, oid, override_of};

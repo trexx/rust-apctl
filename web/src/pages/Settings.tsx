@@ -1,4 +1,4 @@
-import { importState, keys, useCanEdit, useSettingsState } from "../api";
+import { MAX_BACKUP_IMPORT, importBackup, importState, keys, useCanEdit, useSettingsState } from "../api";
 import { Outcome, QueryState, useRunner } from "../components/common";
 import { NotificationSettings } from "../components/NotificationSettings";
 import { BackupSection } from "../components/Backups";
@@ -42,8 +42,19 @@ function ControllerSettings() {
 
   const onFile = (file: File) => {
     void run(async () => {
-      await importState(JSON.parse(await file.text()));
-      return `Imported ${file.name}.`;
+      if (file.name.toLowerCase().endsWith(".json")) {
+        await importState(JSON.parse(await file.text()));
+        return `Imported ${file.name}.`;
+      }
+      if (file.size > MAX_BACKUP_IMPORT) {
+        throw new Error(
+          `${file.name} is too large to import: download a settings-only backup instead.`,
+        );
+      }
+      const b = await importBackup(file);
+      const from = b.version ? ` (Network Application ${b.version})` : "";
+      const withKeys = b.aps_with_keys < b.aps ? `, ${b.aps_with_keys} with their keys` : "";
+      return `Imported ${file.name}${from}: ${count(b.aps, "AP")}${withKeys}, ${count(b.wlans, "SSID")} and ${count(b.clients, "named client")}.`;
     });
   };
 
@@ -70,8 +81,8 @@ function ControllerSettings() {
             </div>
           ) : (
             <p className="muted">
-              No settings imported yet. The dry run needs them to know what
-              apctl should push.
+              No settings imported yet. Until there are some, apctl pushes
+              nothing to the APs.
             </p>
           )
         }
@@ -79,20 +90,27 @@ function ControllerSettings() {
       {canEdit && (
         <div className="import">
           <p className="muted small">
-            Import a snapshot of the existing controller's settings, made with{" "}
-            <code>informdump import</code>. It replaces the current settings and
-            contains Wi-Fi passwords, so keep the file private.
+            Import the settings of the UniFi Network Application: in it,
+            download a settings-only backup (a <code>.unf</code> file), or make
+            a snapshot with <code>informdump import</code>. An import replaces
+            the current settings. The file holds the APs' keys and the Wi-Fi
+            passwords, so keep it private.
           </p>
           <FileButton
-            accept="application/json,.json"
+            accept=".unf,application/json,.json"
             disabled={busy}
             onFile={onFile}
           >
-            {busy ? "Importing…" : "Choose snapshot file…"}
+            {busy ? "Importing…" : "Choose backup or snapshot…"}
           </FileButton>
           <Outcome msg={msg} />
         </div>
       )}
     </div>
   );
+}
+
+/** "1 AP", "2 APs". */
+function count(n: number, what: string) {
+  return `${n} ${what}${n === 1 ? "" : "s"}`;
 }

@@ -38,35 +38,40 @@ These screenshots use mock data from `informdump demo`.
 
 ## Modes
 
-- **Shadow** (default): learns everything from a packet capture of an existing
-  controller's traffic and never talks to the APs. A dry run compares that controller's
-  config pushes with apctl's.
-- **Active** (`--active`): apctl is the controller. It uses 8080/tcp (inform),
-  5514/udp (syslog) and 3478/udp (STUN), and takes over the APs' keys from
-  `informdump import`. The configs it pushes name the ports it listens on, so APs
-  sending syslog "to this controller" use the `--syslog-listen` port.
+- **Active** (default): apctl is the controller. It uses 8080/tcp (inform),
+  5514/udp (syslog) and 3478/udp (STUN), and takes over the APs' keys from the
+  imported settings. The configs it pushes name the ports it listens on, so APs
+  sending syslog "to this controller" use the `--syslog-listen` port (5514 unless set).
+  Until settings are imported it pushes nothing to the APs.
   If its stored settings cannot be read, active mode refuses to start (it would push
-  configs made from none): start apctl without `--active`, restore a backup or import
-  the settings again, then start it with `--active` (a restart policy only repeats the
-  refusal).
+  configs made from none): start apctl with `--active=false` (`APCTL_ACTIVE=false`),
+  restore a backup or import the settings again, then start it without (a restart
+  policy only repeats the refusal).
+- **Shadow** (`--shadow` or `--shadow-cmd`): learns everything from a packet capture of
+  an existing controller's traffic and never talks to the APs. A dry run compares that
+  controller's config pushes with apctl's.
 
 ## Run
 
 ```sh
 printf '%s' 'a long password' | docker run --rm -i ghcr.io/trexx/rust-apctl hash-password | sed 's/^/admin:/' > users
-docker run -d --restart unless-stopped -v apctl-data:/data -v $PWD/users:/users:ro -v $PWD/import.json:/import.json:ro -e APCTL_USERS_FILE=/users \
-  -e APCTL_SYSLOG_LISTEN=0.0.0.0:5514 -p 8090:8090 -p 8080:8080 -p 5514:5514/udp -p 3478:3478/udp \
-  ghcr.io/trexx/rust-apctl serve --active --keys /import.json
+docker run -d --restart unless-stopped -v apctl-data:/data -v $PWD/users:/users:ro -e APCTL_USERS_FILE=/users \
+  -p 8090:8090 -p 8080:8080 -p 5514:5514/udp -p 3478:3478/udp ghcr.io/trexx/rust-apctl
 ```
 
-`import.json` is the snapshot `informdump import` wrote, readable only by its owner. The
-container runs as uid 65532, which must be able to read it: `sudo chown 65532 import.json`
-for Docker, `podman unshare chown 65532 import.json` for rootless Podman. Uploading the
-same file on the Settings page brings the SSIDs, the settings editor and the client
-names: an import names the clients apctl has not named after the other controller's
-names, and keeps the names set in apctl. Of the other controller's clients, an import
-keeps only those with a name, a note or a setting (speed limit, block, AP lock, fixed
-address); the rest are only the MACs it ever saw.
+The container runs as uid 65532, which must be able to read `users`: `sudo chown 65532 users`
+for Docker, `podman unshare chown 65532 users` for rootless Podman.
+
+Then open port 8090, log in, and on the Settings page import the other controller's
+settings: in the UniFi Network Application, download a settings-only backup (a `.unf`
+file) and upload it, or upload a snapshot made with `informdump import`. That brings the
+APs' keys, the SSIDs, the settings editor and the client names. An import names the
+clients apctl has not named after the other controller's names, and keeps the names set
+in apctl. Of the other controller's clients, an import keeps only those with a name, a
+note or a setting (speed limit, block, AP lock, fixed address); the rest are only the
+MACs it ever saw. Only backups in the format Network Application 10.6 writes (`bson`)
+can be read. Then stop the other controller: the APs inform to apctl once the name or
+address they inform to reaches it.
 
 apctl counts on being started again when it ends: it ends itself to apply a restore chosen
 in the UI (exit status 75), and when its engine or its database writer has stopped
@@ -76,7 +81,7 @@ does it.
 On Kubernetes (active mode), with the APs' ports on the node and the data on local storage:
 
 ```yaml
-# kubectl create secret generic apctl --from-file=import.json --from-file=users
+# kubectl create secret generic apctl --from-file=users
 apiVersion: apps/v1
 kind: StatefulSet
 metadata: { name: apctl }
@@ -90,9 +95,7 @@ spec:
       containers:
         - name: apctl
           image: ghcr.io/trexx/rust-apctl:0.22.2
-          args: [serve, --active, --keys, /secret/import.json, --users-file, /secret/users]
-          env:
-            - { name: APCTL_SYSLOG_LISTEN, value: "0.0.0.0:5514" }
+          args: [serve, --users-file, /secret/users]
           ports:
             - { name: http, containerPort: 8090 }
             - { name: inform, containerPort: 8080, hostPort: 8080 }
@@ -115,8 +118,9 @@ spec:
       spec: { accessModes: [ReadWriteOnce], resources: { requests: { storage: 2Gi } } }
 ```
 
-Expose port 8090 with a Service for the web UI. For shadow mode, drop `--active` and the
-host ports, and feed it a capture with `--shadow` or `--shadow-cmd`. The
+Expose port 8090 with a Service for the web UI. For shadow mode, drop the host ports, and
+feed it a capture with `--shadow` or `--shadow-cmd`, and the other controller's keys
+with `--keys` (an `informdump import` snapshot). The
 `ghcr.io/trexx/rust-apctl-capture` image, published with each release under the same tags
 as apctl's (or built with `podman build --target capture .`), is a tcpdump sidecar for that.
 It writes into the pipe its `FIFO` names (creating it), capturing what `FILTER` selects (all

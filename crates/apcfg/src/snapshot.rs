@@ -1,10 +1,13 @@
-//! What `informdump import` reads and keeps, apart from the MongoDB driver code: built
-//! without the `mongo` feature too, so the tests run in every check. It reads the
-//! collections rendering reads ([`apcfg::COLLECTIONS`]), of devices and clients only
+//! What an import of the official controller's settings reads and keeps, from its
+//! MongoDB (`informdump import`) or from one of its backups (apctl's Settings page):
+//! the collections rendering reads ([`crate::COLLECTIONS`]), of devices and clients only
 //! the fields below, of clients only those [`keeps_client`] keeps, and of the settings
-//! only [`apcfg::SETTING_KEYS`].
+//! only [`crate::SETTING_KEYS`]. [`keep`] applies all of it to one document.
 
 use serde_json::Value;
+
+/// What a snapshot's `source` says it was read from.
+pub const SOURCE: &str = "unifi-network-application";
 
 /// The official controller's collection each snapshot collection is read from.
 pub fn source(collection: &str) -> &str {
@@ -16,7 +19,7 @@ pub fn source(collection: &str) -> &str {
     }
 }
 
-/// Device fields kept besides the ones rendering reads ([`apcfg::DEVICE_KEYS`], the
+/// Device fields kept besides the ones rendering reads ([`crate::DEVICE_KEYS`], the
 /// model among them). The controller reads: the address (which AP an SSH host key belongs
 /// to), whether the AP pins AES-GCM, the fingerprint of its SSH host key
 /// (`SHA256:<base64>`, a public key's), which adopting it over SSH checks, `cfgversion`
@@ -27,7 +30,7 @@ pub fn source(collection: &str) -> &str {
 /// credentials, `x_fingerprint`) is left out.
 const DEVICE_FIELDS: &[&str] = &["version", "serial", "ip", "adopted", "x_aes_gcm", "x_ssh_hostkey_fingerprint", "cfgversion", "wlangroup_id_na", "wlangroup_id_ng"];
 
-/// Client fields kept besides the ones rendering reads ([`apcfg::CLIENT_KEYS`]): the
+/// Client fields kept besides the ones rendering reads ([`crate::CLIENT_KEYS`]): the
 /// names and notes people gave their devices (an import into apctl takes them as the
 /// aliases of clients not yet named there), their speed limit (user group) and their
 /// reserved address (`use_fixedip`, `fixed_ip`), which a static AP address may not take.
@@ -40,17 +43,17 @@ const USER_FIELDS: &[&str] = &["name", "note", "hostname", "usergroup_id", "use_
 /// first edits one).
 pub fn keeps_client(u: &Value) -> bool {
     let text = |k: &str| u.get(k).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty());
-    ["name", "note", "usergroup_id"].into_iter().any(text) || ["blocked", "fixed_ap_enabled", "use_fixedip"].into_iter().any(|k| apcfg::flag(u, k, false))
+    ["name", "note", "usergroup_id"].into_iter().any(text) || ["blocked", "fixed_ap_enabled", "use_fixedip"].into_iter().any(|k| crate::flag(u, k, false))
 }
 
 /// The fields of a device document an import keeps.
 pub fn device_fields() -> Vec<&'static str> {
-    [apcfg::DEVICE_KEYS, DEVICE_FIELDS].concat()
+    [crate::DEVICE_KEYS, DEVICE_FIELDS].concat()
 }
 
 /// The fields of a client (`user`) document an import keeps.
 pub fn client_fields() -> Vec<&'static str> {
-    [apcfg::CLIENT_KEYS, USER_FIELDS].concat()
+    [crate::CLIENT_KEYS, USER_FIELDS].concat()
 }
 
 /// Settings of which only these fields are kept, with `_id`, `key` and `site_id`: the
@@ -65,6 +68,35 @@ pub fn trim_settings(settings: &mut [Value]) {
             o.retain(|k, _| matches!(k.as_str(), "_id" | "key" | "site_id") || fields.contains(&k.as_str()));
         }
     }
+}
+
+/// A document of the official controller's `source(collection)` as an import keeps
+/// it, or `None` when it leaves it out: a setting only of [`crate::SETTING_KEYS`] and
+/// trimmed ([`trim_settings`]); of a device or a client only `_id` and the fields
+/// above, as a MongoDB projection of them keeps; a client only when [`keeps_client`].
+pub fn keep(collection: &str, mut doc: Value) -> Option<Value> {
+    let project = |doc: &mut Value, fields: &[&str]| {
+        if let Some(o) = doc.as_object_mut() {
+            o.retain(|k, _| k == "_id" || fields.contains(&k.as_str()));
+        }
+    };
+    match collection {
+        "setting" => {
+            if !doc["key"].as_str().is_some_and(|k| crate::SETTING_KEYS.contains(&k)) {
+                return None;
+            }
+            trim_settings(std::slice::from_mut(&mut doc));
+        }
+        "devices" => project(&mut doc, &device_fields()),
+        "clients" => {
+            project(&mut doc, &client_fields());
+            if !keeps_client(&doc) {
+                return None;
+            }
+        }
+        _ => {}
+    }
+    Some(doc)
 }
 
 #[cfg(test)]
@@ -119,8 +151,25 @@ mod tests {
     }
 
     #[test]
+    fn a_whole_document_is_kept_as_the_import_from_mongodb_keeps_it() {
+        let mgmt = json!({ "_id": "a", "key": "mgmt", "site_id": "s", "x_ssh_password": "kept" });
+        assert_eq!(keep("setting", mgmt.clone()), Some(mgmt));
+        assert_eq!(keep("setting", json!({ "_id": "b", "key": "super_smtp", "x_password": "p" })), None);
+        let adopt = keep("setting", json!({ "_id": "c", "key": "element_adopt", "site_id": "s", "enabled": true, "x_element_psk": "p" }));
+        assert_eq!(adopt, Some(json!({ "_id": "c", "key": "element_adopt", "site_id": "s", "enabled": true })));
+
+        let device = keep("devices", json!({ "_id": "d", "mac": "02:00:00:00:00:01", "x_authkey": "k", "x_ssh_password": "p", "stat": {} })).unwrap();
+        assert_eq!(device, json!({ "_id": "d", "mac": "02:00:00:00:00:01", "x_authkey": "k" }));
+
+        assert_eq!(keep("clients", json!({ "_id": "e", "mac": "02:00:00:00:00:02", "name": "TV", "first_seen": 1 })), Some(json!({ "_id": "e", "mac": "02:00:00:00:00:02", "name": "TV" })));
+        assert_eq!(keep("clients", json!({ "_id": "f", "mac": "02:00:00:00:00:03", "hostname": "phone" })), None);
+        let wlan = json!({ "_id": "g", "name": "Home", "x_passphrase": "p" });
+        assert_eq!(keep("wlanconf", wlan.clone()), Some(wlan));
+    }
+
+    #[test]
     fn each_collection_is_read_once_from_the_officials_name() {
-        let read = apcfg::COLLECTIONS;
+        let read = crate::COLLECTIONS;
         assert!(read.iter().enumerate().all(|(i, c)| !read[..i].contains(c)), "{read:?}");
         for c in ["sites", "setting", "devices", "clients"] {
             assert!(read.contains(&c), "import reads {c} by this name");
