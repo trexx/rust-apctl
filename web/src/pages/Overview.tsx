@@ -7,6 +7,7 @@ import {
   useCanEdit,
   useDevices,
   useEvents,
+  useSettingsState,
   useStatus,
 } from "../api";
 import type { DeviceSummary } from "../api";
@@ -39,6 +40,7 @@ import { TopTalkers } from "../components/insights/TopTalkers";
 import { useTimeSpan } from "../components/Chart";
 import { SpanScope } from "../components/span";
 import { ThreatBanner } from "../components/Threats";
+import { GetStarted } from "../components/GetStarted";
 import { lazyNamed } from "../lazy";
 
 /** An AP's firmware and address, as far as they are known. */
@@ -62,12 +64,15 @@ export function Overview() {
   const active = useActive();
   const cnames = useClientNames();
   const now = useNow();
+  const settings = useSettingsState();
+  const noSettings = settings.data !== undefined && !settings.data.summary;
 
   if (!devices.data) return <QueryNote q={devices} />;
   const list = devices.data;
 
   return (
     <div className="page">
+      {canEdit && noSettings && <GetStarted />}
       <div className="stats">
         <Stat
           label="Access points"

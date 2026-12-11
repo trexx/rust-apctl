@@ -383,11 +383,17 @@ pub fn new_device(state: &Value, payload: &Value, mac: &Mac) -> Value {
         "radio_table": radio_table(state, payload),
     });
     fill_from_inform(&mut d, payload);
-    // The management network and WLAN groups of the site's other APs.
+    // The management network and WLAN groups of the site's other APs; the first AP's
+    // network is the site's LAN, as the official gives it.
     for k in ["mgmt_network_id", "wlangroup_id_ng", "wlangroup_id_na"] {
         if !other[k].is_null() {
             d[k] = other[k].clone();
         }
+    }
+    if d["mgmt_network_id"].is_null()
+        && let Some(lan) = crate::settings::hidden_doc_id(state, "networkconf", "LAN")
+    {
+        d["mgmt_network_id"] = json!(lan);
     }
     d
 }

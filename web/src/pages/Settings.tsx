@@ -1,8 +1,9 @@
-import { MAX_BACKUP_IMPORT, importBackup, importState, keys, useCanEdit, useSettingsState } from "../api";
-import { Outcome, QueryState, useRunner } from "../components/common";
+import { useCanEdit, useSettingsState } from "../api";
+import { QueryState } from "../components/common";
+import { Accounts } from "../components/Accounts";
+import { ImportSettings, NewSite } from "../components/GetStarted";
 import { NotificationSettings } from "../components/NotificationSettings";
 import { BackupSection } from "../components/Backups";
-import { FileButton } from "../components/FileButton";
 import { SiteSettingsPanel } from "../components/settings/site/SiteEditor";
 import { ago, clock, useNow } from "../format";
 
@@ -23,6 +24,11 @@ export function Settings() {
         <BackupSection />
       </section>
 
+      <section id="accounts">
+        <h2>Accounts</h2>
+        <Accounts />
+      </section>
+
       <h2>Site settings</h2>
       <SiteSettingsPanel />
 
@@ -38,31 +44,7 @@ function ControllerSettings() {
   const state = useSettingsState();
   const canEdit = useCanEdit();
   const now = useNow();
-  const { busy, msg, run } = useRunner([keys.settingsState()], 500);
-
-  const onFile = (file: File) => {
-    void run(async () => {
-      const name = file.name.toLowerCase();
-      if (name.endsWith(".json")) {
-        await importState(JSON.parse(await file.text()));
-        return `Imported ${file.name}.`;
-      }
-      if (!name.endsWith(".unf")) {
-        throw new Error(
-          `${file.name} is neither a backup (.unf) nor a snapshot (.json).`,
-        );
-      }
-      if (file.size > MAX_BACKUP_IMPORT) {
-        throw new Error(
-          `${file.name} is too large to import: download a settings-only backup instead.`,
-        );
-      }
-      const b = await importBackup(file);
-      const from = b.version ? ` (Network Application ${b.version})` : "";
-      const withKeys = b.aps_with_keys < b.aps ? `, ${b.aps_with_keys} with their keys` : "";
-      return `Imported ${file.name}${from}: ${count(b.aps, "AP")}${withKeys}, ${count(b.wlans, "SSID")} and ${count(b.clients, "named client")}.`;
-    });
-  };
+  const none = state.data !== undefined && !state.data.summary;
 
   return (
     <div className="panel">
@@ -93,30 +75,8 @@ function ControllerSettings() {
           )
         }
       </QueryState>
-      {canEdit && (
-        <div className="import">
-          <p className="muted small">
-            Import the settings of the UniFi Network Application: in it,
-            download a settings-only backup (a <code>.unf</code> file), or make
-            a snapshot with <code>informdump import</code>. An import replaces
-            the current settings. The file holds the APs' keys and the Wi-Fi
-            passwords, so keep it private.
-          </p>
-          <FileButton
-            accept=".unf,.json"
-            disabled={busy}
-            onFile={onFile}
-          >
-            {busy ? "Importing…" : "Choose backup or snapshot…"}
-          </FileButton>
-          <Outcome msg={msg} />
-        </div>
-      )}
+      {canEdit && <ImportSettings />}
+      {canEdit && none && <NewSite />}
     </div>
   );
-}
-
-/** "1 AP", "2 APs". */
-function count(n: number, what: string) {
-  return `${n} ${what}${n === 1 ? "" : "s"}`;
 }

@@ -459,6 +459,8 @@ export const keys = {
   logs: family<[filter: LogFilter]>("logs"),
   alerts: family("alerts"),
   settingsState: family("settings-state"),
+  newSiteChoices: family("new-site-choices"),
+  accounts: family("accounts"),
   dryrun: family("dryrun"),
   threats: family("threats"),
   siteActivity: family<[span: TimeSpan, band: string]>("site-activity"),
@@ -490,6 +492,8 @@ export interface Me {
   user: string | null;
   /** Changes are refused: no users are configured. */
   read_only: boolean;
+  /** Nobody is signed in and there is no account yet: the first is made with the setup code. */
+  setup?: boolean;
 }
 
 /** What /api/me says while nobody is signed in (it answers 401). */
@@ -501,7 +505,10 @@ export const useMe = () =>
     queryKey: keys.me(),
     queryFn: async ({ signal }): Promise<Me> => {
       const res = await fetch("/api/me", { signal });
-      if (res.status === 401) return SIGNED_OUT;
+      if (res.status === 401) {
+        const body = (await res.json().catch(() => ({}))) as Partial<Me>;
+        return { ...SIGNED_OUT, setup: body.setup === true };
+      }
       return (await check(res, true)).json() as Promise<Me>;
     },
     staleTime: 60_000,
@@ -509,6 +516,23 @@ export const useMe = () =>
 
 /** Whether this user may change things: false until /api/me has answered. */
 export const useCanEdit = () => useMe().data?.read_only === false;
+
+/** Makes the first account with the setup code from apctl's log, and signs in. */
+export const setupAccount = (code: string, username: string, password: string) =>
+  send<{ user: string }>("POST", "/api/setup", { code, username, password }, { handles401: true });
+
+/** The accounts; `managed` when the UI keeps them (else they come from `file`, or there is no login). */
+export interface Accounts {
+  managed: boolean;
+  file: string | null;
+  users: string[];
+}
+
+export const useAccounts = () => useQuery({ queryKey: keys.accounts(), queryFn: getting<Accounts>("/api/accounts") });
+export const addAccount = (username: string, password: string) => send<{ ok: boolean }>("POST", "/api/accounts", { username, password });
+export const setAccountPassword = (username: string, password: string) =>
+  send<{ ok: boolean }>("PUT", `/api/accounts/${encodeURIComponent(username)}/password`, { password });
+export const deleteAccount = (username: string) => send<{ ok: boolean }>("DELETE", `/api/accounts/${encodeURIComponent(username)}`, {});
 
 export const login = (username: string, password: string) => send<{ user: string }>("POST", "/api/login", { username, password }, { handles401: true });
 export const logout = () => send<{ ok: boolean }>("POST", "/api/logout", {});
@@ -537,6 +561,18 @@ export interface BackupImport {
   wlans: number;
   clients: number;
 }
+
+/** What a new site may be set to. */
+export interface NewSiteChoices {
+  countries: { code: number; name: string }[];
+  timezones: string[];
+}
+
+export const useNewSiteChoices = (enabled = true) =>
+  useQuery({ queryKey: keys.newSiteChoices(), queryFn: getting<NewSiteChoices>("/api/settings/state/new"), enabled, staleTime: Infinity });
+
+/** Starts a new site: only when there are no settings yet. */
+export const createSite = (country: number, timezone: string) => send<{ ok: boolean }>("POST", "/api/settings/state/new", { country, timezone });
 
 /** The most a backup upload may be (the server's limit). */
 export const MAX_BACKUP_IMPORT = 64 << 20;

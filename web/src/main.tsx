@@ -29,6 +29,7 @@ import {
   SIGNED_OUT,
   keys,
   login,
+  setupAccount,
   logout,
   useLiveUpdates,
   useMe,
@@ -155,6 +156,88 @@ function Login() {
   );
 }
 
+/** The first account, made with the setup code apctl prints in its log. */
+function Setup() {
+  const qc = useQueryClient();
+  const [code, setCode] = useState("");
+  const [username, setUsername] = useState("admin");
+  const [password, setPassword] = useState("");
+  const [again, setAgain] = useState("");
+  const { busy, msg, run } = useRunner();
+  const mismatch = again !== "" && again !== password;
+  return (
+    <div className="login">
+      <form
+        className="panel login-box"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void run(async () => {
+            await setupAccount(code, username, password);
+            await qc.invalidateQueries();
+          });
+        }}
+      >
+        <div className="brand">apctl</div>
+        <p className="muted small">
+          Welcome. Make the first account: the setup code is in apctl's log
+          (for example <code>docker logs apctl</code>), printed at each start
+          until an account exists.
+        </p>
+        <label>
+          Setup code
+          <input
+            className="search"
+            autoFocus
+            autoComplete="one-time-code"
+            spellCheck={false}
+            placeholder="XXXX-XXXX-XXXX-XXXX"
+            value={code}
+            onChange={(e) => setCode(e.target.value)}
+          />
+        </label>
+        <label>
+          Username
+          <input
+            className="search"
+            autoComplete="username"
+            value={username}
+            onChange={(e) => setUsername(e.target.value)}
+          />
+        </label>
+        <label>
+          Password (8 characters or more)
+          <input
+            className="search"
+            type="password"
+            autoComplete="new-password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+          />
+        </label>
+        <label>
+          Password again
+          <input
+            className="search"
+            type="password"
+            autoComplete="new-password"
+            value={again}
+            onChange={(e) => setAgain(e.target.value)}
+          />
+        </label>
+        {mismatch && <div className="error small">The passwords differ.</div>}
+        <Outcome msg={msg} />
+        <button
+          className="btn primary"
+          type="submit"
+          disabled={busy || !code || !username || password.length < 8 || again !== password}
+        >
+          {busy ? "Creating…" : "Create account"}
+        </button>
+      </form>
+    </div>
+  );
+}
+
 /** Shows the login page when a session is required and missing. */
 function Gate() {
   const qc = useQueryClient();
@@ -167,6 +250,7 @@ function Gate() {
       window.removeEventListener("apctl:unauthorized", onUnauthorized);
   }, [qc]);
   if (me.isLoading) return null;
+  if (me.data?.setup) return <Setup />;
   if (me.data && me.data.auth && !me.data.user) return <Login />;
   return (
     <Shell

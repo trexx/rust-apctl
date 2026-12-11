@@ -114,7 +114,9 @@ pub fn router(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route("/api/login", axum::routing::post(crate::auth::login))
         .route("/api/logout", axum::routing::post(crate::auth::logout))
-        .route("/api/me", get(crate::auth::me));
+        .route("/api/me", get(crate::auth::me))
+        // The first account, with the setup code: before anyone can log in.
+        .route("/api/setup", axum::routing::post(crate::auth::setup));
     // Routes that hand out secrets: withheld in read-only mode.
     let secret = axum::middleware::from_fn_with_state(state.clone(), crate::auth::withhold_in_read_only);
     let protected = Router::new()
@@ -140,7 +142,11 @@ pub fn router(state: AppState) -> Router {
             "/api/settings/state",
             get(state_summary).post(import_state).layer(axum::extract::DefaultBodyLimit::max(8 << 20)),
         )
+        .route("/api/settings/state/new", get(crate::newsite::choices).post(crate::newsite::create))
         .route("/api/settings/state/backup", axum::routing::post(import_backup).layer(axum::extract::DefaultBodyLimit::max(crate::unf::MAX_FILE)))
+        .route("/api/accounts", get(crate::auth::accounts).post(crate::auth::add_account))
+        .route("/api/accounts/{name}", axum::routing::delete(crate::auth::delete_account))
+        .route("/api/accounts/{name}/password", axum::routing::put(crate::auth::set_password))
         .route("/api/settings/site", get(crate::site::get_site).put(crate::site::put_site))
         .route("/api/settings/wlans", get(crate::settings::wlans).post(crate::settings::post_wlan))
         .route("/api/settings/wlans/{id}", axum::routing::put(crate::settings::put_wlan).delete(crate::settings::delete_wlan_route))
@@ -2203,6 +2209,105 @@ pub(crate) mod tests {
         // A logout ends the valid session among them.
         assert_eq!(send(Request::post("/api/logout").header("x-requested-with", "apctl")).await.unwrap().status(), StatusCode::OK);
         assert_eq!(send(Request::get("/api/status")).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn the_first_account_needs_the_setup_code_and_the_others_are_kept_in_the_ui() {
+        use crate::auth::{Auth, Users};
+        let (mut state, _engine, dir) = state();
+        state.get_mut().auth = Arc::new(Auth::new(Users::managed(&dir).unwrap(), &state.store, state.writer.clone(), Default::default()).unwrap());
+        let code = state.auth.setup_code().expect("no accounts: a setup code");
+        assert!(code.len() == 19 && code.split('-').all(|g| g.len() == 4 && g.bytes().all(|b| b.is_ascii_digit() || b.is_ascii_uppercase())), "{code}");
+        let app = router(state.clone());
+        let call = |method: &str, path: &str, cookie: Option<&str>, body: Option<Value>| {
+            let mut req = Request::builder().method(method).uri(path).header("x-requested-with", "apctl").extension(axum::extract::ConnectInfo(std::net::SocketAddr::from(([192, 0, 2, 7], 40000))));
+            if let Some(c) = cookie {
+                req = req.header(header::COOKIE, c);
+            }
+            if body.is_some() {
+                req = req.header(header::CONTENT_TYPE, "application/json");
+            }
+            let req = req.body(body.map_or(Body::empty(), |b| Body::from(b.to_string()))).unwrap();
+            let app = app.clone();
+            async move {
+                let res = app.oneshot(req).await.unwrap();
+                let status = res.status();
+                let cookie = res.headers().get(header::SET_COOKIE).map(|v| v.to_str().unwrap().split(';').next().unwrap().to_string());
+                let body = axum::body::to_bytes(res.into_body(), 1 << 16).await.unwrap();
+                (status, serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null), cookie)
+            }
+        };
+        let setup = |code: &str, user: &str, password: &str| call("POST", "/api/setup", None, Some(json!({ "code": code, "username": user, "password": password })));
+
+        // Nothing is open before the first account; the page is told to offer it.
+        assert_eq!(call("GET", "/api/status", None, None).await.0, StatusCode::UNAUTHORIZED);
+        let (status, me, _) = call("GET", "/api/me", None, None).await;
+        assert_eq!((status, &me["setup"]), (StatusCode::UNAUTHORIZED, &json!(true)));
+        assert_eq!(setup("2222-2222-2222-2222", "admin", "correct horse").await.0, StatusCode::UNAUTHORIZED, "a wrong code");
+        assert_eq!(setup(&code, "admin", "short").await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(setup(&code, "ad:min", "correct horse").await.0, StatusCode::BAD_REQUEST);
+        // The code as typed: any case, without its dashes.
+        let (status, body, cookie) = setup(&code.replace('-', "").to_lowercase(), "admin", "correct horse").await;
+        assert_eq!((status, &body["user"]), (StatusCode::OK, &json!("admin")), "{body}");
+        let admin = cookie.expect("logged in");
+        let file = dir.join(crate::auth::ACCOUNTS_FILE);
+        assert!(std::fs::read_to_string(&file).unwrap().lines().any(|l| l.starts_with("admin:$argon2id$")));
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(setup(&code, "other", "correct horse").await.0, StatusCode::CONFLICT, "once only");
+        assert_eq!(call("GET", "/api/me", None, None).await.1["setup"], false);
+        assert_eq!(call("GET", "/api/status", Some(&admin), None).await.0, StatusCode::OK);
+
+        // More accounts, made and changed in the UI.
+        let (status, list, _) = call("GET", "/api/accounts", Some(&admin), None).await;
+        assert_eq!((status, list), (StatusCode::OK, json!({ "managed": true, "file": null, "users": ["admin"] })));
+        let add = |user: &str, password: &str| call("POST", "/api/accounts", Some(&admin), Some(json!({ "username": user, "password": password })));
+        assert_eq!(add("guest", "short").await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(add("guest", "guest password").await.0, StatusCode::OK);
+        assert_eq!(add("guest", "guest password").await.0, StatusCode::CONFLICT);
+        let (status, _, guest) = call("POST", "/api/login", None, Some(json!({ "username": "guest", "password": "guest password" }))).await;
+        assert_eq!(status, StatusCode::OK);
+        let guest = guest.unwrap();
+        // A new password ends that account's sessions, but not the one that changed its own.
+        let new_password = |user: &str| call("PUT", &format!("/api/accounts/{user}/password"), Some(&admin), Some(json!({ "password": "a new password" })));
+        assert_eq!(new_password("guest").await.0, StatusCode::OK);
+        assert_eq!(call("GET", "/api/status", Some(&guest), None).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(new_password("admin").await.0, StatusCode::OK);
+        assert_eq!(call("GET", "/api/status", Some(&admin), None).await.0, StatusCode::OK);
+        assert_eq!(new_password("nobody").await.0, StatusCode::NOT_FOUND);
+        assert_eq!(call("DELETE", "/api/accounts/guest", Some(&admin), None).await.0, StatusCode::OK);
+        assert_eq!(call("DELETE", "/api/accounts/admin", Some(&admin), None).await.0, StatusCode::CONFLICT, "never the last");
+        assert_eq!(call("GET", "/api/accounts", Some(&admin), None).await.1["users"], json!(["admin"]));
+
+        // The next start reads them, keeps the session made under the current password, and has no setup code.
+        flushed(&state.writer);
+        let users = Users::managed(&dir).unwrap();
+        assert!(users.verify("admin", "a new password") && !users.verify("guest", "a new password"));
+        let next = Auth::new(users, &state.store, state.writer.clone(), Default::default()).unwrap();
+        assert!(next.setup_code().is_none());
+        assert_eq!(next.session_of(admin.split_once('=').unwrap().1).map(|s| s.user), Some("admin".into()));
+    }
+
+    #[tokio::test]
+    async fn accounts_from_a_users_file_or_none_cannot_change_in_the_ui() {
+        let (filed, _engine, cookie, _dir) = logged_in();
+        let app = router(filed);
+        let send = |req: axum::http::request::Builder, body: Value| {
+            let req = req.header(header::COOKIE, &cookie).header("x-requested-with", "apctl").header(header::CONTENT_TYPE, "application/json").body(Body::from(body.to_string())).unwrap();
+            app.clone().oneshot(req)
+        };
+        let list = send(Request::get("/api/accounts"), Value::Null).await.unwrap();
+        let list: Value = serde_json::from_slice(&axum::body::to_bytes(list.into_body(), 1 << 16).await.unwrap()).unwrap();
+        assert_eq!((&list["managed"], &list["users"]), (&json!(false), &json!(["admin"])));
+        assert!(list["file"].as_str().is_some_and(|f| f.ends_with("users")));
+        assert_eq!(send(Request::post("/api/accounts"), json!({ "username": "b", "password": "long enough" })).await.unwrap().status(), StatusCode::CONFLICT);
+        assert_eq!(send(Request::put("/api/accounts/admin/password"), json!({ "password": "long enough" })).await.unwrap().status(), StatusCode::CONFLICT);
+
+        // Without login (`--no-login`, the test state's): read-only, no setup.
+        let (open, _engine, _dir) = state();
+        assert!(open.auth.setup_code().is_none() && !open.auth.enabled());
+        let req = Request::post("/api/accounts").header("x-requested-with", "apctl").header(header::CONTENT_TYPE, "application/json").body(Body::from("{}")).unwrap();
+        assert_eq!(router(open).oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

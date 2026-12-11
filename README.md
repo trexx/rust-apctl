@@ -54,16 +54,16 @@ These screenshots use mock data from `informdump demo`.
 ## Run
 
 ```sh
-printf '%s' 'a long password' | docker run --rm -i ghcr.io/trexx/rust-apctl hash-password | sed 's/^/admin:/' > users
-docker run -d --restart unless-stopped -v apctl-data:/data -v $PWD/users:/users:ro -e APCTL_USERS_FILE=/users \
+docker run -d --name apctl --restart unless-stopped -v apctl-data:/data \
   -p 8090:8090 -p 8080:8080 -p 5514:5514/udp -p 3478:3478/udp ghcr.io/trexx/rust-apctl
+docker logs apctl   # shows the setup code
 ```
 
-The container runs as uid 65532, which must be able to read `users`: `sudo chown 65532 users`
-for Docker, `podman unshare chown 65532 users` for rootless Podman.
+Open port 8090 and make the first account with the setup code from the log (printed at
+each start until an account exists). More accounts are added on the Settings page.
 
-Then open port 8090, log in, and on the Settings page import the other controller's
-settings: in the UniFi Network Application, download a settings-only backup (a `.unf`
+Then, on the Overview, import the other controller's settings or start a new site. To
+import: in the UniFi Network Application, download a settings-only backup (a `.unf`
 file) and upload it, or upload a snapshot made with `informdump import` (a `.json` file). That brings the
 APs' keys, the SSIDs, the settings editor and the client names. An import names the
 clients apctl has not named after the other controller's names, and keeps the names set
@@ -71,7 +71,9 @@ in apctl. Of the other controller's clients, an import keeps only those with a n
 note or a setting (speed limit, block, AP lock, fixed address); the rest are only the
 MACs it ever saw. Only backups in the format Network Application 10.6 writes (`bson`)
 can be read. Then stop the other controller: the APs inform to apctl once the name or
-address they inform to reaches it.
+address they inform to reaches it. A new site starts with no SSID: add them on the
+Config page, then adopt the APs on the Overview (they appear there once they inform to
+apctl, or adopt one by its address over SSH).
 
 apctl counts on being started again when it ends: it ends itself to apply a restore chosen
 in the UI (exit status 75), and when its engine or its database writer has stopped
@@ -81,7 +83,6 @@ does it.
 On Kubernetes (active mode), with the APs' ports on the node and the data on local storage:
 
 ```yaml
-# kubectl create secret generic apctl --from-file=users
 apiVersion: apps/v1
 kind: StatefulSet
 metadata: { name: apctl }
@@ -95,7 +96,6 @@ spec:
       containers:
         - name: apctl
           image: ghcr.io/trexx/rust-apctl:0.22.2
-          args: [serve, --users-file, /secret/users]
           ports:
             - { name: http, containerPort: 8090 }
             - { name: inform, containerPort: 8080, hostPort: 8080 }
@@ -110,9 +110,6 @@ spec:
           startupProbe: { tcpSocket: { port: http }, periodSeconds: 5, failureThreshold: 60 }
           volumeMounts:
             - { name: data, mountPath: /data }
-            - { name: secret, mountPath: /secret, readOnly: true }
-      volumes:
-        - { name: secret, secret: { secretName: apctl } }
   volumeClaimTemplates:
     - metadata: { name: data }
       spec: { accessModes: [ReadWriteOnce], resources: { requests: { storage: 2Gi } } }
@@ -137,9 +134,13 @@ daylight-saving changes. A step of that clock is taken as time passing (ahead, t
 heard from since look silent until their next inform; back, nothing times out for the length
 of the step). The sidecar above runs on apctl's node, on its clock.
 
-Without `--users-file` (`APCTL_USERS_FILE`), apctl is read-only and needs no login: anyone
-who can reach port 8090 sees everything except the Wi-Fi passphrases, the SNMP community
-and backup downloads, and can neither change anything nor open an AP terminal.
+apctl keeps its accounts in its data directory (the file `accounts`), changed on the
+Settings page; they never travel in backups, so a restore keeps them. Instead,
+`--users-file` (`APCTL_USERS_FILE`) reads them from a file of `username:hash` lines kept
+by hand (`apctl hash-password` makes a line's hash, e.g. for a Kubernetes secret), and
+`--no-login` (`APCTL_NO_LOGIN`) runs without accounts: anyone who can reach port 8090
+sees everything except the Wi-Fi passphrases, the SNMP community and backup downloads,
+and can neither change anything nor open an AP terminal.
 
 Behind a reverse proxy or ingress, list its addresses with `--trusted-proxies`
 (`APCTL_TRUSTED_PROXIES`, IPs or CIDR ranges). Only then is its `X-Forwarded-For` header

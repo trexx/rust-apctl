@@ -287,7 +287,7 @@ fn site_region(state: &mut Value, p: &Value) -> Result<(), String> {
 
 /// The APs' SSH password: kept for apctl's own SSH (adoption) and as the
 /// crypt(3) hashes the AP config carries.
-fn set_ssh_password(doc: &mut Value, pw: &str) -> Result<(), String> {
+pub(crate) fn set_ssh_password(doc: &mut Value, pw: &str) -> Result<(), String> {
     // The official rule is 12 or more with upper and lower case, a digit and a
     // symbol; a long password (20 or more, e.g. a generated one) is accepted too.
     let classes = [|c: char| c.is_ascii_uppercase(), |c: char| c.is_ascii_lowercase(), |c: char| c.is_ascii_digit(), |c: char| c.is_ascii_punctuation() || c == ' '];
@@ -363,10 +363,16 @@ pub struct SiteView {
 /// community, which works as a password.
 pub async fn get_site(State(s): State<AppState>) -> Result<Json<SiteView>, ApiError> {
     let state = crate::api::current_state(&s)?;
-    // The choices never change: built once, and serialised from there.
+    let (countries, timezones) = region_choices();
+    Ok(Json(SiteView { settings: site_view(&state, s.auth.enabled()), countries, timezones, syslog_port: s.syslog_listen }))
+}
+
+/// The countries (`{code, name}`) and time zones a site may have. They never change:
+/// built once, and serialised from there.
+pub(crate) fn region_choices() -> (&'static Value, &'static Value) {
     static COUNTRY_LIST: LazyLock<Value> = LazyLock::new(|| COUNTRIES.iter().map(|c| json!({ "code": c.code, "name": c.name })).collect());
     static TIMEZONES: LazyLock<Value> = LazyLock::new(|| apcfg::tz::names().collect());
-    Ok(Json(SiteView { settings: site_view(&state, s.auth.enabled()), countries: &COUNTRY_LIST, timezones: &TIMEZONES, syslog_port: s.syslog_listen }))
+    (&COUNTRY_LIST, &TIMEZONES)
 }
 
 fn site_view(state: &Value, secrets: bool) -> Value {

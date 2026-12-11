@@ -123,7 +123,8 @@ fn unifi(c: &mut Cfg, ctx: &Ctx) {
 
 fn system(c: &mut Cfg, ctx: &Ctx) {
     c.header("system");
-    let analytics = flag(ctx.super_mgmt, "enable_analytics", true);
+    // Off unless the settings say on: the official reads a missing setting as off too.
+    let analytics = flag(ctx.super_mgmt, "enable_analytics", false);
     c.set("system.analytics.status", on_off(analytics));
     let zone = str_of(ctx.setting("locale"), "timezone").unwrap_or("UTC");
     if let Some(posix) = tz::posix(zone) {

@@ -22,6 +22,7 @@ mod firmware;
 mod insights;
 mod logevents;
 mod model;
+mod newsite;
 mod ratelimit;
 mod series;
 mod settings;
@@ -119,10 +120,15 @@ struct ServeArgs {
     /// its port, 5514) out of the capture.
     #[arg(long, env = "APCTL_SYSLOG_LISTEN")]
     pub syslog_listen: Option<SocketAddr>,
-    /// File of `username:argon2-hash` lines (see `apctl hash-password`).
-    /// Without it apctl is read-only and needs no login.
-    #[arg(long, env = "APCTL_USERS_FILE")]
+    /// File of `username:argon2-hash` lines (see `apctl hash-password`), kept by
+    /// hand. Without it apctl keeps its own accounts, made in the web UI: the first
+    /// with the setup code it prints at the start.
+    #[arg(long, env = "APCTL_USERS_FILE", conflicts_with = "no_login")]
     pub users_file: Option<PathBuf>,
+    /// No accounts and no login: anyone who reaches the web UI sees everything but
+    /// the secrets (Wi-Fi passphrases, backups, terminals), and can change nothing.
+    #[arg(long, env = "APCTL_NO_LOGIN")]
+    pub no_login: bool,
     /// Controller version to emulate in rendered configs (`unifi.version`). The dry run
     /// compares with the existing controller, so this should match its version.
     #[arg(long, env = "APCTL_EMULATE_VERSION", default_value = EMULATE_VERSION)]
@@ -225,7 +231,7 @@ async fn serve(args: ServeArgs) -> Result<u8> {
     args.check()?;
     let active = args.is_active();
     let ServeArgs {
-        data_dir, keys, shadow, shadow_cmd, inform_ports, listen, syslog_listen, users_file, emulate_version, active: _, inform_listen,
+        data_dir, keys, shadow, shadow_cmd, inform_ports, listen, syslog_listen, users_file, no_login, emulate_version, active: _, inform_listen,
         oui_file, backup_key, inform_url, stun_listen, trusted_proxies,
     } = args;
     // The configuration is read first: a mistake in it stops the start before
@@ -238,8 +244,13 @@ async fn serve(args: ServeArgs) -> Result<u8> {
     let syslog_listen = syslog_listen.or_else(|| active.then(|| SocketAddr::from(([0, 0, 0, 0], apcfg::Controller::default().syslog_port))));
     let inform_at = inform_url.as_deref().map(inform_address).transpose()?;
     let users = match &users_file {
-        Some(p) => auth::Users::load(p)?,
-        None => auth::Users::default(),
+        Some(p) => {
+            let users = auth::Users::load(p)?;
+            anyhow::ensure!(!users.is_empty(), "{}: no users (add one with apctl hash-password, or start without --users-file to make accounts in the web UI)", p.display());
+            users
+        }
+        None if no_login => auth::Users::default(),
+        None => auth::Users::managed(&data_dir)?,
     };
     let backups = backup::Backups::new(data_dir.clone(), backup_key.as_deref().map(backup::load_key).transpose()?);
     let vendors = match vendor::Vendors::load(&oui_file) {
@@ -261,10 +272,11 @@ async fn serve(args: ServeArgs) -> Result<u8> {
     }
     tracing::info!("loaded {} device keys and {} syslog keys", keys.len(), keys.syslog_len());
     let keys = Arc::new(keys);
-    if users.is_empty() {
-        tracing::warn!("no users configured: the API is read-only and needs no login");
-    } else {
-        tracing::info!("login enabled for {} user(s)", users.len());
+    match users.source() {
+        auth::Source::NoLogin => tracing::warn!("--no-login: the API is read-only and needs no login"),
+        auth::Source::File(p) => tracing::info!("login enabled for {} user(s) from {}", users.len(), p.display()),
+        auth::Source::Managed(_) if users.is_empty() => {}
+        auth::Source::Managed(_) => tracing::info!("login enabled for {} account(s)", users.len()),
     }
     if backups.key.is_none() {
         tracing::warn!("no --backup-key: backups are written unencrypted");
@@ -391,6 +403,9 @@ async fn serve(args: ServeArgs) -> Result<u8> {
     }
 
     let auth = Arc::new(auth::Auth::new(users, &store, writer.clone(), proxies)?);
+    if let Some(code) = auth.setup_code() {
+        tracing::warn!("no accounts yet: open the web UI and make the first one with the setup code {code}");
+    }
     let threat_state: Arc<threats::ThreatState> = Default::default();
     threats::watch(store.clone(), threat_state.clone(), live.clone(), in_tx.clone(), writer.clone());
     alerts::spawn(store.clone(), writer.clone(), live.clone(), live_tx.clone(), alert_events, alert_clock, restored_contacts);
