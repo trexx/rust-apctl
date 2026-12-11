@@ -117,7 +117,12 @@ pub async fn create(State(s): State<AppState>, Json(b): Json<NewSite>) -> Result
         return Err(ApiError::conflict("apctl has settings already: a new site is only for a start without any"));
     }
     let state = state(&b.country, &b.timezone).map_err(ApiError::bad)?;
-    s.send(crate::engine::Input::SetState { ts: clock::now_ts(), state }).await?;
+    // Checked again where the settings are stored: an import, or another new site,
+    // may have come in since.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    if !s.ask(crate::engine::Input::StartSite { ts: clock::now_ts(), state, done: tx }, rx).await? {
+        return Err(ApiError::conflict("apctl has settings already: a new site is only for a start without any"));
+    }
     tracing::info!("started a new site");
     Ok(Json(json!({ "ok": true })))
 }

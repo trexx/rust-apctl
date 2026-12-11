@@ -48,6 +48,9 @@ pub enum Input {
     Inform { ts: Ts, payload: Value },
     /// Replace the imported controller settings (an `informdump import` snapshot).
     SetState { ts: Ts, state: Value },
+    /// Store a new site's settings, only if there are none yet (an import or another
+    /// new site may have come first); `done` gets whether they were stored.
+    StartSite { ts: Ts, state: Value, done: tokio::sync::oneshot::Sender<bool> },
     /// Active mode: the section numbering a render allocated for an AP.
     SetConfigMeta { mac: Mac, meta: Value },
     /// Active mode: apctl itself sent this reply to an AP (a `setparam`, or a
@@ -99,7 +102,7 @@ impl Input {
         match self {
             Input::Inform { ts, .. } | Input::Reply { ts, .. } | Input::Tick(ts) => Some((ts, TimeOn::Engine)),
             Input::Datagram { ts, captured, .. } => Some((ts, if *captured { TimeOn::Engine } else { TimeOn::Wall })),
-            Input::SetState { ts, .. } | Input::Replied { ts, .. } | Input::SetAliases { ts, .. } | Input::ThreatFound { ts, .. } | Input::Forget { ts, .. }
+            Input::SetState { ts, .. } | Input::StartSite { ts, .. } | Input::Replied { ts, .. } | Input::SetAliases { ts, .. } | Input::ThreatFound { ts, .. } | Input::Forget { ts, .. }
             | Input::EditState { ts, .. } => Some((ts, TimeOn::Wall)),
             Input::Note(e) => Some((&mut e.ts, TimeOn::Wall)),
             Input::SetConfigMeta { .. } | Input::DecodeError | Input::Firmware { .. } | Input::Wake => None,
@@ -791,6 +794,14 @@ impl Engine {
             Input::Forget { ts, mac } => self.forget(ts, mac),
             Input::EditState { ts, edit, done } => {
                 let _ = done.send(self.edit_state(ts, edit));
+            }
+            Input::StartSite { ts, state, done } => {
+                // The engine is the only writer of the settings: none now means none until stored.
+                let empty = self.live.read().unwrap().state.is_none();
+                if empty {
+                    self.set_state(ts, state);
+                }
+                let _ = done.send(empty);
             }
             Input::Firmware { op, done } => {
                 let changed = op.apply(&mut self.live.write().unwrap().firmware);
@@ -4779,6 +4790,25 @@ mod tests {
         import(&mut h, 3, "Work laptop");
         assert_eq!(names(&h), expected);
         assert_eq!(stored(&h, EventKind::ClientRenamed).len(), 5, "one rename in apctl, four by the first import");
+    }
+
+    #[test]
+    fn a_new_site_is_stored_only_while_there_are_no_settings() {
+        let start = |h: &mut Harness, name: &str| {
+            let (tx, mut rx) = tokio::sync::oneshot::channel();
+            h.engine.handle(Input::StartSite { ts: 5, state: json!({ "sites": [{ "name": name }], "clients": [] }), done: tx });
+            rx.try_recv().unwrap()
+        };
+        let site = |h: &Harness| h.live.read().unwrap().state.as_ref().unwrap()["sites"][0]["name"].clone();
+        let mut h = harness();
+        assert!(start(&mut h, "new"));
+        assert_eq!(site(&h), "new");
+        assert!(!start(&mut h, "second"), "a second new site does not replace the first");
+        // An import that got in first is kept.
+        let mut h = harness();
+        h.engine.handle(Input::SetState { ts: 1, state: json!({ "sites": [{ "name": "imported" }], "clients": [] }) });
+        assert!(!start(&mut h, "new"));
+        assert_eq!(site(&h), "imported");
     }
 
     #[test]
