@@ -110,7 +110,7 @@ enum Cmd {
     },
     /// Write a made-up site's capture (three APs, their clients, syslog) as pcap to
     /// stdout, for demos and screenshots: apctl's `--shadow-cmd "informdump demo
-    /// --live"`, as the README's Demo section runs it.
+    /// --live"`, as the demo in docs/development.md runs it.
     Demo {
         /// Hours of history before now (at most a year).
         #[arg(long, default_value = "24", value_parser = history_hours)]
