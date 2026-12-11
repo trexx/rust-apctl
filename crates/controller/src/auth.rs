@@ -848,7 +848,8 @@ pub async fn setup(
     Ok(([(header::SET_COOKIE, cookie(&auth, &headers, Some(peer.ip()), &token, SESSION_SECS))], Json(json!({ "user": body.username }))).into_response())
 }
 
-/// The accounts, and whether the UI may change them.
+/// The accounts (apctl keeps one; a users file may hold several), and whether the UI
+/// may change the password.
 pub async fn accounts(State(s): State<AppState>) -> Json<serde_json::Value> {
     let users = s.auth.users.read().unwrap();
     let file = match &users.source {
@@ -859,72 +860,63 @@ pub async fn accounts(State(s): State<AppState>) -> Json<serde_json::Value> {
 }
 
 #[derive(Deserialize)]
-pub struct AccountBody {
-    username: String,
+pub struct PasswordBody {
+    current: String,
     password: String,
 }
 
-/// Adds an account.
-pub async fn add_account(State(s): State<AppState>, Json(body): Json<AccountBody>) -> Result<Json<serde_json::Value>, ApiError> {
-    check_username(&body.username)?;
-    check_password(&body.password)?;
+/// Changes the signed-in account's password, given its current one: a session alone (a
+/// cookie left signed in, or taken) cannot lock the owner out. The current password is
+/// checked, and throttled, as a login's is. The account's other sessions end; this one stays.
+pub async fn set_password(
+    State(s): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    session: Option<axum::Extension<SessionId>>,
+    Json(body): Json<PasswordBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let auth = s.auth.clone();
+    let Some(axum::Extension(session)) = session else { return Err(ApiError::unauthorized("log in to change your password")) };
     {
-        let users = s.auth.users.read().unwrap();
+        let users = auth.users.read().unwrap();
         if !matches!(users.source, Source::Managed(_)) {
             return Err(ApiError::conflict(not_managed(&users.source)));
         }
     }
-    let hash = hash_in_slot(body.password).await?;
-    let _changing = s.auth.changing.lock().await;
-    if s.auth.users.read().unwrap().hashes.contains_key(&body.username) {
-        return Err(ApiError::conflict(format!("there is an account {:?} already", body.username)));
-    }
-    s.auth.store(&body.username, Some(hash))?;
-    tracing::info!("account {} added", body.username);
-    Ok(Json(json!({ "ok": true })))
-}
-
-#[derive(Deserialize)]
-pub struct PasswordBody {
-    password: String,
-}
-
-/// Gives an account a new password. Its other sessions end; the one that changed
-/// its own password stays.
-pub async fn set_password(
-    State(s): State<AppState>,
-    session: Option<axum::Extension<SessionId>>,
-    axum::extract::Path(name): axum::extract::Path<String>,
-    Json(body): Json<PasswordBody>,
-) -> Result<Json<serde_json::Value>, ApiError> {
     check_password(&body.password)?;
-    let hash = hash_in_slot(body.password).await?;
-    let _changing = s.auth.changing.lock().await;
-    if !s.auth.users.read().unwrap().hashes.contains_key(&name) {
-        return Err(ApiError::not_found(format!("no account {name:?}")));
+    let ip = auth.proxies.client_ip(&headers, peer.ip());
+    if !auth.attempt(ip) {
+        return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "too many failed attempts, try again in a few minutes".into()));
     }
-    s.auth.store(&name, Some(hash))?;
-    let keep = session.as_ref().filter(|e| e.user == name).map(|e| e.hash.as_str());
-    s.auth.end_sessions(&name, keep);
-    tracing::info!("account {name} has a new password");
-    Ok(Json(json!({ "ok": true })))
-}
-
-/// Removes an account, and ends its sessions; never the last one.
-pub async fn delete_account(State(s): State<AppState>, axum::extract::Path(name): axum::extract::Path<String>) -> Result<Json<serde_json::Value>, ApiError> {
-    let _changing = s.auth.changing.lock().await;
-    {
-        let users = s.auth.users.read().unwrap();
-        if !users.hashes.contains_key(&name) {
-            return Err(ApiError::not_found(format!("no account {name:?}")));
-        }
-        if users.len() == 1 {
-            return Err(ApiError::conflict("the last account cannot be removed"));
-        }
+    let (verifier, user) = (auth.clone(), session.user.clone());
+    // As a login's check: on copies, with the hash checked against.
+    let check = move || {
+        let ((hash, known), cred) = {
+            let users = verifier.users.read().unwrap();
+            (users.check_against(&user), users.cred(&user))
+        };
+        (known && password_matches(&hash, &body.current), cred, body.password)
+    };
+    let Some(checked) = in_slot(&ARGON2, Duration::from_secs(5), check).await else {
+        auth.refund(ip);
+        return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, "too busy, try again shortly".into()));
+    };
+    let (ok, cred, password) = checked?;
+    let user = session.user;
+    if !ok {
+        // Not a 401: the session is fine, and the page keeps it.
+        tracing::warn!("wrong current password for {user} from {ip}");
+        return Err(ApiError::forbidden("wrong current password"));
     }
-    s.auth.store(&name, None)?;
-    s.auth.end_sessions(&name, None);
-    tracing::info!("account {name} removed");
+    auth.refund(ip);
+    let hash = hash_in_slot(password).await?;
+    let _changing = auth.changing.lock().await;
+    if auth.users.read().unwrap().cred(&user) != cred {
+        return Err(ApiError::conflict("the password changed meanwhile: try again"));
+    }
+    auth.store(&user, Some(hash))?;
+    auth.end_sessions(&user, Some(&session.hash));
+    tracing::info!("{user} changed their password from {ip}");
     Ok(Json(json!({ "ok": true })))
 }
 

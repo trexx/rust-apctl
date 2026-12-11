@@ -1,6 +1,6 @@
 import { useCanEdit, useSettingsState, useStatus } from "../api";
 import { QueryState } from "../components/common";
-import { Accounts } from "../components/Accounts";
+import { Account } from "../components/Account";
 import { ImportSettings, NewSite } from "../components/GetStarted";
 import { NotificationSettings } from "../components/NotificationSettings";
 import { BackupSection } from "../components/Backups";
@@ -24,9 +24,9 @@ export function Settings() {
         <BackupSection />
       </section>
 
-      <section id="accounts">
-        <h2>Accounts</h2>
-        <Accounts />
+      <section id="account">
+        <h2>Account</h2>
+        <Account />
       </section>
 
       <h2>Site settings</h2>

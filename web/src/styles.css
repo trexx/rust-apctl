@@ -768,18 +768,6 @@ input.search {
 .get-started h2 {
   margin-top: 0;
 }
-.accounts td {
-  vertical-align: middle;
-}
-.accounts .actions-cell {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: 8px;
-}
-.add-account {
-  margin-top: 12px;
-}
 .dr-field {
   font-size: 13px;
   margin-top: 6px;

@@ -521,7 +521,7 @@ export const useCanEdit = () => useMe().data?.read_only === false;
 export const setupAccount = (code: string, username: string, password: string) =>
   send<{ user: string }>("POST", "/api/setup", { code, username, password }, { handles401: true });
 
-/** The accounts; `managed` when the UI keeps them (else they come from `file`, or there is no login). */
+/** The accounts; `managed` when apctl keeps its one account (else they come from `file`, or there is no login). */
 export interface Accounts {
   managed: boolean;
   file: string | null;
@@ -529,10 +529,8 @@ export interface Accounts {
 }
 
 export const useAccounts = () => useQuery({ queryKey: keys.accounts(), queryFn: getting<Accounts>("/api/accounts") });
-export const addAccount = (username: string, password: string) => send<{ ok: boolean }>("POST", "/api/accounts", { username, password });
-export const setAccountPassword = (username: string, password: string) =>
-  send<{ ok: boolean }>("PUT", `/api/accounts/${encodeURIComponent(username)}/password`, { password });
-export const deleteAccount = (username: string) => send<{ ok: boolean }>("DELETE", `/api/accounts/${encodeURIComponent(username)}`, {});
+/** Changes the signed-in account's password, given its current one. */
+export const changePassword = (current: string, password: string) => send<{ ok: boolean }>("PUT", "/api/account/password", { current, password });
 
 export const login = (username: string, password: string) => send<{ user: string }>("POST", "/api/login", { username, password }, { handles401: true });
 export const logout = () => send<{ ok: boolean }>("POST", "/api/logout", {});

@@ -144,9 +144,8 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/settings/state/new", get(crate::newsite::choices).post(crate::newsite::create))
         .route("/api/settings/state/backup", axum::routing::post(import_backup).layer(axum::extract::DefaultBodyLimit::max(crate::unf::MAX_FILE)))
-        .route("/api/accounts", get(crate::auth::accounts).post(crate::auth::add_account))
-        .route("/api/accounts/{name}", axum::routing::delete(crate::auth::delete_account))
-        .route("/api/accounts/{name}/password", axum::routing::put(crate::auth::set_password))
+        .route("/api/accounts", get(crate::auth::accounts))
+        .route("/api/account/password", axum::routing::put(crate::auth::set_password))
         .route("/api/settings/site", get(crate::site::get_site).put(crate::site::put_site))
         .route("/api/settings/wlans", get(crate::settings::wlans).post(crate::settings::post_wlan))
         .route("/api/settings/wlans/{id}", axum::routing::put(crate::settings::put_wlan).delete(crate::settings::delete_wlan_route))
@@ -2222,7 +2221,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn the_first_account_needs_the_setup_code_and_the_others_are_kept_in_the_ui() {
+    async fn the_first_account_needs_the_setup_code_and_its_password_changes_given_the_current_one() {
         use crate::auth::{Auth, Users};
         let (mut state, _engine, dir) = state();
         state.get_mut().auth = Arc::new(Auth::new(Users::managed(&dir).unwrap(), &state.store, state.writer.clone(), Default::default()).unwrap());
@@ -2269,37 +2268,43 @@ pub(crate) mod tests {
         assert_eq!(call("GET", "/api/me", None, None).await.1["setup"], false);
         assert_eq!(call("GET", "/api/status", Some(&admin), None).await.0, StatusCode::OK);
 
-        // More accounts, made and changed in the UI.
+        // The one account; its password changed in the UI, given the current one.
         let (status, list, _) = call("GET", "/api/accounts", Some(&admin), None).await;
         assert_eq!((status, list), (StatusCode::OK, json!({ "managed": true, "file": null, "users": ["admin"] })));
-        let add = |user: &str, password: &str| call("POST", "/api/accounts", Some(&admin), Some(json!({ "username": user, "password": password })));
-        assert_eq!(add("guest", "short").await.0, StatusCode::BAD_REQUEST);
-        assert_eq!(add("#ops", "guest password").await.0, StatusCode::BAD_REQUEST);
+        let login = || call("POST", "/api/login", None, Some(json!({ "username": "admin", "password": "correct horse" })));
+        let (status, _, other) = login().await;
+        assert_eq!(status, StatusCode::OK);
+        let other = other.unwrap();
+        let change = |current: &str, password: &str| call("PUT", "/api/account/password", Some(&admin), Some(json!({ "current": current, "password": password })));
+        assert_eq!(change("correct horse", "short").await.0, StatusCode::BAD_REQUEST);
+        let (status, body, _) = change("wrong horse", "a new password").await;
+        assert_eq!((status, &body["error"]), (StatusCode::FORBIDDEN, &json!("wrong current password")), "not a 401: the session stays");
+        let missing = call("PUT", "/api/account/password", Some(&admin), Some(json!({ "password": "a new password" }))).await.0;
+        assert!(missing.is_client_error() && missing != StatusCode::UNAUTHORIZED, "{missing}");
+        assert_eq!(call("GET", "/api/status", Some(&other), None).await.0, StatusCode::OK, "nothing changed");
         // A temporary file left over, readable by all: the accounts written through it are not.
         let tmp = file.with_extension("tmp");
         std::fs::write(&tmp, "").unwrap();
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(add("guest", "guest password").await.0, StatusCode::OK);
+        // The new password ends the account's other sessions, but not the one that changed it.
+        assert_eq!(change("correct horse", "a new password").await.0, StatusCode::OK);
         assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
-        assert_eq!(add("guest", "guest password").await.0, StatusCode::CONFLICT);
-        let (status, _, guest) = call("POST", "/api/login", None, Some(json!({ "username": "guest", "password": "guest password" }))).await;
-        assert_eq!(status, StatusCode::OK);
-        let guest = guest.unwrap();
-        // A new password ends that account's sessions, but not the one that changed its own.
-        let new_password = |user: &str| call("PUT", &format!("/api/accounts/{user}/password"), Some(&admin), Some(json!({ "password": "a new password" })));
-        assert_eq!(new_password("guest").await.0, StatusCode::OK);
-        assert_eq!(call("GET", "/api/status", Some(&guest), None).await.0, StatusCode::UNAUTHORIZED);
-        assert_eq!(new_password("admin").await.0, StatusCode::OK);
+        assert_eq!(call("GET", "/api/status", Some(&other), None).await.0, StatusCode::UNAUTHORIZED);
         assert_eq!(call("GET", "/api/status", Some(&admin), None).await.0, StatusCode::OK);
-        assert_eq!(new_password("nobody").await.0, StatusCode::NOT_FOUND);
-        assert_eq!(call("DELETE", "/api/accounts/guest", Some(&admin), None).await.0, StatusCode::OK);
-        assert_eq!(call("DELETE", "/api/accounts/admin", Some(&admin), None).await.0, StatusCode::CONFLICT, "never the last");
-        assert_eq!(call("GET", "/api/accounts", Some(&admin), None).await.1["users"], json!(["admin"]));
+        assert_eq!(login().await.0, StatusCode::UNAUTHORIZED, "the old password is gone");
+        // Wrong current passwords count as failed logins: after the wrong setup code, the wrong
+        // current password and the old password's login, two more make five, and the address waits.
+        for _ in 0..2 {
+            assert_eq!(change("correct horse", "another password").await.0, StatusCode::FORBIDDEN);
+        }
+        assert_eq!(change("a new password", "another password").await.0, StatusCode::TOO_MANY_REQUESTS);
+        // No more accounts are made in the UI.
+        assert_eq!(call("POST", "/api/accounts", Some(&admin), Some(json!({ "username": "guest", "password": "guest password" }))).await.0, StatusCode::METHOD_NOT_ALLOWED);
 
         // The next start reads them, keeps the session made under the current password, and has no setup code.
         flushed(&state.writer);
         let users = Users::managed(&dir).unwrap();
-        assert!(users.verify("admin", "a new password") && !users.verify("guest", "a new password"));
+        assert!(users.verify("admin", "a new password") && users.names() == ["admin"]);
         let next = Auth::new(users, &state.store, state.writer.clone(), Default::default()).unwrap();
         assert!(next.setup_code().is_none());
         assert_eq!(next.session_of(admin.split_once('=').unwrap().1).map(|s| s.user), Some("admin".into()));
@@ -2317,13 +2322,13 @@ pub(crate) mod tests {
         let list: Value = serde_json::from_slice(&axum::body::to_bytes(list.into_body(), 1 << 16).await.unwrap()).unwrap();
         assert_eq!((&list["managed"], &list["users"]), (&json!(false), &json!(["admin"])));
         assert!(list["file"].as_str().is_some_and(|f| f.ends_with("users")));
-        assert_eq!(send(Request::post("/api/accounts"), json!({ "username": "b", "password": "long enough" })).await.unwrap().status(), StatusCode::CONFLICT);
-        assert_eq!(send(Request::put("/api/accounts/admin/password"), json!({ "password": "long enough" })).await.unwrap().status(), StatusCode::CONFLICT);
+        let req = Request::put("/api/account/password").extension(axum::extract::ConnectInfo(std::net::SocketAddr::from(([192, 0, 2, 7], 40000))));
+        assert_eq!(send(req, json!({ "current": "x", "password": "long enough" })).await.unwrap().status(), StatusCode::CONFLICT);
 
         // Without login (`--no-login`, the test state's): read-only, no setup.
         let (open, _engine, _dir) = state();
         assert!(open.auth.setup_code().is_none() && !open.auth.enabled());
-        let req = Request::post("/api/accounts").header("x-requested-with", "apctl").header(header::CONTENT_TYPE, "application/json").body(Body::from("{}")).unwrap();
+        let req = Request::put("/api/account/password").header("x-requested-with", "apctl").header(header::CONTENT_TYPE, "application/json").body(Body::from("{}")).unwrap();
         assert_eq!(router(open).oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN);
     }
 
