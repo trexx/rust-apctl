@@ -574,12 +574,14 @@ checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 name = "controller"
 version = "0.22.2"
 dependencies = [
+ "aes",
  "aes-gcm",
  "anyhow",
  "apcfg",
  "argon2",
  "axum",
  "base64 0.23.1",
+ "cbc",
  "clap",
  "flate2",
  "futures-util",

@@ -140,6 +140,7 @@ pub fn router(state: AppState) -> Router {
             "/api/settings/state",
             get(state_summary).post(import_state).layer(axum::extract::DefaultBodyLimit::max(8 << 20)),
         )
+        .route("/api/settings/state/backup", axum::routing::post(import_backup).layer(axum::extract::DefaultBodyLimit::max(crate::unf::MAX_FILE)))
         .route("/api/settings/site", get(crate::site::get_site).put(crate::site::put_site))
         .route("/api/settings/wlans", get(crate::settings::wlans).post(crate::settings::post_wlan))
         .route("/api/settings/wlans/{id}", axum::routing::put(crate::settings::put_wlan).delete(crate::settings::delete_wlan_route))
@@ -772,6 +773,21 @@ async fn import_state(State(s): State<AppState>, Json(state): Json<Value>) -> Ap
     crate::dryrun::validate_state(&state).map_err(|e| ApiError::bad(format!("{e:#}")))?;
     s.send(crate::engine::Input::SetState { ts: clock::now_ts(), state }).await?;
     Ok(Json(json!({ "ok": true })))
+}
+
+/// Replaces the imported controller settings with those of a backup of the official
+/// controller (a `.unf` file, [`crate::unf`]); answers with what it held.
+async fn import_backup(State(s): State<AppState>, body: axum::body::Bytes) -> ApiResult {
+    let (state, info) = tokio::task::spawn_blocking(move || crate::unf::read(body.into())).await?.map_err(|e| ApiError::bad(format!("{e:#}")))?;
+    crate::dryrun::validate_state(&state).map_err(|e| ApiError::bad(format!("{e:#}")))?;
+    // Counted as the settings summary counts them (`dryrun::summarize_state`): the site's.
+    let docs = |k: &'static str| crate::settings::docs(&state, k);
+    let aps = docs("devices").filter(|d| d["type"] == "uap");
+    let (aps, with_keys) = aps.fold((0, 0), |(n, k), d| (n + 1, k + usize::from(d["x_authkey"].as_str().is_some_and(|k| inform::parse_key::<16>(k).is_ok()))));
+    let (wlans, clients) = (crate::settings::listed_wlans(&state).count(), docs("clients").count());
+    let summary = json!({ "ok": true, "version": info.version, "aps": aps, "aps_with_keys": with_keys, "wlans": wlans, "clients": clients });
+    s.send(crate::engine::Input::SetState { ts: clock::now_ts(), state }).await?;
+    Ok(Json(summary))
 }
 
 /// Dry-run status: for each AP, what apctl would push now compared with the last

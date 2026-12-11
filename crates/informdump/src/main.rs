@@ -12,8 +12,6 @@ mod import;
 mod report;
 mod sanitize;
 mod simulate;
-#[cfg(any(feature = "mongo", test))]
-mod snapshot;
 
 use std::io::Write;
 use std::ops::ControlFlow;
@@ -62,7 +60,8 @@ enum Cmd {
         mongo: String,
         #[arg(long, default_value = "ace")]
         db: String,
-        /// Output file. Contains secrets, so keep it outside the repository.
+        /// Output file, named `.json` for the web UI to take it. Contains secrets, so keep
+        /// it outside the repository.
         #[arg(long)]
         out: PathBuf,
     },

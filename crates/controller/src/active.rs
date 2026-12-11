@@ -1,6 +1,6 @@
 //! Active mode: apctl answers the APs' informs itself.
 //!
-//! Off unless `--active` is given. For each inform:
+//! On unless apctl shadows another controller (or `--active=false`). For each inform:
 //!
 //! 1. The packet is decrypted with the AP's own key, then the factory key
 //!    (a few at a time, fewer with the factory key, which anyone can use; an

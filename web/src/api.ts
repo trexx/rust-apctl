@@ -528,6 +528,29 @@ export function useImported(enabled = true) {
 
 export const importState = (snapshot: unknown) => send<{ ok: boolean }>("POST", "/api/settings/state", snapshot);
 
+/** What a backup of the other controller held, as imported. */
+export interface BackupImport {
+  /** The version of the controller that wrote it, when it says. */
+  version: string | null;
+  aps: number;
+  aps_with_keys: number;
+  wlans: number;
+  clients: number;
+}
+
+/** The most a backup upload may be (the server's limit). */
+export const MAX_BACKUP_IMPORT = 64 << 20;
+
+/** Imports the settings in a backup of the other controller (a `.unf` file). */
+export async function importBackup(file: File): Promise<BackupImport> {
+  const res = await fetch("/api/settings/state/backup", {
+    method: "POST",
+    headers: { "Content-Type": "application/octet-stream", "X-Requested-With": "apctl" },
+    body: file,
+  });
+  return (await check(res)).json();
+}
+
 export interface FieldComparison {
   expected_lines: number;
   actual_lines: number;

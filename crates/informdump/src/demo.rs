@@ -909,14 +909,14 @@ mod tests {
             let key = setting["key"].as_str().unwrap();
             assert!(apcfg::SETTING_KEYS.contains(&key), "setting {key} is not one apctl reads");
         }
-        let (devices, clients) = (crate::snapshot::device_fields(), crate::snapshot::client_fields());
+        let (devices, clients) = (apcfg::snapshot::device_fields(), apcfg::snapshot::client_fields());
         for (collection, fields) in [("devices", devices), ("clients", clients)] {
             for doc in s[collection].as_array().unwrap() {
                 let kept = |k: &&String| k.as_str() == "_id" || fields.contains(&k.as_str());
                 assert!(doc.as_object().unwrap().keys().all(|k| kept(&k)), "{collection}: {:?}", doc.as_object().unwrap().keys().filter(|k| !kept(k)).collect::<Vec<_>>());
             }
         }
-        assert!(s["clients"].as_array().unwrap().iter().all(crate::snapshot::keeps_client), "a client an import would leave out");
+        assert!(s["clients"].as_array().unwrap().iter().all(apcfg::snapshot::keeps_client), "a client an import would leave out");
         let controller = apcfg::Controller::default();
         // The APs' capabilities.
         let inform: Value = serde_json::from_str(TEMPLATE_INFORM).unwrap();
