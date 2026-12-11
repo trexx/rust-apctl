@@ -36,7 +36,7 @@ checks=(
 
 node_image=docker.io/library/node:26-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe64079911ede70f426a8346818
 # web/e2e's @playwright/test is this release: the browsers it drives come with the image.
-playwright_image=mcr.microsoft.com/playwright:v1.65.2-noble@sha256:d25b33f3d4d72b7cdc149823ebe8ced8df5d9cd2ceb543cfc92e1bfac071d2e5
+playwright_image=mcr.microsoft.com/playwright:v1.66.0-noble@sha256:34fd38488e4367bb217f88795119f8f07eb2822ee8684d7f24d3430945319bbe
 
 # Sets $engine and $as_caller: the container engine, and what makes the container run
 # as the caller where the engine would not (rootful Docker).
