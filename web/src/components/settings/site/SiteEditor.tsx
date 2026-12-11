@@ -7,6 +7,7 @@ import { useSettingsForm } from "../form";
 import type { Fields } from "../form";
 import { EditorShell } from "../Review";
 import {
+  analyticsForm,
   mgmtForm,
   ntpForm,
   snmpForm,
@@ -16,6 +17,7 @@ import {
   topForm,
 } from "./form";
 import {
+  Analytics,
   ApDefaults,
   CountryTimezone,
   Logging,
@@ -27,6 +29,7 @@ import {
 function SiteEditor({ d, onClose }: { d: SiteSettings; onClose: () => void }) {
   const top = useSettingsForm(() => topForm(d));
   const mgmt = useSettingsForm(() => mgmtForm(d));
+  const analytics = useSettingsForm(() => analyticsForm(d));
   const syslog = useSettingsForm(() => syslogForm(d));
   const snmp = useSettingsForm(() => snmpForm(d));
   const ntp = useSettingsForm(() => ntpForm(d));
@@ -36,6 +39,8 @@ function SiteEditor({ d, onClose }: { d: SiteSettings; onClose: () => void }) {
   const m: Fields = mgmt.changes();
   if (password) m.x_ssh_password = password;
   if (Object.keys(m).length) patch.mgmt = m;
+  const a: Fields = analytics.changes();
+  if (Object.keys(a).length) patch.super_mgmt = a;
   // A value goes only while its field shows.
   const r: Fields = syslog.changes();
   for (const k of syslogHidden(syslog.form, syslog.original)) delete r[k];
@@ -55,6 +60,7 @@ function SiteEditor({ d, onClose }: { d: SiteSettings; onClose: () => void }) {
     <EditorShell target={{ kind: "site" }} patch={patch} onClose={onClose}>
       <CountryTimezone top={top} d={d} />
       <ApDefaults mgmt={mgmt} />
+      <Analytics analytics={analytics} />
       <Ssh mgmt={mgmt} d={d} password={{ value: password, set: setPassword }} />
       <Logging syslog={syslog} d={d} />
       <Snmp

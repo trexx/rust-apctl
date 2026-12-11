@@ -459,6 +459,8 @@ export const keys = {
   logs: family<[filter: LogFilter]>("logs"),
   alerts: family("alerts"),
   settingsState: family("settings-state"),
+  newSiteChoices: family("new-site-choices"),
+  accounts: family("accounts"),
   dryrun: family("dryrun"),
   threats: family("threats"),
   siteActivity: family<[span: TimeSpan, band: string]>("site-activity"),
@@ -490,6 +492,8 @@ export interface Me {
   user: string | null;
   /** Changes are refused: no users are configured. */
   read_only: boolean;
+  /** Nobody is signed in and there is no account yet: the first is made with the setup code. */
+  setup?: boolean;
 }
 
 /** What /api/me says while nobody is signed in (it answers 401). */
@@ -501,7 +505,10 @@ export const useMe = () =>
     queryKey: keys.me(),
     queryFn: async ({ signal }): Promise<Me> => {
       const res = await fetch("/api/me", { signal });
-      if (res.status === 401) return SIGNED_OUT;
+      if (res.status === 401) {
+        const body = (await res.json().catch(() => ({}))) as Partial<Me>;
+        return { ...SIGNED_OUT, setup: body.setup === true };
+      }
       return (await check(res, true)).json() as Promise<Me>;
     },
     staleTime: 60_000,
@@ -509,6 +516,21 @@ export const useMe = () =>
 
 /** Whether this user may change things: false until /api/me has answered. */
 export const useCanEdit = () => useMe().data?.read_only === false;
+
+/** Makes the account with the setup code from apctl's log, and signs in. */
+export const setupAccount = (code: string, username: string, password: string) =>
+  send<{ user: string }>("POST", "/api/setup", { code, username, password }, { handles401: true });
+
+/** The account; `managed` when apctl keeps it (else it comes from `file`, or there is no login). */
+export interface Accounts {
+  managed: boolean;
+  file: string | null;
+  user: string | null;
+}
+
+export const useAccounts = () => useQuery({ queryKey: keys.accounts(), queryFn: getting<Accounts>("/api/accounts") });
+/** Changes the signed-in account's password, given its current one. */
+export const changePassword = (current: string, password: string) => send<{ ok: boolean }>("PUT", "/api/account/password", { current, password });
 
 export const login = (username: string, password: string) => send<{ user: string }>("POST", "/api/login", { username, password }, { handles401: true });
 export const logout = () => send<{ ok: boolean }>("POST", "/api/logout", {});
@@ -537,6 +559,20 @@ export interface BackupImport {
   wlans: number;
   clients: number;
 }
+
+/** What a new site may be set to. */
+export interface NewSiteChoices {
+  countries: { code: number; name: string }[];
+  timezones: string[];
+}
+
+export const useNewSiteChoices = (enabled = true) =>
+  useQuery({ queryKey: keys.newSiteChoices(), queryFn: getting<NewSiteChoices>("/api/settings/state/new"), enabled, staleTime: Infinity });
+
+/** Starts a new site: only when there are no settings yet. */
+/** Starts a new site; `startOver` replaces stored settings that are unreadable (and only those). */
+export const createSite = (country: number, timezone: string, startOver = false) =>
+  send<{ ok: boolean }>("POST", "/api/settings/state/new", { country, timezone, start_over: startOver });
 
 /** The most a backup upload may be (the server's limit). */
 export const MAX_BACKUP_IMPORT = 64 << 20;
@@ -1996,6 +2032,8 @@ export interface SiteSettings {
     x_ssh_auth_password_enabled: boolean;
     x_ssh_keys: SshKey[] | null;
   };
+  /** Controller-wide: whether the APs send Ubiquiti reports of reboots, faults and crashes (off when unset). */
+  super_mgmt: { enable_analytics: boolean };
   /** `debug` and `netconsole_enabled` as the APs are given them, as `mgmt`'s flags. */
   rsyslogd: {
     mode: "off" | "controller" | "server";

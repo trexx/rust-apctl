@@ -31,6 +31,12 @@ export const mgmtForm = ({ mgmt }: SiteSettings): MgmtForm => ({
   x_ssh_keys: (mgmt.x_ssh_keys ?? []).map(keyLine),
 });
 
+export type AnalyticsForm = { enable_analytics: boolean };
+
+export const analyticsForm = ({ super_mgmt }: SiteSettings): AnalyticsForm => ({
+  enable_analytics: super_mgmt.enable_analytics,
+});
+
 export type SyslogForm = {
   mode: SiteSettings["rsyslogd"]["mode"];
   ip: string;

@@ -751,6 +751,23 @@ input.search {
 .import code {
   font-size: 12px;
 }
+.new-site,
+.inline-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.inline-form input.search {
+  min-width: 0;
+  width: 200px;
+}
+.get-started {
+  margin-bottom: 16px;
+}
+.get-started h2 {
+  margin-top: 0;
+}
 .dr-field {
   font-size: 13px;
   margin-top: 6px;

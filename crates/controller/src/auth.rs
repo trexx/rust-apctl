@@ -1,5 +1,9 @@
-//! Built-in login: users from a file of `username:argon2-hash` lines, and
-//! cookie sessions.
+//! Built-in login: one account, kept as a `username:argon2-hash` line, and cookie
+//! sessions. The line comes from one of three places ([`Source`]): apctl's own
+//! accounts file in the data directory, which the UI keeps (the account is made
+//! with a one-time setup code printed at the start); a users file kept by hand
+//! (`--users-file`), which the UI cannot change; or none (`--no-login`), and then
+//! the API is read-only for anyone.
 //!
 //! Session tokens are 256 random bits. Only their SHA-256 is kept (in memory
 //! and in `config.db`), so a copy of the database cannot be used to log in.
@@ -10,8 +14,8 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -48,24 +52,66 @@ pub fn hash_password(password: &str) -> Result<String> {
     Ok(Argon2::default().hash_password(password.as_bytes()).map_err(|e| anyhow::anyhow!("{e}"))?.to_string())
 }
 
+/// Where the account comes from, and so whether the UI may change it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Source {
+    /// None (`--no-login`): nobody logs in, and the API is read-only.
+    #[default]
+    NoLogin,
+    /// A users file kept by hand (`--users-file`): the UI cannot change it.
+    File(PathBuf),
+    /// apctl's own accounts file, in the data directory, kept by the UI.
+    Managed(PathBuf),
+}
+
+/// The name of apctl's own accounts file, in the data directory.
+pub const ACCOUNTS_FILE: &str = "accounts";
+
+/// The account that logs in: apctl has one, from its own accounts file or a users file.
 #[derive(Default)]
 pub struct Users {
-    hashes: HashMap<String, String>,
-    /// What an unknown username is checked against: the first user's hash, so
-    /// it costs the same as a known one whatever parameters the file uses.
-    dummy: String,
+    /// Its name and Argon2 hash; None before it is made (or without login).
+    account: Option<(String, String)>,
+    source: Source,
 }
 
 impl Users {
-    /// Reads `username:hash` lines; blank lines and `#` comments are ignored.
-    /// A line that is not `username:hash` stops the start. Lines that could
-    /// never log in (no username, a name listed again, a hash other than
-    /// Argon2) are skipped with a warning, as `--keys` does with its entries;
-    /// a file left without users then is an error, not read-only mode.
+    /// apctl's own account, from its file in `data_dir` (none yet without one).
+    pub fn managed(data_dir: &Path) -> Result<Users> {
+        let path = data_dir.join(ACCOUNTS_FILE);
+        let mut users = if path.exists() { Users::load(&path)? } else { Users::default() };
+        users.source = Source::Managed(path);
+        Ok(users)
+    }
+
+    pub fn source(&self) -> &Source {
+        &self.source
+    }
+
+    /// The account's username.
+    pub fn name(&self) -> Option<&str> {
+        self.account.as_ref().map(|(name, _)| name.as_str())
+    }
+
+    /// The accounts file's text.
+    fn text(&self) -> String {
+        let mut text = String::from("# apctl's account, kept by its web UI (Settings > Account): username:argon2-hash\n");
+        if let Some((name, hash)) = &self.account {
+            text.push_str(&format!("{name}:{hash}\n"));
+        }
+        text
+    }
+
+    /// Reads the account: the first `username:hash` line that can log in (blank lines
+    /// and `#` comments aside). A line that is not `username:hash` stops the start.
+    /// Lines that could never log in (no username, a hash other than Argon2) are skipped
+    /// with a warning, as `--keys` does with its entries, and any account after the
+    /// first is ignored, with one warning; a file left without an account then
+    /// is an error, not read-only mode.
     pub fn load(path: &Path) -> Result<Users> {
         let text = std::fs::read_to_string(path).with_context(|| format!("reading users from {}", path.display()))?;
-        let mut users = Users::default();
-        let mut skipped = 0;
+        let mut users = Users { source: Source::File(path.to_path_buf()), ..Users::default() };
+        let (mut skipped, mut used, mut others) = (0, 0, false);
         for (n, line) in text.lines().enumerate() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -75,56 +121,63 @@ impl Users {
             let Some((user, hash)) = line.split_once(':') else { bail!("{at}: expected username:hash") };
             let parsed = PasswordHash::new(hash).map_err(|e| anyhow::anyhow!("{at}: invalid hash: {e}"))?;
             let why = if user.is_empty() {
-                Some("no username".to_string())
-            } else if users.hashes.contains_key(user) {
-                Some(format!("{user:?} is listed already (the first line counts)"))
+                "a line with no username".to_string()
             } else if argon2::Algorithm::try_from(parsed.algorithm.as_str()).is_err() {
-                Some(format!("{user:?} has a {} hash, and only Argon2 ones can log in (see apctl hash-password)", parsed.algorithm.as_str()))
-            } else {
-                None
-            };
-            if let Some(why) = why {
-                tracing::warn!("{at}: skipping the line: {why}");
-                skipped += 1;
+                format!("{user:?}, not an Argon2 hash (see apctl hash-password)")
+            } else if users.is_empty() {
+                users.account = Some((user.to_string(), hash.to_string()));
+                used = n + 1;
                 continue;
-            }
-            if users.hashes.is_empty() {
-                users.dummy = hash.to_string();
-            }
-            users.hashes.insert(user.to_string(), hash.to_string());
+            } else {
+                // Warned of once, below.
+                others = true;
+                continue;
+            };
+            tracing::warn!("{at}: skipped {why}");
+            skipped += 1;
+        }
+        if let (Some(name), true) = (users.name(), others) {
+            tracing::warn!("{}: using {name:?} (line {used}); the other accounts are ignored", path.display());
         }
         if users.is_empty() && skipped > 0 {
-            bail!("{}: no user can log in (see the warnings above)", path.display());
+            bail!("{}: no account can log in (see the warnings above)", path.display());
         }
         Ok(users)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.hashes.is_empty()
+        self.account.is_none()
     }
 
-    pub fn len(&self) -> usize {
-        self.hashes.len()
-    }
-
-    /// A fingerprint of a user's hash line, stored with each session made under it
-    /// (see `Auth::new`): the first 16 hex characters of its SHA-256. None for a
-    /// user not in the file.
+    /// A fingerprint of the account's hash line, stored with each session made under it
+    /// (see `Auth::new`): the first 16 hex characters of its SHA-256. None for any
+    /// other user.
     fn cred(&self, user: &str) -> Option<String> {
-        self.hashes.get(user).map(|h| hex::encode(&Sha256::digest(h.as_bytes())[..8]))
+        self.account.as_ref().filter(|(name, _)| name == user).map(|(_, h)| hex::encode(&Sha256::digest(h.as_bytes())[..8]))
     }
 
-    /// Checks a password. Unknown users cost the same as wrong passwords, so
-    /// timing does not reveal which usernames exist: they are checked against
-    /// a real user's hash, which no password can pass for them.
+    /// Checks a password, as a login does.
+    #[cfg(test)]
     pub fn verify(&self, user: &str, password: &str) -> bool {
-        let (hash, known) = match self.hashes.get(user) {
-            Some(h) => (h.as_str(), true),
-            None => (self.dummy.as_str(), false),
-        };
-        let ok = PasswordHash::new(hash).is_ok_and(|h| Argon2::default().verify_password(password.as_bytes(), &h).is_ok());
-        ok && known
+        let (hash, known) = self.check_against(user);
+        known && password_matches(&hash, password)
     }
+
+    /// What a login as `user` is checked against, and whether it is the account: copied,
+    /// so that the slow check runs without the lock. Any other name is checked against
+    /// the account's hash too, which it cannot pass, so that timing does not reveal the
+    /// username.
+    fn check_against(&self, user: &str) -> (String, bool) {
+        match &self.account {
+            Some((name, hash)) => (hash.clone(), name == user),
+            None => (String::new(), false),
+        }
+    }
+}
+
+/// Whether `password` is the one `hash` (a PHC string) was made from.
+fn password_matches(hash: &str, password: &str) -> bool {
+    PasswordHash::new(hash).is_ok_and(|h| Argon2::default().verify_password(password.as_bytes(), &h).is_ok())
 }
 
 /// Login attempts per address in the current window (the count, and when
@@ -142,7 +195,14 @@ struct Session {
 }
 
 pub struct Auth {
-    users: Users,
+    users: RwLock<Users>,
+    /// Whether the API needs a login (not `--no-login`): fixed while apctl runs, so
+    /// that a request need not wait for the account while it changes.
+    enabled: bool,
+    /// While apctl's own accounts file has no account: the code that makes it.
+    setup_code: Mutex<Option<String>>,
+    /// Held while the account changes, so that changes (and two setups) do not race.
+    changing: tokio::sync::Mutex<()>,
     sessions: Mutex<HashMap<String, Session>>,
     failures: Mutex<Failures>,
     writer: Writer,
@@ -184,14 +244,85 @@ impl Auth {
         if ended > 0 {
             tracing::info!("ended {ended} session(s) made under a line of the users file that has changed or gone since, or before sessions were tied to one: those browsers log in again");
         }
-        Ok(Auth { users, sessions: Mutex::new(sessions), failures: Mutex::default(), writer, proxies, logouts: tokio::sync::watch::Sender::new(()) })
+        let setup_code = (matches!(users.source, Source::Managed(_)) && users.is_empty()).then(new_setup_code);
+        Ok(Auth {
+            enabled: users.source != Source::NoLogin,
+            users: RwLock::new(users),
+            setup_code: Mutex::new(setup_code),
+            changing: Default::default(),
+            sessions: Mutex::new(sessions),
+            failures: Mutex::default(),
+            writer,
+            proxies,
+            logouts: tokio::sync::watch::Sender::new(()),
+        })
     }
 
+    /// Whether the API needs a login: unless `--no-login`.
     pub fn enabled(&self) -> bool {
-        !self.users.is_empty()
+        self.enabled
+    }
+
+    /// The code that makes the account, while apctl's own accounts file has none.
+    pub fn setup_code(&self) -> Option<String> {
+        self.setup_code.lock().unwrap().clone()
+    }
+
+    /// Whether `code` is the setup code (as typed: any case, with or without dashes),
+    /// compared in constant time.
+    fn setup_code_matches(&self, code: &str) -> bool {
+        let Some(want) = self.setup_code() else { return false };
+        let norm = |c: &str| -> Vec<u8> { c.bytes().filter(u8::is_ascii_alphanumeric).map(|b| b.to_ascii_uppercase()).collect() };
+        let (want, got) = (norm(&want), norm(code));
+        want.len() == got.len() && want.iter().zip(&got).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+    }
+
+    /// Writes apctl's account as `user` with `hash`, then takes it on. Only apctl's own
+    /// account can change.
+    fn store(&self, user: &str, hash: String) -> Result<(), ApiError> {
+        let (path, next) = {
+            let users = self.users.read().unwrap();
+            let Source::Managed(path) = &users.source else { return Err(ApiError::conflict(not_managed(&users.source))) };
+            (path.clone(), Users { account: Some((user.to_string(), hash)), source: users.source.clone() })
+        };
+        write_private(&path, next.text().as_bytes()).map_err(|e| {
+            tracing::error!("writing {}: {e:#}", path.display());
+            ApiError::internal("the account could not be saved")
+        })?;
+        *self.users.write().unwrap() = next;
+        Ok(())
+    }
+
+    /// Ends `user`'s sessions, all but `keep` (a session's hash), which is tied to
+    /// the user's hash line as it is now (see [`Users::cred`]).
+    fn end_sessions(&self, user: &str, keep: Option<&str>) {
+        let ended = {
+            let mut sessions = self.sessions.lock().unwrap();
+            let before = sessions.len();
+            sessions.retain(|hash, s| s.user != user || Some(hash.as_str()) == keep);
+            before - sessions.len()
+        };
+        let keep = keep.unwrap_or_default().to_string();
+        self.writer.exec(Db::Config, "DELETE FROM sessions WHERE username = ?1 AND token_hash != ?2", vec![Sql::Text(user.into()), Sql::Text(keep.clone())]);
+        self.writer.exec(Db::Config, "UPDATE sessions SET cred = ?1 WHERE token_hash = ?2", vec![self.users.read().unwrap().cred(user).into(), Sql::Text(keep)]);
+        if ended > 0 {
+            self.logouts.send_replace(());
+        }
     }
 
     pub(crate) fn create(&self, user: &str) -> String {
+        self.start(user, None).expect("a session not tied to a checked password always starts")
+    }
+
+    /// A session for `user`, whose password was checked against the hash `checked` names
+    /// (its [`Users::cred`]); `None` if the password has changed since. The accounts stay
+    /// as they are until the session is in: a change after it ends it ([`Self::end_sessions`]).
+    fn start(&self, user: &str, checked: Option<&Option<String>>) -> Option<String> {
+        let users = self.users.read().unwrap();
+        let cred = users.cred(user);
+        if checked.is_some_and(|c| *c != cred) {
+            return None;
+        }
         let token = crate::random_hex::<32>();
         let now = clock::now_ts();
         let session = Session { user: user.to_string(), expires: now + SESSION_SECS };
@@ -199,14 +330,15 @@ impl Auth {
         self.writer.exec(
             Db::Config,
             "INSERT OR REPLACE INTO sessions (token_hash, username, created, expires, cred) VALUES (?1, ?2, ?3, ?4, ?5)",
-            vec![Sql::Text(hash.clone()), Sql::Text(user.to_string()), Sql::Integer(now), Sql::Integer(session.expires), self.users.cred(user).into()],
+            vec![Sql::Text(hash.clone()), Sql::Text(user.to_string()), Sql::Integer(now), Sql::Integer(session.expires), cred.into()],
         );
         let mut sessions = self.sessions.lock().unwrap();
         // Expired sessions are otherwise only dropped when presented. Every
         // session starts here, so this keeps the map to the live ones.
         sessions.retain(|_, s| s.expires > now);
         sessions.insert(hash, session);
-        token
+        drop((sessions, users));
+        Some(token)
     }
 
     /// Returns the session of a valid session token (with its user), extending it,
@@ -552,14 +684,22 @@ pub async fn login(
     // the async workers, and run at most two at a time. A queue kept full (by
     // many addresses) makes the others wait a few seconds at most, and a login
     // turned away unchecked does not count against its address.
-    static VERIFYING: Semaphore = Semaphore::const_new(2);
     let verifier = auth.clone();
-    let check = move || (verifier.users.verify(&body.username, &body.password), body.username);
-    let Some(checked) = in_slot(&VERIFYING, Duration::from_secs(5), check).await else {
+    // With the hash the password was checked against: a session starts only if it is still the user's.
+    // The lock is held only to copy them: an account change does not wait for a check, nor
+    // the requests that wait for the change.
+    let check = move || {
+        let ((hash, known), cred) = {
+            let users = verifier.users.read().unwrap();
+            (users.check_against(&body.username), users.cred(&body.username))
+        };
+        (known && password_matches(&hash, &body.password), cred, body.username)
+    };
+    let Some(checked) = in_slot(&ARGON2, Duration::from_secs(5), check).await else {
         auth.refund(ip);
         return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, "too many logins at once, try again shortly".into()));
     };
-    let (ok, user) = checked?;
+    let (ok, cred, user) = checked?;
     if !ok {
         // The name is the client's, up to the whole body: the log gets its start.
         let shown = &user[..user.floor_char_boundary(64)];
@@ -567,9 +707,200 @@ pub async fn login(
         return Err(ApiError::unauthorized("wrong username or password"));
     }
     auth.refund(ip);
-    let token = auth.create(&user);
+    let Some(token) = auth.start(&user, Some(&cred)) else {
+        // The password changed while it was checked.
+        return Err(ApiError::unauthorized("wrong username or password"));
+    };
     tracing::info!("{user} logged in from {ip}");
     Ok(([(header::SET_COOKIE, cookie(&auth, &headers, Some(peer.ip()), &token, SESSION_SECS))], Json(json!({ "user": user }))).into_response())
+}
+
+/// Argon2 checks and hashes running at once (each takes about 19 MiB).
+static ARGON2: Semaphore = Semaphore::const_new(2);
+
+/// Hashes a new password off the async workers, as a login checks one.
+async fn hash_in_slot(password: String) -> Result<String, ApiError> {
+    match in_slot(&ARGON2, Duration::from_secs(5), move || hash_password(&password)).await {
+        None => Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, "too busy, try again shortly".into())),
+        Some(hashed) => hashed?.map_err(|e| ApiError::internal(format!("hashing the password: {e:#}"))),
+    }
+}
+
+/// A one-time setup code: 16 characters (80 bits) from an alphabet without the ones
+/// that are easy to confuse (0/O, 1/I), in groups of four.
+fn new_setup_code() -> String {
+    const ALPHABET: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+    let chars: Vec<char> = crate::random_bytes::<16>().iter().map(|b| ALPHABET[usize::from(b & 31)] as char).collect();
+    chars.chunks(4).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>().join("-")
+}
+
+/// Writes a file only its owner can read, in full or not at all: a temporary
+/// file beside it, synced, renamed over it. An error leaves the file as it was.
+fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension("tmp");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut f = options.open(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+    // The mode above only applies to a new file: one left over keeps its own.
+    #[cfg(unix)]
+    f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600)).with_context(|| format!("making {} private", tmp.display()))?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
+    // Renamed, it is the file now: a directory that does not sync (some network or
+    // overlay filesystems) leaves only the rename to a power cut, not the change undone.
+    if let Some(dir) = path.parent()
+        && let Err(e) = std::fs::File::open(dir).and_then(|d| d.sync_all())
+    {
+        tracing::warn!("syncing {} after writing {}: {e}: the change may not survive a power cut", dir.display(), path.display());
+    }
+    Ok(())
+}
+
+/// Why accounts from `source` cannot change in the UI.
+fn not_managed(source: &Source) -> String {
+    match source {
+        Source::File(p) => format!("the accounts come from the users file ({}): change them there and restart apctl", p.display()),
+        _ => "apctl runs without login (--no-login): there are no accounts".into(),
+    }
+}
+
+/// A username a users file can hold: 1 to 64 characters, no colon, space or control
+/// character, and not starting with `#` (the file's comments).
+fn check_username(name: &str) -> Result<(), ApiError> {
+    let ok = (1..=64).contains(&name.chars().count()) && !name.starts_with('#') && !name.chars().any(|c| c == ':' || c.is_whitespace() || c.is_control());
+    if ok { Ok(()) } else { Err(ApiError::bad("a username has 1 to 64 characters, does not start with #, and has no colon, space or control character")) }
+}
+
+/// A password as `apctl hash-password` takes one: at least 8 characters (and not huge).
+fn check_password(password: &str) -> Result<(), ApiError> {
+    if password.chars().count() < 8 {
+        Err(ApiError::bad("use a password of at least 8 characters"))
+    } else if password.len() > 1024 {
+        Err(ApiError::bad("use a password of at most 1024 bytes"))
+    } else {
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+pub struct SetupBody {
+    code: String,
+    username: String,
+    password: String,
+}
+
+/// Makes apctl's own account, with the setup code from its log, and
+/// logs it in. Throttled as logins are, as it is one: a guess at the code.
+pub async fn setup(
+    State(s): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<SetupBody>,
+) -> Result<Response, ApiError> {
+    if !csrf_ok(&headers) {
+        return Err(csrf_refused());
+    }
+    let auth = s.auth.clone();
+    if auth.setup_code().is_none() {
+        return Err(ApiError::conflict("apctl has an account already: log in"));
+    }
+    check_username(&body.username)?;
+    check_password(&body.password)?;
+    let ip = auth.proxies.client_ip(&headers, peer.ip());
+    if !auth.attempt(ip) {
+        return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "too many failed attempts, try again in a few minutes".into()));
+    }
+    if !auth.setup_code_matches(&body.code) {
+        tracing::warn!("wrong setup code from {ip}");
+        return Err(ApiError::unauthorized("wrong setup code: apctl prints it in its log at each start"));
+    }
+    auth.refund(ip);
+    let hash = hash_in_slot(body.password).await?;
+    let _changing = auth.changing.lock().await;
+    // Another browser may have made it meanwhile.
+    if auth.setup_code().is_none() {
+        return Err(ApiError::conflict("apctl has an account already: log in"));
+    }
+    auth.store(&body.username, hash)?;
+    *auth.setup_code.lock().unwrap() = None;
+    let token = auth.create(&body.username);
+    tracing::info!("{} made the account from {ip}", body.username);
+    Ok(([(header::SET_COOKIE, cookie(&auth, &headers, Some(peer.ip()), &token, SESSION_SECS))], Json(json!({ "user": body.username }))).into_response())
+}
+
+/// The account, where it comes from, and whether the UI may change its password.
+pub async fn accounts(State(s): State<AppState>) -> Json<serde_json::Value> {
+    let users = s.auth.users.read().unwrap();
+    let file = match &users.source {
+        Source::File(p) => Some(p.display().to_string()),
+        _ => None,
+    };
+    Json(json!({ "managed": matches!(users.source, Source::Managed(_)), "file": file, "user": users.name() }))
+}
+
+#[derive(Deserialize)]
+pub struct PasswordBody {
+    current: String,
+    password: String,
+}
+
+/// Changes the signed-in account's password, given its current one: a session alone (a
+/// cookie left signed in, or taken) cannot lock the owner out. The current password is
+/// checked, and throttled, as a login's is. The account's other sessions end; this one stays.
+pub async fn set_password(
+    State(s): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    session: Option<axum::Extension<SessionId>>,
+    Json(body): Json<PasswordBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let auth = s.auth.clone();
+    let Some(axum::Extension(session)) = session else { return Err(ApiError::unauthorized("log in to change your password")) };
+    {
+        let users = auth.users.read().unwrap();
+        if !matches!(users.source, Source::Managed(_)) {
+            return Err(ApiError::conflict(not_managed(&users.source)));
+        }
+    }
+    check_password(&body.password)?;
+    let ip = auth.proxies.client_ip(&headers, peer.ip());
+    if !auth.attempt(ip) {
+        return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "too many failed attempts, try again in a few minutes".into()));
+    }
+    let (verifier, user) = (auth.clone(), session.user.clone());
+    // As a login's check: on copies, with the hash checked against.
+    let check = move || {
+        let ((hash, known), cred) = {
+            let users = verifier.users.read().unwrap();
+            (users.check_against(&user), users.cred(&user))
+        };
+        (known && password_matches(&hash, &body.current), cred, body.password)
+    };
+    let Some(checked) = in_slot(&ARGON2, Duration::from_secs(5), check).await else {
+        auth.refund(ip);
+        return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, "too busy, try again shortly".into()));
+    };
+    let (ok, cred, password) = checked?;
+    let user = session.user;
+    if !ok {
+        // Not a 401: the session is fine, and the page keeps it.
+        tracing::warn!("wrong current password for {user} from {ip}");
+        return Err(ApiError::forbidden("wrong current password"));
+    }
+    auth.refund(ip);
+    let hash = hash_in_slot(password).await?;
+    let _changing = auth.changing.lock().await;
+    if auth.users.read().unwrap().cred(&user) != cred {
+        return Err(ApiError::conflict("the password changed meanwhile: try again"));
+    }
+    auth.store(&user, hash)?;
+    auth.end_sessions(&user, Some(&session.hash));
+    tracing::info!("{user} changed their password from {ip}");
+    Ok(Json(json!({ "ok": true })))
 }
 
 /// Runs `check` on a blocking thread while it holds one of `slots`, or None
@@ -607,7 +938,8 @@ pub async fn me(State(s): State<AppState>, req: Request) -> Response {
     }
     match session(&s.auth, req.headers(), peer_of(req.extensions())) {
         Some((session, cookie)) => renewed(Json(json!({ "auth": true, "user": session.user, "read_only": false })).into_response(), cookie),
-        None => (StatusCode::UNAUTHORIZED, Json(json!({ "auth": true, "user": null }))).into_response(),
+        // `setup`: no account yet, so the page offers to make it.
+        None => (StatusCode::UNAUTHORIZED, Json(json!({ "auth": true, "user": null, "setup": s.auth.setup_code().is_some() }))).into_response(),
     }
 }
 
@@ -630,35 +962,55 @@ mod tests {
     fn users_file_and_verification() {
         let dir = TestDir::new("users");
         let file = dir.join("users");
-        std::fs::write(&file, format!("# admins\nadmin:{}\n\n", hash_password("correct horse").unwrap())).unwrap();
+        let (first, second) = (hash_password("correct horse").unwrap(), hash_password("second").unwrap());
+        std::fs::write(&file, format!("# admins\nadmin:{first}\n\n")).unwrap();
         let users = Users::load(&file).unwrap();
-        assert_eq!(users.len(), 1);
+        assert_eq!(users.name(), Some("admin"));
         assert!(users.verify("admin", "correct horse"));
         assert!(!users.verify("admin", "wrong"));
         assert!(!users.verify("nobody", "correct horse"));
-        std::fs::write(&file, "admin:not-a-hash\n").unwrap();
-        assert!(Users::load(&file).is_err());
-        // Lines that could never log in are skipped; the first of a name counts.
-        let (first, second) = (hash_password("first").unwrap(), hash_password("second").unwrap());
+        assert_eq!(users.check_against("nobody"), (first.clone(), false), "another name costs what the account does");
+        // Lines that could never log in are skipped, and any account after the first.
         let pbkdf2 = "$pbkdf2-sha256$i=600000$c2FsdHNhbHQ$aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNoaGFzaGhhc2g";
-        std::fs::write(&file, format!("admin:{first}\nadmin:{second}\n:{second}\nold:{pbkdf2}\n")).unwrap();
+        std::fs::write(&file, format!(":{second}\nold:{pbkdf2}\nadmin:{first}\n# more\nguest:{second}\nadmin:{second}\n")).unwrap();
         let users = Users::load(&file).unwrap();
-        assert_eq!(users.len(), 1);
-        assert!(users.verify("admin", "first") && !users.verify("admin", "second"));
-        assert_eq!(users.dummy, first, "unknown names cost what a real user does");
-        assert!(!users.verify("old", "anything") && !users.verify("nobody", "first"));
-        // Nobody left who could log in: an error, not an open read-only API.
-        std::fs::write(&file, format!("old:{pbkdf2}\n")).unwrap();
-        assert!(Users::load(&file).is_err());
+        assert_eq!(users.name(), Some("admin"));
+        assert!(users.verify("admin", "correct horse") && !users.verify("admin", "second") && !users.verify("guest", "second"));
+        // A line that is not one stops the start, as does a file nobody can log in with.
+        for (text, why) in [
+            ("admin:not-a-hash\n".to_string(), "users:1: invalid hash"),
+            ("admin\n".into(), "users:1: expected username:hash"),
+            (format!("old:{pbkdf2}\n"), "no account can log in"),
+        ] {
+            std::fs::write(&file, text).unwrap();
+            let e = format!("{:#}", Users::load(&file).map(|_| ()).unwrap_err());
+            assert!(e.contains(why), "{e}");
+        }
         std::fs::write(&file, "# nobody yet\n").unwrap();
         assert!(Users::load(&file).unwrap().is_empty());
+    }
+
+    /// Renamed into place, the file is written: a directory that does not sync after
+    /// (here, one that cannot be opened to) is only warned of.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_renamed_into_place_is_written_though_its_directory_does_not_sync() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TestDir::new("write-private");
+        let sub = dir.join("data");
+        std::fs::create_dir(&sub).unwrap();
+        // Writable and searchable, so the rename works; not readable, so it cannot be opened.
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let written = write_private(&sub.join(ACCOUNTS_FILE), b"admin:hash\n");
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700)).unwrap();
+        written.unwrap();
+        assert_eq!(std::fs::read_to_string(sub.join(ACCOUNTS_FILE)).unwrap(), "admin:hash\n");
     }
 
     #[test]
     fn sessions_are_hashed_checked_and_revoked() {
         let t = TestStore::new("sessions");
-        let mut users = Users::default();
-        users.hashes.insert("admin".into(), hash_password("x").unwrap());
+        let users = Users { account: Some(("admin".into(), hash_password("x").unwrap())), ..Users::default() };
         let auth = Auth::new(users, &t.store, t.writer, Default::default()).unwrap();
         let token = auth.create("admin");
         assert_eq!(token.len(), 64);
@@ -681,15 +1033,30 @@ mod tests {
         assert_eq!(auth.sessions.lock().unwrap().len(), 1);
     }
 
+    /// A login whose password was checked against a hash the user no longer has (it
+    /// changed while the slow check ran) gets no session: the change ended them all.
     #[test]
-    fn a_start_keeps_only_the_sessions_made_under_their_users_current_hash_line() {
+    fn a_login_checked_against_a_replaced_password_gets_no_session() {
+        let t = TestStore::new("sessions-race");
+        let users = Users { account: Some(("admin".into(), hash_password("old password").unwrap())), ..Users::default() };
+        let auth = Auth::new(users, &t.store, t.writer, Default::default()).unwrap();
+        let checked = auth.users.read().unwrap().cred("admin");
+        auth.users.write().unwrap().account = Some(("admin".into(), hash_password("new password").unwrap()));
+        assert_eq!(auth.start("admin", Some(&checked)), None);
+        assert!(auth.sessions.lock().unwrap().is_empty());
+        let now = auth.users.read().unwrap().cred("admin");
+        assert!(auth.start("admin", Some(&now)).is_some());
+    }
+
+    #[test]
+    fn a_start_keeps_only_the_sessions_made_under_the_accounts_current_hash_line() {
         use crate::model::tests::flushed;
         let t = TestStore::new("sessions-cred");
-        let users = |lines: &[(&str, &str)]| Users { hashes: lines.iter().map(|(user, hash)| (user.to_string(), hash.to_string())).collect(), dummy: String::new() };
         // A start reads what the run before it stored.
-        let start = |lines: &[(&str, &str)]| {
+        let start = |account: Option<(&str, &str)>| {
             flushed(&t.writer);
-            Auth::new(users(lines), &t.store, t.writer.clone(), Default::default()).unwrap()
+            let users = Users { account: account.map(|(user, hash)| (user.to_string(), hash.to_string())), ..Users::default() };
+            Auth::new(users, &t.store, t.writer.clone(), Default::default()).unwrap()
         };
         let stored = || -> Vec<(String, Option<String>)> {
             flushed(&t.writer);
@@ -697,30 +1064,29 @@ mod tests {
             let mut stmt = c.prepare("SELECT username, cred FROM sessions ORDER BY username").unwrap();
             stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap()
         };
-        let (first, second, guests) = ("$argon2id$v=19$m=19456,t=2,p=1$c2FsdDE$aGFzaDE", "$argon2id$v=19$m=19456,t=2,p=1$c2FsdDI$aGFzaDI", "$argon2id$v=19$m=19456,t=2,p=1$c2FsdDM$aGFzaDM");
-        let auth = start(&[("admin", first), ("guest", guests)]);
-        let (admin, guest) = (auth.create("admin"), auth.create("guest"));
+        let (first, second) = ("$argon2id$v=19$m=19456,t=2,p=1$c2FsdDE$aGFzaDE", "$argon2id$v=19$m=19456,t=2,p=1$c2FsdDI$aGFzaDI");
+        let auth = start(Some(("admin", first)));
+        let admin = auth.create("admin");
         let cred = |hash: &str| Some(hex::encode(&Sha256::digest(hash.as_bytes())[..8]));
-        assert_eq!(stored(), [("admin".into(), cred(first)), ("guest".into(), cred(guests))], "16 hex characters of the line's SHA-256");
-        // The same file at the next start: both go on.
-        let auth = start(&[("admin", first), ("guest", guests)]);
-        assert!(auth.check(&admin).is_some() && auth.check(&guest).is_some());
-        assert_eq!(stored().len(), 2);
+        assert_eq!(stored(), [("admin".into(), cred(first))], "16 hex characters of the line's SHA-256");
+        // The same file at the next start: it goes on.
+        let auth = start(Some(("admin", first)));
+        assert!(auth.check(&admin).is_some());
         // A row from before sessions carried a fingerprint, and one already expired.
         let far = clock::now_ts() + SESSION_SECS;
         for (token, expires) in [("made-before", far), ("expired", 5)] {
             t.writer.exec(Db::Config, "INSERT INTO sessions (token_hash, username, created, expires) VALUES (?1, 'admin', 0, ?2)", vec![Sql::Text(token_hash(token)), Sql::Integer(expires)]);
         }
-        // admin has a new line (the same password hashed again is one), guest is gone from the file.
-        let auth = start(&[("admin", second)]);
-        assert!(auth.check(&admin).is_none() && auth.check(&guest).is_none() && auth.check("made-before").is_none());
+        // admin has a new line (the same password hashed again is one).
+        let auth = start(Some(("admin", second)));
+        assert!(auth.check(&admin).is_none() && auth.check("made-before").is_none());
         assert_eq!(stored(), [("admin".into(), None)], "their rows are deleted; the expired one is the hourly retention's");
         let again = auth.create("admin");
-        // guest is put back with the line it had: the session it had does not come back.
-        let auth = start(&[("admin", second), ("guest", guests)]);
-        assert!(auth.check(&guest).is_none() && auth.check(&again).is_some());
-        // With no users at all (read-only), no session is left.
-        start(&[]);
+        // Renamed with the same hash: the old name's session does not carry over.
+        let auth = start(Some(("root", second)));
+        assert!(auth.check(&again).is_none());
+        // With no account at all (read-only), no session is left.
+        start(None);
         assert_eq!(stored(), [("admin".into(), None)]);
     }
 
