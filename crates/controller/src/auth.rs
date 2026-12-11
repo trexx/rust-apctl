@@ -102,27 +102,40 @@ impl Users {
         text
     }
 
-    /// Reads the account: one `username:hash` line, with an Argon2 hash (blank lines
-    /// and `#` comments aside). Anything else stops the start, a second account too;
-    /// a file with no account is read as none (for apctl's own file, before the setup).
+    /// Reads the account: the first `username:hash` line that can log in (blank lines
+    /// and `#` comments aside). A line that is not `username:hash` stops the start.
+    /// Lines that could never log in (no username, a hash other than Argon2), and any
+    /// account after the first, are skipped with a warning, as `--keys` does with its
+    /// entries; a file left without an account then is an error, not read-only mode.
     pub fn load(path: &Path) -> Result<Users> {
         let text = std::fs::read_to_string(path).with_context(|| format!("reading users from {}", path.display()))?;
         let mut users = Users { source: Source::File(path.to_path_buf()), ..Users::default() };
-        let mut lines = text.lines().enumerate().map(|(n, line)| (n + 1, line.trim())).filter(|(_, line)| !line.is_empty() && !line.starts_with('#'));
-        let Some((n, line)) = lines.next() else { return Ok(users) };
-        let at = format!("{}:{n}", path.display());
-        if let Some((second, _)) = lines.next() {
-            bail!("{}:{second}: a second account: apctl has one (keep one username:hash line)", path.display());
+        let mut skipped = 0;
+        for (n, line) in text.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let at = format!("{}:{}", path.display(), n + 1);
+            let Some((user, hash)) = line.split_once(':') else { bail!("{at}: expected username:hash") };
+            let parsed = PasswordHash::new(hash).map_err(|e| anyhow::anyhow!("{at}: invalid hash: {e}"))?;
+            let why = if user.is_empty() {
+                Some("no username".to_string())
+            } else if argon2::Algorithm::try_from(parsed.algorithm.as_str()).is_err() {
+                Some(format!("{user:?} has a {} hash, and only Argon2 ones can log in (see apctl hash-password)", parsed.algorithm.as_str()))
+            } else {
+                users.name().map(|first| format!("{user:?} is a second account: apctl has one, {first:?} (the first line counts)"))
+            };
+            if let Some(why) = why {
+                tracing::warn!("{at}: skipping the line: {why}");
+                skipped += 1;
+                continue;
+            }
+            users.account = Some((user.to_string(), hash.to_string()));
         }
-        let Some((user, hash)) = line.split_once(':') else { bail!("{at}: expected username:hash") };
-        let parsed = PasswordHash::new(hash).map_err(|e| anyhow::anyhow!("{at}: invalid hash: {e}"))?;
-        if user.is_empty() {
-            bail!("{at}: no username");
+        if users.is_empty() && skipped > 0 {
+            bail!("{}: no account can log in (see the warnings above)", path.display());
         }
-        if argon2::Algorithm::try_from(parsed.algorithm.as_str()).is_err() {
-            bail!("{at}: a {} hash, and only Argon2 ones can log in (see apctl hash-password)", parsed.algorithm.as_str());
-        }
-        users.account = Some((user.to_string(), hash.to_string()));
         Ok(users)
     }
 
@@ -947,15 +960,17 @@ mod tests {
         assert!(!users.verify("admin", "wrong"));
         assert!(!users.verify("nobody", "correct horse"));
         assert_eq!(users.check_against("nobody"), (first.clone(), false), "another name costs what the account does");
-        // One account, and one that can log in; anything else stops the start.
+        // Lines that could never log in are skipped, and any account after the first.
         let pbkdf2 = "$pbkdf2-sha256$i=600000$c2FsdHNhbHQ$aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNoaGFzaGhhc2g";
+        std::fs::write(&file, format!(":{second}\nold:{pbkdf2}\nadmin:{first}\n# more\nguest:{second}\nadmin:{second}\n")).unwrap();
+        let users = Users::load(&file).unwrap();
+        assert_eq!(users.name(), Some("admin"));
+        assert!(users.verify("admin", "correct horse") && !users.verify("admin", "second") && !users.verify("guest", "second"));
+        // A line that is not one stops the start, as does a file nobody can log in with.
         for (text, why) in [
-            (format!("admin:{first}\n# more\nguest:{second}\n"), "users:3: a second account: apctl has one"),
-            (format!("admin:{first}\nadmin:{second}\n"), "users:2: a second account"),
-            ("admin:not-a-hash\n".into(), "users:1: invalid hash"),
-            (format!(":{first}\n"), "users:1: no username"),
-            (format!("old:{pbkdf2}\n"), "users:1: a pbkdf2-sha256 hash"),
+            ("admin:not-a-hash\n".to_string(), "users:1: invalid hash"),
             ("admin\n".into(), "users:1: expected username:hash"),
+            (format!("old:{pbkdf2}\n"), "no account can log in"),
         ] {
             std::fs::write(&file, text).unwrap();
             let e = format!("{:#}", Users::load(&file).map(|_| ()).unwrap_err());
