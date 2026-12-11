@@ -14,6 +14,9 @@ so the APs need no changes.
 ### Features
 
 - Monitoring of APs, radios, networks and clients, with a year of history
+- Figures the official app doesn't show: each AP's latency to its gateway, its flash wear,
+  its failures to reach the controller and its radios' timeouts, and each client's TCP
+  round trips
 - Events, browser alerts, a connection log with per-stage timings, and roaming analysis
 - AP syslog with full-text search
 - Neighbouring networks, channel planning and nightly auto-channel
