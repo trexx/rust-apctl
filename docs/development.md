@@ -44,6 +44,26 @@ Some tests compare the configs apctl renders with the official controller's, fro
 captures that are not in this repository ([captures.md](captures.md)). They read them from
 `APCTL_TESTDATA`, and pass without checking anything when it is not set, as in CI.
 
+## CI
+
+- **Test** (`test.yml`), on pull requests and pushes to `main`: `scripts/check.sh`, its
+  `--web` check and the `--e2e` browser tests, without the capture fixtures.
+- **Image** (`image.yml`), when the Dockerfile, the Cargo manifests or the lock files
+  change: builds the runtime image and the capture sidecar without publishing them, and
+  checks that each runs (`scripts/image-check.sh` for apctl).
+- **Build** (`build.yml`), on a version tag: checks the tag against
+  crates/controller/Cargo.toml, runs the tests, publishes the images and checks the
+  published ones.
+- **Manufacturer list** (`oui.yml`), monthly: fetches the IEEE list (oui/Dockerfile) and
+  publishes it as `ghcr.io/trexx/rust-apctl-oui` when it changed. The Dockerfile pins it
+  by digest: Renovate opens the bump, the Image workflow builds apctl with the new list,
+  and the bump is automerged.
+- **Trivy**, daily: scans the published images (`trivy.yml`) and the repository's other
+  dependencies, such as web/package-lock.json (`trivy-fs.yml`).
+
+Renovate (`.github/renovate.json`) keeps the crates, npm packages, actions and image
+digests up to date.
+
 ## Releases
 
 Pushing a version tag (e.g. `0.15.1`) makes CI publish the images, apctl and the capture

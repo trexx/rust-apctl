@@ -9,7 +9,9 @@ so the APs need no changes.
 
 ![Overview](docs/screenshots/overview.png)
 
-## Features
+## Overview
+
+### Features
 
 - Monitoring of APs, radios, networks and clients, with a year of history
 - Events, browser alerts, a connection log with per-stage timings, and roaming analysis
@@ -30,13 +32,15 @@ Tested with U6-Mesh APs on firmware 8.8, against Network Application 10.6.
 
 These screenshots use mock data from `informdump demo`.
 
-## Not supported yet
+### Not supported yet
 
 - **Wireless meshing.** apctl always sends the APs meshing off, whatever the imported
   settings say. Don't switch a site whose APs mesh (or need to) over to apctl yet.
 - A tagged management VLAN, guest portals, Hotspot 2.0, and 6 GHz / Wi-Fi 7 features.
 
-## Quick start
+## Usage
+
+### Quick start
 
 1. **Start apctl:**
 
@@ -55,7 +59,7 @@ These screenshots use mock data from `informdump demo`.
 
 Until it has settings, apctl leaves the APs alone.
 
-## Moving from the UniFi Network Application
+### Moving from the UniFi Network Application
 
 1. In the Network Application, download a **settings-only backup** (a `.unf` file). Only
    the format that Network Application 10.6 writes can be read.
@@ -76,7 +80,7 @@ Instead of a backup, apctl also takes a snapshot (a `.json` file) made with `inf
 import`, which reads the other controller's database directly (see
 [development](docs/development.md)).
 
-## Starting a new site
+### Starting a new site
 
 Choose the country and time zone where the APs are, then:
 
@@ -87,7 +91,7 @@ Choose the country and time zone where the APs are, then:
    SSH (with the login you give, or else the site's and then the factory ones) and points
    it here.
 
-## Running it
+### Running it
 
 **Ports.** 8090/tcp is the web UI. The APs use 8080/tcp (inform), 5514/udp (syslog) and
 3478/udp (STUN). The configs apctl pushes name the ports it listens on, so if you change
@@ -97,6 +101,20 @@ the syslog port with `--syslog-listen`, the APs follow.
 restored on the Settings page. apctl counts on being started again when it ends: it ends
 itself to apply a restore (exit status 75), and when its engine or its database writer
 has stopped (70). Hence `--restart unless-stopped` above.
+
+**If apctl refuses to start** because its stored settings cannot be read (it would push
+configs made from none), start it once with `--active=false` (`APCTL_ACTIVE=false`),
+restore a backup or import the settings again, then start it without. A restart policy
+only repeats the refusal.
+
+### More
+
+- [Kubernetes](docs/kubernetes.md): an example StatefulSet.
+- [Shadow mode](docs/shadow-mode.md): run apctl next to the official controller, learning
+  from a capture of its traffic without talking to the APs, to compare their configs
+  before switching.
+
+## Configuration
 
 **Accounts.** apctl keeps them in its data directory (the file `accounts`), and you change
 them on the Settings page. Backups don't include them, so a restore keeps them. Two
@@ -113,20 +131,16 @@ alternatives:
 (`APCTL_TRUSTED_PROXIES`, IPs or CIDR ranges). Only then is its `X-Forwarded-For` header
 used, so the login throttle sees each client rather than the proxy.
 
-**If apctl refuses to start** because its stored settings cannot be read (it would push
-configs made from none), start it once with `--active=false` (`APCTL_ACTIVE=false`),
-restore a backup or import the settings again, then start it without. A restart policy
-only repeats the refusal.
+`apctl serve --help` lists every option, each with its environment variable.
 
-`apctl serve --help` lists every option.
+## Development
 
-## More
+The demo, building, the checks and CI: [docs/development.md](docs/development.md).
 
-- [Kubernetes](docs/kubernetes.md): an example StatefulSet.
-- [Shadow mode](docs/shadow-mode.md): run apctl next to the official controller, learning
-  from a capture of its traffic without talking to the APs, to compare their configs
-  before switching.
-- [Development](docs/development.md): the demo, building, the checks and releases.
+## Releases
+
+Version tags publish the images; [docs/development.md](docs/development.md#releases)
+has the steps.
 
 ## License
 
