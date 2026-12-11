@@ -104,13 +104,14 @@ impl Users {
 
     /// Reads the account: the first `username:hash` line that can log in (blank lines
     /// and `#` comments aside). A line that is not `username:hash` stops the start.
-    /// Lines that could never log in (no username, a hash other than Argon2), and any
-    /// account after the first, are skipped with a warning, as `--keys` does with its
-    /// entries; a file left without an account then is an error, not read-only mode.
+    /// Lines that could never log in (no username, a hash other than Argon2) are skipped
+    /// with a warning, as `--keys` does with its entries, and any account after the
+    /// first is ignored, all named in one warning; a file left without an account then
+    /// is an error, not read-only mode.
     pub fn load(path: &Path) -> Result<Users> {
         let text = std::fs::read_to_string(path).with_context(|| format!("reading users from {}", path.display()))?;
         let mut users = Users { source: Source::File(path.to_path_buf()), ..Users::default() };
-        let mut skipped = 0;
+        let (mut skipped, mut used, mut ignored) = (0, 0, Vec::new());
         for (n, line) in text.lines().enumerate() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -120,18 +121,23 @@ impl Users {
             let Some((user, hash)) = line.split_once(':') else { bail!("{at}: expected username:hash") };
             let parsed = PasswordHash::new(hash).map_err(|e| anyhow::anyhow!("{at}: invalid hash: {e}"))?;
             let why = if user.is_empty() {
-                Some("a line with no username".to_string())
+                "a line with no username".to_string()
             } else if argon2::Algorithm::try_from(parsed.algorithm.as_str()).is_err() {
-                Some(format!("{user:?}, not an Argon2 hash (see apctl hash-password)"))
-            } else {
-                users.name().map(|first| format!("{user:?}, only the first account ({first:?}) is used"))
-            };
-            if let Some(why) = why {
-                tracing::warn!("{at}: skipped {why}");
-                skipped += 1;
+                format!("{user:?}, not an Argon2 hash (see apctl hash-password)")
+            } else if users.is_empty() {
+                users.account = Some((user.to_string(), hash.to_string()));
+                used = n + 1;
                 continue;
-            }
-            users.account = Some((user.to_string(), hash.to_string()));
+            } else {
+                // Named all together, below.
+                ignored.push(format!("{user:?} (line {})", n + 1));
+                continue;
+            };
+            tracing::warn!("{at}: skipped {why}");
+            skipped += 1;
+        }
+        if let (Some(name), false) = (users.name(), ignored.is_empty()) {
+            tracing::warn!("{}: apctl has one account: using {name:?} (line {used}), ignoring {}", path.display(), ignored.join(", "));
         }
         if users.is_empty() && skipped > 0 {
             bail!("{}: no account can log in (see the warnings above)", path.display());
@@ -729,7 +735,7 @@ fn new_setup_code() -> String {
 }
 
 /// Writes a file only its owner can read, in full or not at all: a temporary
-/// file beside it, synced, renamed over it.
+/// file beside it, synced, renamed over it. An error leaves the file as it was.
 fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     let tmp = path.with_extension("tmp");
@@ -744,8 +750,12 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     f.write_all(bytes)?;
     f.sync_all()?;
     std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
-    if let Some(dir) = path.parent() {
-        std::fs::File::open(dir)?.sync_all()?;
+    // Renamed, it is the file now: a directory that does not sync (some network or
+    // overlay filesystems) leaves only the rename to a power cut, not the change undone.
+    if let Some(dir) = path.parent()
+        && let Err(e) = std::fs::File::open(dir).and_then(|d| d.sync_all())
+    {
+        tracing::warn!("syncing {} after writing {}: {e}: the change may not survive a power cut", dir.display(), path.display());
     }
     Ok(())
 }
@@ -978,6 +988,23 @@ mod tests {
         }
         std::fs::write(&file, "# nobody yet\n").unwrap();
         assert!(Users::load(&file).unwrap().is_empty());
+    }
+
+    /// Renamed into place, the file is written: a directory that does not sync after
+    /// (here, one that cannot be opened to) is only warned of.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_renamed_into_place_is_written_though_its_directory_does_not_sync() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TestDir::new("write-private");
+        let sub = dir.join("data");
+        std::fs::create_dir(&sub).unwrap();
+        // Writable and searchable, so the rename works; not readable, so it cannot be opened.
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let written = write_private(&sub.join(ACCOUNTS_FILE), b"admin:hash\n");
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700)).unwrap();
+        written.unwrap();
+        assert_eq!(std::fs::read_to_string(sub.join(ACCOUNTS_FILE)).unwrap(), "admin:hash\n");
     }
 
     #[test]
