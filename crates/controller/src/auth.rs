@@ -170,17 +170,28 @@ impl Users {
         self.hashes.get(user).map(|h| hex::encode(&Sha256::digest(h.as_bytes())[..8]))
     }
 
-    /// Checks a password. Unknown users cost the same as wrong passwords, so
-    /// timing does not reveal which usernames exist: they are checked against
-    /// a real user's hash, which no password can pass for them.
+    /// Checks a password, as a login does.
+    #[cfg(test)]
     pub fn verify(&self, user: &str, password: &str) -> bool {
-        let (hash, known) = match self.hashes.get(user) {
-            Some(h) => (h.as_str(), true),
-            None => (self.dummy.as_str(), false),
-        };
-        let ok = PasswordHash::new(hash).is_ok_and(|h| Argon2::default().verify_password(password.as_bytes(), &h).is_ok());
-        ok && known
+        let (hash, known) = self.check_against(user);
+        known && password_matches(&hash, password)
     }
+
+    /// What a login as `user` is checked against, and whether the user is known: copied,
+    /// so that the slow check runs without the lock. Unknown users cost the same as wrong
+    /// passwords, so timing does not reveal which usernames exist: they are checked
+    /// against a real user's hash, which no password can pass for them.
+    fn check_against(&self, user: &str) -> (String, bool) {
+        match self.hashes.get(user) {
+            Some(h) => (h.clone(), true),
+            None => (self.dummy.clone(), false),
+        }
+    }
+}
+
+/// Whether `password` is the one `hash` (a PHC string) was made from.
+fn password_matches(hash: &str, password: &str) -> bool {
+    PasswordHash::new(hash).is_ok_and(|h| Argon2::default().verify_password(password.as_bytes(), &h).is_ok())
 }
 
 /// Login attempts per address in the current window (the count, and when
@@ -199,6 +210,9 @@ struct Session {
 
 pub struct Auth {
     users: RwLock<Users>,
+    /// Whether the API needs a login (not `--no-login`): fixed while apctl runs, so
+    /// that a request need not wait for the accounts while they change.
+    enabled: bool,
     /// While apctl's own accounts file has no account: the code that makes the first.
     setup_code: Mutex<Option<String>>,
     /// Held while the accounts change, so that changes (and two first accounts) do not race.
@@ -246,6 +260,7 @@ impl Auth {
         }
         let setup_code = (matches!(users.source, Source::Managed(_)) && users.is_empty()).then(new_setup_code);
         Ok(Auth {
+            enabled: users.source != Source::NoLogin,
             users: RwLock::new(users),
             setup_code: Mutex::new(setup_code),
             changing: Default::default(),
@@ -259,7 +274,7 @@ impl Auth {
 
     /// Whether the API needs a login: unless `--no-login`.
     pub fn enabled(&self) -> bool {
-        self.users.read().unwrap().source != Source::NoLogin
+        self.enabled
     }
 
     /// The code that makes the first account, while apctl's own accounts file has none.
@@ -691,9 +706,14 @@ pub async fn login(
     // turned away unchecked does not count against its address.
     let verifier = auth.clone();
     // With the hash the password was checked against: a session starts only if it is still the user's.
+    // The lock is held only to copy them: an account change does not wait for a check, nor
+    // the requests that wait for the change.
     let check = move || {
-        let users = verifier.users.read().unwrap();
-        (users.verify(&body.username, &body.password), users.cred(&body.username), body.username)
+        let ((hash, known), cred) = {
+            let users = verifier.users.read().unwrap();
+            (users.check_against(&body.username), users.cred(&body.username))
+        };
+        (known && password_matches(&hash, &body.password), cred, body.username)
     };
     let Some(checked) = in_slot(&ARGON2, Duration::from_secs(5), check).await else {
         auth.refund(ip);

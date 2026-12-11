@@ -7,7 +7,7 @@ import {
   keys,
   useNewSiteChoices,
 } from "../api";
-import { Outcome, useRunner } from "./common";
+import { Outcome, Toggle, useRunner } from "./common";
 import { FileButton } from "./FileButton";
 import { Select } from "./settings/form";
 
@@ -78,20 +78,39 @@ function browserZone(zones: string[]) {
 }
 
 /** Starts a new site in a country and time zone (only before any settings). */
-export function NewSite() {
+/** Starts a new site. `startOver`: in place of stored settings that are
+ *  unreadable, which it replaces for good once its warning is ticked. */
+export function NewSite({ startOver }: { startOver?: boolean }) {
   const choices = useNewSiteChoices();
   const [country, setCountry] = useState<number | null>(null);
   const [zone, setZone] = useState<string | null>(null);
-  const { busy, msg, run } = useRunner([keys.settingsState()], 500);
+  const [understood, setUnderstood] = useState(false);
+  const { busy, msg, run } = useRunner([keys.settingsState(), keys.status()], 500);
   if (!choices.data) return null;
   const { countries, timezones } = choices.data;
   const timezone = zone ?? browserZone(timezones);
   return (
     <div className="import">
-      <p className="muted small">
-        Or start a new site, with no other controller: choose where the APs
-        are, then add your SSIDs in Config and adopt the APs on the Overview.
-      </p>
+      {startOver ? (
+        <>
+          <p className="small">
+            Starting over replaces the unreadable settings for good, with
+            them the keys of the APs apctl adopted: those APs have to be
+            reset to be adopted again. Backups made from now on push out the
+            older ones, so download any you may still want first.
+          </p>
+          <Toggle
+            value={understood}
+            onChange={setUnderstood}
+            label="Replace the unreadable settings with a new site"
+          />
+        </>
+      ) : (
+        <p className="muted small">
+          Or start a new site, with no other controller: choose where the APs
+          are, then add your SSIDs in Config and adopt the APs on the Overview.
+        </p>
+      )}
       <div className="new-site">
         <Select
           aria-label="Country"
@@ -108,15 +127,15 @@ export function NewSite() {
         />
         <button
           className="btn"
-          disabled={busy || country === null}
+          disabled={busy || country === null || (startOver === true && !understood)}
           onClick={() =>
             void run(async () => {
-              await createSite(country!, timezone);
+              await createSite(country!, timezone, startOver === true);
               return "Started a new site.";
             })
           }
         >
-          {busy ? "Starting…" : "Start a new site"}
+          {busy ? "Starting…" : startOver ? "Start over" : "Start a new site"}
         </button>
       </div>
       <Outcome msg={msg} />

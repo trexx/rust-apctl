@@ -1523,9 +1523,19 @@ pub(crate) mod tests {
         let app = router(s.clone());
         assert_eq!(get_json(&app, "/api/status").await["settings_unreadable"], true);
         assert_eq!(get_json(&app, "/api/devices").await.as_array().map(Vec::len), Some(1));
+        // A new site replaces them only when asked to start over (the engine stores it: see its test).
+        let new_site = |start_over: bool| {
+            let body = serde_json::from_value(json!({ "country": 208, "timezone": "UTC", "start_over": start_over })).unwrap();
+            crate::newsite::create(State(s.clone()), Json(body))
+        };
+        let refused = |r: Result<Json<Value>, ApiError>| r.map(|_| ()).unwrap_err();
+        let ApiError(status, why) = refused(new_site(false).await);
+        assert!(status == StatusCode::CONFLICT && why.starts_with("the stored settings are unreadable"), "{status} {why}");
         // Settings imported (or restored): no longer.
         s.live.write().unwrap().state = Some(Arc::new(json!({})));
         assert_eq!(get_json(&app, "/api/status").await["settings_unreadable"], false);
+        let ApiError(status, why) = refused(new_site(true).await);
+        assert!(status == StatusCode::CONFLICT && why.starts_with("apctl has settings already"), "{status} {why}");
     }
 
     #[tokio::test]

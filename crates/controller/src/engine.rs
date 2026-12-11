@@ -49,8 +49,10 @@ pub enum Input {
     /// Replace the imported controller settings (an `informdump import` snapshot).
     SetState { ts: Ts, state: Value },
     /// Store a new site's settings, only if there are none yet (an import or another
-    /// new site may have come first); `done` gets whether they were stored.
-    StartSite { ts: Ts, state: Value, done: tokio::sync::oneshot::Sender<bool> },
+    /// new site may have come first). The stored settings being unreadable, only when
+    /// `start_over` says to replace them; and `start_over` only then. `done` gets
+    /// whether they were stored, or why not.
+    StartSite { ts: Ts, state: Value, start_over: bool, done: tokio::sync::oneshot::Sender<Result<(), &'static str>> },
     /// Active mode: the section numbering a render allocated for an AP.
     SetConfigMeta { mac: Mac, meta: Value },
     /// Active mode: apctl itself sent this reply to an AP (a `setparam`, or a
@@ -795,13 +797,19 @@ impl Engine {
             Input::EditState { ts, edit, done } => {
                 let _ = done.send(self.edit_state(ts, edit));
             }
-            Input::StartSite { ts, state, done } => {
-                // The engine is the only writer of the settings: none now means none until stored.
-                let empty = self.live.read().unwrap().state.is_none();
-                if empty {
+            Input::StartSite { ts, state, start_over, done } => {
+                // The engine is the only writer of the settings: what it finds now holds until it stores.
+                let refused = {
+                    let live = self.live.read().unwrap();
+                    crate::newsite::refusal(live.state.is_some(), live.without_settings(), start_over)
+                };
+                if refused.is_none() {
+                    if start_over {
+                        tracing::warn!("starting over: the unreadable stored settings are replaced by a new site");
+                    }
                     self.set_state(ts, state);
                 }
-                let _ = done.send(empty);
+                let _ = done.send(refused.map_or(Ok(()), Err));
             }
             Input::Firmware { op, done } => {
                 let changed = op.apply(&mut self.live.write().unwrap().firmware);
@@ -4794,11 +4802,12 @@ mod tests {
 
     #[test]
     fn a_new_site_is_stored_only_while_there_are_no_settings() {
-        let start = |h: &mut Harness, name: &str| {
+        let start_as = |h: &mut Harness, name: &str, start_over: bool| {
             let (tx, mut rx) = tokio::sync::oneshot::channel();
-            h.engine.handle(Input::StartSite { ts: 5, state: json!({ "sites": [{ "name": name }], "clients": [] }), done: tx });
-            rx.try_recv().unwrap()
+            h.engine.handle(Input::StartSite { ts: 5, state: json!({ "sites": [{ "name": name }], "clients": [] }), start_over, done: tx });
+            rx.try_recv().unwrap().is_ok()
         };
+        let start = |h: &mut Harness, name: &str| start_as(h, name, false);
         let site = |h: &Harness| h.live.read().unwrap().state.as_ref().unwrap()["sites"][0]["name"].clone();
         let mut h = harness();
         assert!(start(&mut h, "new"));
@@ -4809,6 +4818,16 @@ mod tests {
         h.engine.handle(Input::SetState { ts: 1, state: json!({ "sites": [{ "name": "imported" }], "clients": [] }) });
         assert!(!start(&mut h, "new"));
         assert_eq!(site(&h), "imported");
+        // Stored settings that do not read: a new site replaces them only when told to start over.
+        let mut h = harness();
+        h.live.write().unwrap().settings_unreadable = true;
+        assert!(!start(&mut h, "new"), "not by the usual new site");
+        assert!(start_as(&mut h, "fresh", true));
+        assert_eq!(site(&h), "fresh");
+        assert!(!h.live.read().unwrap().without_settings());
+        assert!(!start_as(&mut h, "again", true), "starting over is only from unreadable settings");
+        let mut h = harness();
+        assert!(!start_as(&mut h, "fresh", true), "nor from none at all");
     }
 
     #[test]

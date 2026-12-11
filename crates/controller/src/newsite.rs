@@ -108,21 +108,41 @@ pub async fn choices() -> Json<Value> {
 pub struct NewSite {
     country: Value,
     timezone: String,
+    /// Replace stored settings that are unreadable (and only those).
+    #[serde(default)]
+    start_over: bool,
+}
+
+/// Why a new site may not be started now: when there are settings, or stored ones that
+/// are unreadable (unless starting over, which is only for those).
+pub fn refusal(settings: bool, unreadable: bool, start_over: bool) -> Option<&'static str> {
+    if settings {
+        Some("apctl has settings already: a new site is only for a start without any")
+    } else if unreadable && !start_over {
+        Some("the stored settings are unreadable: restore a backup, import the settings again, or start over")
+    } else if !unreadable && start_over {
+        Some("there are no unreadable settings to start over from")
+    } else {
+        None
+    }
 }
 
 /// POST /api/settings/state/new: starts a new site, when there are no settings yet
-/// (an import or a restore replaces them; this never does).
+/// (an import or a restore replaces them; this does only to start over from stored
+/// settings that are unreadable, when asked to: see [`refusal`]).
 pub async fn create(State(s): State<AppState>, Json(b): Json<NewSite>) -> Result<Json<Value>, ApiError> {
-    if s.live.read().unwrap().state.is_some() {
-        return Err(ApiError::conflict("apctl has settings already: a new site is only for a start without any"));
+    let refused = {
+        let live = s.live.read().unwrap();
+        refusal(live.state.is_some(), live.without_settings(), b.start_over)
+    };
+    if let Some(why) = refused {
+        return Err(ApiError::conflict(why));
     }
     let state = state(&b.country, &b.timezone).map_err(ApiError::bad)?;
     // Checked again where the settings are stored: an import, or another new site,
     // may have come in since.
     let (tx, rx) = tokio::sync::oneshot::channel();
-    if !s.ask(crate::engine::Input::StartSite { ts: clock::now_ts(), state, done: tx }, rx).await? {
-        return Err(ApiError::conflict("apctl has settings already: a new site is only for a start without any"));
-    }
+    s.ask(crate::engine::Input::StartSite { ts: clock::now_ts(), state, start_over: b.start_over, done: tx }, rx).await?.map_err(ApiError::conflict)?;
     tracing::info!("started a new site");
     Ok(Json(json!({ "ok": true })))
 }
@@ -130,6 +150,21 @@ pub async fn create(State(s): State<AppState>, Json(b): Json<NewSite>) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_site_starts_from_none_and_starts_over_only_from_unreadable_settings() {
+        // (settings, unreadable, start over) → refused
+        for (settings, unreadable, start_over, refused) in [
+            (false, false, false, false),
+            (false, true, true, false),
+            (false, true, false, true),
+            (false, false, true, true),
+            (true, false, false, true),
+            (true, false, true, true),
+        ] {
+            assert_eq!(refusal(settings, unreadable, start_over).is_some(), refused, "{settings} {unreadable} {start_over}");
+        }
+    }
 
     #[test]
     fn a_new_site_renders_for_a_new_ap_with_fresh_secrets() {

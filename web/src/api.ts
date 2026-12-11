@@ -572,7 +572,9 @@ export const useNewSiteChoices = (enabled = true) =>
   useQuery({ queryKey: keys.newSiteChoices(), queryFn: getting<NewSiteChoices>("/api/settings/state/new"), enabled, staleTime: Infinity });
 
 /** Starts a new site: only when there are no settings yet. */
-export const createSite = (country: number, timezone: string) => send<{ ok: boolean }>("POST", "/api/settings/state/new", { country, timezone });
+/** Starts a new site; `startOver` replaces stored settings that are unreadable (and only those). */
+export const createSite = (country: number, timezone: string, startOver = false) =>
+  send<{ ok: boolean }>("POST", "/api/settings/state/new", { country, timezone, start_over: startOver });
 
 /** The most a backup upload may be (the server's limit). */
 export const MAX_BACKUP_IMPORT = 64 << 20;

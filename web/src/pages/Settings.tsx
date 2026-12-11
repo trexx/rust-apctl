@@ -1,4 +1,4 @@
-import { useCanEdit, useSettingsState } from "../api";
+import { useCanEdit, useSettingsState, useStatus } from "../api";
 import { QueryState } from "../components/common";
 import { Accounts } from "../components/Accounts";
 import { ImportSettings, NewSite } from "../components/GetStarted";
@@ -44,6 +44,8 @@ function ControllerSettings() {
   const state = useSettingsState();
   const canEdit = useCanEdit();
   const now = useNow();
+  // Stored settings that are unreadable get no new site here: the Overview offers to start over.
+  const unreadable = useStatus().data?.settings_unreadable !== false;
   const none = state.data !== undefined && !state.data.summary;
 
   return (
@@ -76,7 +78,7 @@ function ControllerSettings() {
         }
       </QueryState>
       {canEdit && <ImportSettings />}
-      {canEdit && none && <NewSite />}
+      {canEdit && none && !unreadable && <NewSite />}
     </div>
   );
 }

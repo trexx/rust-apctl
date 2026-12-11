@@ -1,4 +1,4 @@
-import { Suspense } from "react";
+import { Suspense, useState } from "react";
 import { Link } from "react-router";
 import {
   useActive,
@@ -40,7 +40,7 @@ import { TopTalkers } from "../components/insights/TopTalkers";
 import { useTimeSpan } from "../components/Chart";
 import { SpanScope } from "../components/span";
 import { ThreatBanner } from "../components/Threats";
-import { GetStarted } from "../components/GetStarted";
+import { GetStarted, NewSite } from "../components/GetStarted";
 import { lazyNamed } from "../lazy";
 
 /** An AP's firmware and address, as far as they are known. */
@@ -66,13 +66,15 @@ export function Overview() {
   const now = useNow();
   const settings = useSettingsState();
   const noSettings = settings.data !== undefined && !settings.data.summary;
+  const [startingOver, setStartingOver] = useState(false);
 
   if (!devices.data) return <QueryNote q={devices} />;
   const list = devices.data;
 
   return (
     <div className="page">
-      {canEdit && noSettings && <GetStarted />}
+      {/* Not over stored settings that are unreadable: the banner below says what to do. */}
+      {canEdit && noSettings && s && !s.settings_unreadable && <GetStarted />}
       <div className="stats">
         <Stat
           label="Access points"
@@ -112,8 +114,15 @@ export function Overview() {
         {s?.settings_unreadable && (
           <div className="banner banner-high">
             <b>The stored settings are unreadable</b>: apctl runs without
-            them. <Link to="/settings#backups">Restore a backup</Link> or
-            import the settings again.
+            them. <Link to="/settings#backups">Restore a backup</Link>,{" "}
+            <Link to="/settings">import the settings again</Link>, or start
+            over with a new site.{" "}
+            {canEdit && (
+              <button className="btn small" aria-expanded={startingOver} onClick={() => setStartingOver((v) => !v)}>
+                Start over…
+              </button>
+            )}
+            {canEdit && startingOver && <NewSite startOver />}
           </div>
         )}
         <ThreatBanner />
