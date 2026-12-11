@@ -2032,6 +2032,8 @@ export interface SiteSettings {
     x_ssh_auth_password_enabled: boolean;
     x_ssh_keys: SshKey[] | null;
   };
+  /** Controller-wide: whether the APs send Ubiquiti reports of reboots, faults and crashes (off when unset). */
+  super_mgmt: { enable_analytics: boolean };
   /** `debug` and `netconsole_enabled` as the APs are given them, as `mgmt`'s flags. */
   rsyslogd: {
     mode: "off" | "controller" | "server";

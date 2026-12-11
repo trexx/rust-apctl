@@ -11,7 +11,7 @@ import {
 } from "../form";
 import type { SettingsForm } from "../form";
 import { NTP_SERVERS, strayNetconsole } from "./form";
-import type { MgmtForm, NtpForm, SnmpForm, SyslogForm, TopForm } from "./form";
+import type { AnalyticsForm, MgmtForm, NtpForm, SnmpForm, SyslogForm, TopForm } from "./form";
 import { randomPassword } from "./randomPassword";
 
 /** A secret typed in the editor; it is sent only when set, and never shown back. */
@@ -52,6 +52,24 @@ export function CountryTimezone({
         />
       </Row>
     </>
+  );
+}
+
+export function Analytics({
+  analytics,
+}: {
+  analytics: SettingsForm<AnalyticsForm>;
+}) {
+  return (
+    <Row
+      label="Analytics"
+      hint="the APs send Ubiquiti reports of reboots, faults and crashes, with recent log lines"
+    >
+      <Toggle
+        {...analytics.bind("enable_analytics")}
+        label="Share with Ubiquiti"
+      />
+    </Row>
   );
 }
 

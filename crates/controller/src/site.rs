@@ -10,7 +10,7 @@ use std::sync::LazyLock;
 
 use crate::api::{ApiError, AppState, Json, Query};
 use crate::settings::Kind::{Bool, Enum, Int};
-use crate::settings::{COUNTRIES, Patch, PreviewQuery, band_name, copy_fields, country, dedup_in_order, docs, docs_mut, illegal_fixed_channel, mgmt_flag, num, pick, radio_width, record_label, setting, setting_mut, str_field, timezone};
+use crate::settings::{COUNTRIES, Patch, PreviewQuery, array_mut, band_name, copy_fields, country, dedup_in_order, docs, docs_mut, illegal_fixed_channel, mgmt_flag, num, pick, radio_width, record_label, setting, setting_mut, str_field, timezone};
 
 /// The servers automatic NTP stands for.
 const NTP_POOL: [&str; 4] = ["0.ubnt.pool.ntp.org", "1.ubnt.pool.ntp.org", "2.ubnt.pool.ntp.org", "3.ubnt.pool.ntp.org"];
@@ -42,15 +42,18 @@ fn reset_illegal_channels(state: &mut Value) -> Vec<String> {
 const SECRETS: &[&str] = &["x_ssh_password", "x_ssh_sha512passwd", "x_ssh_md5passwd", "x_password"];
 
 /// The `setting` documents [`apply_site`] can change (Channel AI's follows the country).
-const SITE_KEYS: [&str; 7] = ["mgmt", "rsyslogd", "ntp", "snmp", "country", "locale", "radio_ai"];
+const SITE_KEYS: [&str; 8] = ["mgmt", "super_mgmt", "rsyslogd", "ntp", "snmp", "country", "locale", "radio_ai"];
 
-/// Applies a patch: `{ mgmt: {...}, rsyslogd: {...}, snmp: {...}, ntp: {...}, country, timezone }`.
+/// Applies a patch: `{ mgmt: {...}, super_mgmt: {...}, rsyslogd: {...}, snmp: {...}, ntp: {...}, country, timezone }`.
 pub fn apply_site(state: &mut Value, p: &Value) -> Result<String, String> {
     let before = SITE_KEYS.map(|k| setting(state, k).clone());
     let rules_before = (country(state), mgmt_flag(state, "outdoor_mode_enabled"));
     let mut notes: Vec<String> = Vec::new();
     if !p["mgmt"].is_null() {
         site_mgmt(setting_mut(state, "mgmt"), &p["mgmt"], &mut notes)?;
+    }
+    if !p["super_mgmt"].is_null() {
+        site_analytics(state, &p["super_mgmt"])?;
     }
     if !p["rsyslogd"].is_null() {
         site_syslog(setting_mut(state, "rsyslogd"), &p["rsyslogd"])?;
@@ -122,6 +125,16 @@ fn site_mgmt(doc: &mut Value, m: &Value, notes: &mut Vec<String>) -> Result<(), 
         return Err("with password logins off, SSH needs at least one key".into());
     }
     Ok(())
+}
+
+/// Whether the APs send Ubiquiti their reports (`super_mgmt.enable_analytics`,
+/// `system.analytics.status` in their config): reboots, faults and crashes.
+fn site_analytics(state: &mut Value, m: &Value) -> Result<(), String> {
+    if setting(state, "super_mgmt").is_null() {
+        // Controller-wide, as the official controller keeps it: in no site.
+        array_mut(state, "setting").push(json!({ "key": "super_mgmt" }));
+    }
+    copy_fields(m, setting_mut(state, "super_mgmt"), &[("enable_analytics", Bool)])
 }
 
 /// Remote syslog and netconsole (`rsyslogd`).
@@ -385,6 +398,8 @@ fn site_view(state: &Value, secrets: bool) -> Value {
         "x_ssh_auth_password_enabled": flag(m, "x_ssh_auth_password_enabled", true), "x_ssh_bind_wildcard": flag(m, "x_ssh_bind_wildcard", false),
         "x_ssh_keys": m["x_ssh_keys"], "has_ssh_password": m["x_ssh_password"].as_str().is_some_and(|p| !p.is_empty()),
     });
+    // Off when unset, as the render (and the official controller) reads it.
+    let super_mgmt = json!({ "enable_analytics": flag(setting(state, "super_mgmt"), "enable_analytics", false) });
     let r = setting(state, "rsyslogd");
     let mut rsyslogd = Value::Object(pick(r, &["ip", "port", "netconsole_host", "netconsole_port"]));
     rsyslogd["debug"] = json!(flag(r, "debug", false));
@@ -406,7 +421,7 @@ fn site_view(state: &Value, secrets: bool) -> Value {
         "has_v3_password": sn["x_password"].as_str().is_some_and(|p| !p.is_empty()),
     });
     json!({
-        "mgmt": mgmt, "rsyslogd": rsyslogd, "ntp": ntp, "snmp": snmp,
+        "mgmt": mgmt, "super_mgmt": super_mgmt, "rsyslogd": rsyslogd, "ntp": ntp, "snmp": snmp,
         "country": country(state), "timezone": timezone(state),
     })
 }
@@ -482,6 +497,21 @@ mod tests {
         // A name given wins.
         edit(&mut s, json!({ "mgmt": { "x_ssh_keys": [{ "type": "ssh-ed25519", "key": a, "name": "renamed" }] } })).unwrap();
         assert_eq!(setting(&s, "mgmt")["x_ssh_keys"][0]["name"], "renamed");
+    }
+
+    #[test]
+    fn analytics_are_off_unless_turned_on_and_kept_for_the_whole_controller() {
+        let mut s = state();
+        assert_eq!(site_view(&s, true)["super_mgmt"]["enable_analytics"], false, "unset reads as off");
+        let what = edit(&mut s, json!({ "super_mgmt": { "enable_analytics": true } })).unwrap();
+        assert!(what.contains("super_mgmt.enable_analytics"), "{what}");
+        let doc = setting(&s, "super_mgmt");
+        assert_eq!((&doc["enable_analytics"], &doc["site_id"]), (&json!(true), &Value::Null), "made in no site");
+        assert_eq!(site_view(&s, true)["super_mgmt"]["enable_analytics"], true);
+        edit(&mut s, json!({ "super_mgmt": { "enable_analytics": false } })).unwrap();
+        assert_eq!(setting(&s, "super_mgmt")["enable_analytics"], false);
+        assert_eq!(s["setting"].as_array().unwrap().iter().filter(|d| d["key"] == "super_mgmt").count(), 1);
+        assert!(edit(&mut s, json!({ "super_mgmt": { "enable_analytics": "yes" } })).is_err());
     }
 
     #[test]
