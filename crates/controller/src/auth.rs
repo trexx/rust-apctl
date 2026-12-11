@@ -106,12 +106,12 @@ impl Users {
     /// and `#` comments aside). A line that is not `username:hash` stops the start.
     /// Lines that could never log in (no username, a hash other than Argon2) are skipped
     /// with a warning, as `--keys` does with its entries, and any account after the
-    /// first is ignored, all named in one warning; a file left without an account then
+    /// first is ignored, with one warning; a file left without an account then
     /// is an error, not read-only mode.
     pub fn load(path: &Path) -> Result<Users> {
         let text = std::fs::read_to_string(path).with_context(|| format!("reading users from {}", path.display()))?;
         let mut users = Users { source: Source::File(path.to_path_buf()), ..Users::default() };
-        let (mut skipped, mut used, mut ignored) = (0, 0, Vec::new());
+        let (mut skipped, mut used, mut others) = (0, 0, false);
         for (n, line) in text.lines().enumerate() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -129,15 +129,15 @@ impl Users {
                 used = n + 1;
                 continue;
             } else {
-                // Named all together, below.
-                ignored.push(format!("{user:?} (line {})", n + 1));
+                // Warned of once, below.
+                others = true;
                 continue;
             };
             tracing::warn!("{at}: skipped {why}");
             skipped += 1;
         }
-        if let (Some(name), false) = (users.name(), ignored.is_empty()) {
-            tracing::warn!("{}: apctl has one account: using {name:?} (line {used}), ignoring {}", path.display(), ignored.join(", "));
+        if let (Some(name), true) = (users.name(), others) {
+            tracing::warn!("{}: using {name:?} (line {used}); the other accounts are ignored", path.display());
         }
         if users.is_empty() && skipped > 0 {
             bail!("{}: no account can log in (see the warnings above)", path.display());
