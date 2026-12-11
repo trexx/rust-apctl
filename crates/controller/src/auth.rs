@@ -120,14 +120,14 @@ impl Users {
             let Some((user, hash)) = line.split_once(':') else { bail!("{at}: expected username:hash") };
             let parsed = PasswordHash::new(hash).map_err(|e| anyhow::anyhow!("{at}: invalid hash: {e}"))?;
             let why = if user.is_empty() {
-                Some("no username".to_string())
+                Some("a line with no username".to_string())
             } else if argon2::Algorithm::try_from(parsed.algorithm.as_str()).is_err() {
-                Some(format!("{user:?} has a {} hash, and only Argon2 ones can log in (see apctl hash-password)", parsed.algorithm.as_str()))
+                Some(format!("{user:?}, not an Argon2 hash (see apctl hash-password)"))
             } else {
-                users.name().map(|first| format!("{user:?} is a second account: apctl has one, {first:?} (the first line counts)"))
+                users.name().map(|first| format!("{user:?}, only the first account ({first:?}) is used"))
             };
             if let Some(why) = why {
-                tracing::warn!("{at}: skipping the line: {why}");
+                tracing::warn!("{at}: skipped {why}");
                 skipped += 1;
                 continue;
             }
