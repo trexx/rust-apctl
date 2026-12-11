@@ -439,7 +439,8 @@ pub const AP: Table = Table {
     keys: &["mac"],
     texts: &[],
     settings: &[],
-    gauges: &["cpu", "mem", "load1", "load5", "load15", "mem_used", "mem_total", "uptime", "satisfaction", "num_sta"],
+    // The gateway's round trip, jitter (ms) and loss (%) as the AP pings it.
+    gauges: &["cpu", "mem", "load1", "load5", "load15", "mem_used", "mem_total", "uptime", "satisfaction", "num_sta", "gw_latency", "gw_jitter", "gw_loss"],
     counters: &[],
     raw_per: None,
 };
@@ -458,7 +459,8 @@ pub const RADIO: Table = Table {
     texts: &[],
     settings: &["channel", "bw", "tx_power"],
     gauges: &["cu_total", "cu_self_rx", "cu_self_tx", "cu_interf", "noise_floor", "num_sta"],
-    counters: &["tx_packets", "tx_retries"],
+    // Driver counters: transmit and carrier-sense timeouts, radio resets.
+    counters: &["tx_packets", "tx_retries", "tx_timeouts", "cs_timeouts", "resets"],
     raw_per: None,
 };
 pub const VAP: Table = Table {
@@ -478,7 +480,8 @@ pub const CLIENT: Table = Table {
     keys: &["mac"],
     texts: &["ap_mac", "bssid", "essid", "radio", "wifi_gen"],
     settings: &["channel"],
-    gauges: &["signal", "noise", "tx_rate", "rx_rate", "satisfaction", "latency_avg"],
+    // `latency_avg`: Wi-Fi transmit latency, in µs; the TCP round trips are in ms.
+    gauges: &["signal", "noise", "tx_rate", "rx_rate", "satisfaction", "latency_avg", "tcp_tx_latency", "tcp_rx_latency"],
     counters: &["tx_bytes", "rx_bytes", "tx_packets", "rx_packets", "tx_retries", "mcast_tx_pkts", "mcast_rx_pkts", "wifi_tx_attempts", "wifi_tx_dropped"],
     raw_per: Some("ap_mac"),
 };
@@ -2422,6 +2425,8 @@ mod tests {
                 let mut values = vec![Value::Text(mac.into()), Value::Text(radio.into())];
                 values.extend(std::iter::repeat_n(Value::Null, RADIO.width() - values.len() - RADIO.counters.len()));
                 values.extend([Value::Real(packets), Value::Real(retries)]);
+                // The driver counters, unreported.
+                values.extend(std::iter::repeat_n(Value::Null, RADIO.counters.len() - 2));
                 rows.push(Write::Metric { table: &RADIO, ts: RUN.0 + t + 3 + n as Ts, values });
             }
         }

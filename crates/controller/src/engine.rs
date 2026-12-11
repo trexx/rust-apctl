@@ -2087,10 +2087,14 @@ impl Engine {
         let a = &s.ap;
         // Its clients: unknown, not none, without a VAP table.
         let num_sta = s.has_vap_table.then_some(s.clients.len() as i64);
+        let gw = a.gateway.as_ref();
         self.writer.send(Write::Metric {
             table: &store::AP,
             ts,
-            values: vec![mac(), a.cpu.into(), a.mem.into(), a.load1.into(), a.load5.into(), a.load15.into(), a.mem_used.into(), a.mem_total.into(), a.uptime.into(), a.satisfaction.into(), num_sta.into()],
+            values: vec![
+                mac(), a.cpu.into(), a.mem.into(), a.load1.into(), a.load5.into(), a.load15.into(), a.mem_used.into(), a.mem_total.into(), a.uptime.into(), a.satisfaction.into(), num_sta.into(),
+                gw.and_then(|g| g.latency_ms).into(), gw.and_then(|g| g.jitter_ms).into(), gw.and_then(|g| g.loss_pct).into(),
+            ],
         });
         if let Some(u) = &s.uplink {
             self.writer.send(Write::Metric {
@@ -2109,6 +2113,7 @@ impl Engine {
                 values: vec![
                     mac(), Sql::Text(r.radio.clone()), r.channel.into(), r.bw.into(), r.tx_power.into(), r.cu_total.into(), r.cu_self_rx.into(),
                     r.cu_self_tx.into(), r.cu_interf.into(), r.noise_floor.into(), Sql::Integer(r.num_sta), r.tx_packets.into(), r.tx_retries.into(),
+                    r.tx_timeouts.into(), r.cs_timeouts.into(), r.resets.into(),
                 ],
             });
         }
@@ -2241,6 +2246,7 @@ impl Engine {
                     Sql::Text(c.mac.to_string()), mac(), Sql::Text(c.bssid.clone()), c.essid.clone().into(), c.radio.clone().into(), c.wifi_gen.map(str::to_string).into(),
                     c.channel.into(),
                     c.signal.into(), c.noise.into(), c.tx_rate.into(), c.rx_rate.into(), c.satisfaction.into(), c.latency_avg.into(),
+                    c.tcp_tx_latency.into(), c.tcp_rx_latency.into(),
                     c.tx_bytes.into(), c.rx_bytes.into(), c.tx_packets.into(), c.rx_packets.into(), c.tx_retries.into(),
                     t.map(|t| t.tx_pkts).into(), t.map(|t| t.rx_pkts).into(), c.wifi_tx_attempts.into(), c.wifi_tx_dropped.into(),
                 ],
@@ -3462,9 +3468,9 @@ mod tests {
         // Of the snapshot, what the AP's page reads: no clients (they come beside it), nothing only apctl reads.
         let s = &v["snapshot"];
         assert_eq!(keys(s), "ap radios uplink vaps");
-        assert_eq!(keys(&s["ap"]), "cpu hostname ip load1 load15 load5 mem mem_total mem_used model model_display satisfaction uptime version");
+        assert_eq!(keys(&s["ap"]), "cpu flash_wear gateway hostname inform_errors ip load1 load15 load5 mem mem_total mem_used model model_display satisfaction uptime version");
         assert_eq!(keys(&s["uplink"]), "full_duplex ifname rx_bytes rx_packets speed tx_bytes tx_packets up");
-        assert_eq!(keys(&s["radios"][0]), "antenna_gain bw channel cu_interf cu_self_rx cu_self_tx cu_total max_txpower min_txpower noise_floor radio tx_power");
+        assert_eq!(keys(&s["radios"][0]), "antenna_gain bw channel cs_timeouts cu_interf cu_self_rx cu_self_tx cu_total max_txpower min_txpower noise_floor radio resets scan_failed tx_power tx_timeouts");
         assert_eq!(
             keys(&s["vaps"][0]),
             "avg_client_signal bssid channel essid num_sta radio rx_bcast rx_bytes rx_mcast rx_packets satisfaction tx_bcast tx_bytes tx_dropped \

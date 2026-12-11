@@ -12,7 +12,7 @@ import {
   useSeries,
   useSiteTop,
 } from "../api";
-import type { TimeSpan } from "../api";
+import type { InformError, TimeSpan } from "../api";
 import { COLORS, Chart, SpanPage, useTimeSpan } from "../components/Chart";
 import {
   Dot,
@@ -30,6 +30,7 @@ import {
   bandChannel,
   bytes,
   canonicalMac,
+  clock,
   compact,
   duration,
   moved,
@@ -176,7 +177,24 @@ function DevicePage({ mac }: { mac: string }) {
             sub={`${bytes(up.rx_bytes)} received, ${bytes(up.tx_bytes)} sent · packets ${compact(up.rx_packets)} in, ${compact(up.tx_packets)} out · since start`}
           />
         )}
+        {ap.gateway && (
+          <Stat
+            label="Gateway"
+            value={ms(ap.gateway.latency_ms)}
+            sub={`jitter ${ms(ap.gateway.jitter_ms)} · loss ${lossText(ap.gateway.loss_pct)}${ap.gateway.address ? ` · ${ap.gateway.address}` : ""}`}
+          />
+        )}
+        {ap.flash_wear != null && (
+          <Stat
+            label="Flash wear"
+            value={wearText(ap.flash_wear)}
+            sub="of its storage's life used, as it estimates"
+          />
+        )}
       </div>
+      {ap.inform_errors.length > 0 && (
+        <InformErrors errors={ap.inform_errors} />
+      )}
 
       <div className="grid2">
         <ApCharts mac={mac} range={range} />
@@ -310,8 +328,63 @@ function DeviceLogs({ mac }: { mac: string }) {
   );
 }
 
+/** Milliseconds, to a tenth below 10. */
+const ms = (v: number | null) =>
+  v == null ? "—" : `${v.toFixed(v < 10 ? 1 : 0)} ms`;
+
+const lossText = (v: number | null) =>
+  v == null ? "—" : `${v.toFixed(v < 1 ? 2 : 1)}%`;
+
+/** The eMMC's estimate, a tenth of its life per step. */
+function wearText(level: number) {
+  if (level >= 11) return "past its life";
+  return `${(level - 1) * 10}–${level * 10}%`;
+}
+
+/** The AP's own record of failing to reach its controller. */
+function InformErrors({ errors }: { errors: InformError[] }) {
+  const now = useNow();
+  return (
+    <div className="panel">
+      <div className="panel-head">
+        <b>Failures to reach the controller</b>
+        <span className="muted small">
+          as the AP recorded them (its last few)
+        </span>
+      </div>
+      <table className="table">
+        <THead columns={["When", "Reason", "Detail"]} />
+        <tbody>
+          {errors.map((e, i) => (
+            <tr key={i}>
+              <td>
+                {e.at == null ? (
+                  <span className="muted">clock not set</span>
+                ) : (
+                  <>
+                    {clock(e.at, now)}{" "}
+                    <span className="muted">({ago(e.at, now)})</span>
+                  </>
+                )}
+              </td>
+              <td>{e.reason ?? "—"}</td>
+              <td className="muted small">{e.detail ?? ""}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
 function ApCharts({ mac, range }: { mac: string; range: TimeSpan }) {
-  const s = useSeries("ap", mac, range, ["cpu", "mem", "num_sta"]);
+  const s = useSeries("ap", mac, range, [
+    "cpu",
+    "mem",
+    "num_sta",
+    "gw_latency",
+    "gw_jitter",
+  ]);
   return (
     <QueryState q={s} panel>
       {({ ts, fields: f }) => (
@@ -341,6 +414,23 @@ function ApCharts({ mac, range }: { mac: string; range: TimeSpan }) {
                 color: COLORS.green,
                 fill: true,
               },
+            ]}
+          />
+          <Chart
+            title="Gateway round trip"
+            ts={ts}
+            maxGap={SERIES_GAP}
+            height={120}
+            min={0}
+            format={(v) => ms(v)}
+            series={[
+              {
+                label: "Latency",
+                values: f.gw_latency,
+                color: COLORS.teal,
+                fill: true,
+              },
+              { label: "Jitter", values: f.gw_jitter, color: COLORS.orange },
             ]}
           />
         </div>

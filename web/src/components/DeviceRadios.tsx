@@ -80,6 +80,10 @@ function SignalDistribution({ clients }: { clients: ListedClientView[] }) {
   );
 }
 
+/** "1 reset", "3 resets", "— resets". */
+const count = (n: number | null, what: string) =>
+  `${n === null ? "—" : compact(n)} ${what}${n === 1 ? "" : "s"}`;
+
 export function RadioPanel({
   mac,
   radio,
@@ -183,6 +187,25 @@ export function RadioPanel({
             · to clients {compact(sum("tx_mcast") + sum("tx_bcast"))}, from
             clients {compact(sum("rx_mcast") + sum("rx_bcast"))}
           </span>
+        </dd>
+        <dt>Driver</dt>
+        <dd>
+          {radio.resets === null &&
+          radio.tx_timeouts === null &&
+          radio.cs_timeouts === null ? (
+            "—"
+          ) : (
+            <span
+              title="Carrier-sense timeouts: the channel never fell quiet enough to send. Many a second suggest interference."
+            >
+              {count(radio.resets, "reset")} ·{" "}
+              {count(radio.tx_timeouts, "TX timeout")} ·{" "}
+              {count(radio.cs_timeouts, "carrier-sense timeout")}
+            </span>
+          )}
+          {radio.scan_failed && (
+            <span className={toneClass("warn")}> · the last spectrum scan failed</span>
+          )}
         </dd>
         <dt>Clients ({clients.length})</dt>
         <dd>

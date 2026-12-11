@@ -17,7 +17,7 @@ const CATEGORIES: [AlertCategory, string, string][] = [
   [
     "health",
     "Wi-Fi health",
-    "Sustained high retries, channel use or interference, or clients failing to connect.",
+    "Sustained high retries, channel use, interference or radio timeouts, or clients failing to connect.",
   ],
   [
     "changes",

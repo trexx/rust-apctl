@@ -76,6 +76,9 @@ function retryPct(
 }
 
 /** Keyed by MAC: nothing typed or shown for one client carries over to the next. */
+/** Milliseconds, or "—". */
+const msText = (v: number | null) => (v === null ? "—" : `${v} ms`);
+
 export function Client() {
   const typed = useParams().mac ?? "";
   const { search } = useLocation();
@@ -106,6 +109,8 @@ function ClientPage({ mac }: { mac: string }) {
     "wifi_tx_attempts",
     "wifi_tx_dropped",
     "latency_avg",
+    "tcp_tx_latency",
+    "tcp_rx_latency",
   ]);
 
   // The client list and this client's view come from the same live view, so
@@ -195,7 +200,11 @@ function ClientPage({ mac }: { mac: string }) {
           <Stat
             label="Signal"
             value={c.connected ? <Signal dbm={s.signal} /> : "—"}
-            sub={c.connected ? `noise ${dbm(s.noise)}` : ""}
+            sub={
+              c.connected
+                ? `noise ${dbm(s.noise)}${s.power_save ? " · power saving" : ""}`
+                : ""
+            }
           />
           <Stat
             label="Rate (down/up)"
@@ -215,6 +224,14 @@ function ClientPage({ mac }: { mac: string }) {
             }
             sub="of transmissions, over its AP's last reports"
           />
+          {c.connected &&
+            (s.tcp_tx_latency !== null || s.tcp_rx_latency !== null) && (
+              <Stat
+                label="TCP round trip (down/up)"
+                value={`${msText(s.tcp_tx_latency)} / ${msText(s.tcp_rx_latency)}`}
+                sub="as its AP measures its connections"
+              />
+            )}
           <Stat
             label={c.connected ? "Session" : "Last session"}
             value={duration(s.uptime)}
@@ -264,6 +281,32 @@ function ClientPage({ mac }: { mac: string }) {
                   },
                 ]}
               />
+              <Chart
+                title="Latency"
+                ts={ts}
+                maxGap={SERIES_GAP}
+                min={0}
+                format={(v) => `${tenths(v)} ms`}
+                series={[
+                  {
+                    label: "TCP down",
+                    values: f.tcp_tx_latency,
+                    color: COLORS.blue,
+                  },
+                  {
+                    label: "TCP up",
+                    values: f.tcp_rx_latency,
+                    color: COLORS.purple,
+                  },
+                  {
+                    // The AP reports it in µs.
+                    label: "Wi-Fi transmit",
+                    values: f.latency_avg,
+                    scale: 0.001,
+                    color: COLORS.teal,
+                  },
+                ]}
+              />
             </div>
             <div className="panel">
               <Chart
@@ -290,7 +333,7 @@ function ClientPage({ mac }: { mac: string }) {
                 ]}
               />
               <Chart
-                title="Retries and latency"
+                title="TX retries"
                 ts={ts}
                 maxGap={SERIES_GAP}
                 format={tenths}
@@ -299,11 +342,6 @@ function ClientPage({ mac }: { mac: string }) {
                     label: "TX retries/s",
                     values: f.tx_retries,
                     color: COLORS.orange,
-                  },
-                  {
-                    label: "Latency (ms)",
-                    values: f.latency_avg,
-                    color: COLORS.teal,
                   },
                 ]}
               />
@@ -495,6 +533,19 @@ function ClientMulticast({
             <p className="small">
               <span className="muted">Services it uses or announces: </span>
               {services.join(", ")}
+            </p>
+          )}
+          {m.suppressor.length > 0 && (
+            <p className="small">
+              <span className="muted">
+                Storm suppression (packets dropped above the AP's limit):{" "}
+              </span>
+              {m.suppressor
+                .map(
+                  (x) =>
+                    `${x.class} ${compact(x.drops)} dropped (limit ${x.ceiling_pps ?? "—"}/s, usual ${x.baseline_pps === null ? "—" : x.baseline_pps.toFixed(1)}/s)`,
+                )
+                .join(" · ")}
             </p>
           )}
         </div>
