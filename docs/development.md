@@ -48,6 +48,8 @@ captures that are not in this repository ([captures.md](captures.md)). They read
 
 - **Test** (`test.yml`), on pull requests and pushes to `main`: `scripts/check.sh`, its
   `--web` check and the `--e2e` browser tests, without the capture fixtures.
+- **Container check** (`container-check.yml`), on pull requests and pushes to `main`:
+  hadolint on every Dockerfile, through the shared trexx/actions workflow.
 - **Image** (`image.yml`), when the Dockerfile, the Cargo manifests or the lock files
   change: builds the runtime image and the capture sidecar without publishing them, and
   checks that each runs (`scripts/image-check.sh` for apctl).
