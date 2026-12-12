@@ -1,6 +1,6 @@
 //! A made-up site for demos, screenshots and UI work: three access points and
 //! their clients over a day, written as a pcap stream that apctl's shadow mode
-//! reads like a capture of real traffic. The README's Demo section runs it.
+//! reads like a capture of real traffic. The demo in docs/development.md runs it.
 //!
 //! Everything is generated: names, MACs (real manufacturer prefixes so clients
 //! get vendor names, made-up device parts), keys, neighbours and the routine.

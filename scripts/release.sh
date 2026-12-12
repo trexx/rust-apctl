@@ -13,8 +13,8 @@
 # waits for the tag's Build run (which tests the published images) to pass, and pins
 # its digest. The Build run is checked with gh; without gh that is left out, with a note.
 #
-# The version must match crates/controller/Cargo.toml, and README.md must name its
-# image. Stops at the first failure.
+# The version must match crates/controller/Cargo.toml, and docs/kubernetes.md must
+# name its image. Stops at the first failure.
 #
 # The checks need the capture fixtures ($APCTL_TESTDATA/2026-10-12-u6m-8.8.11, see
 # docs/captures.md): the tests built on them, the rendered-config goldens among them,
@@ -75,9 +75,9 @@ if [ "$crate" != "$version" ]; then
   echo "crates/controller/Cargo.toml says $crate, not $version" >&2
   exit 1
 fi
-# The README's Kubernetes example names the image of the latest release.
-if ! grep -Eq "rust-apctl:${version//./\\.}([^0-9A-Za-z.-]|$)" README.md; then
-  echo "README.md does not name rust-apctl:$version; update its image line" >&2
+# The Kubernetes example names the image of the latest release.
+if ! grep -Eq "rust-apctl:${version//./\\.}([^0-9A-Za-z.-]|$)" docs/kubernetes.md; then
+  echo "docs/kubernetes.md does not name rust-apctl:$version; update its image line" >&2
   exit 1
 fi
 
