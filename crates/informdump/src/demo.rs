@@ -559,8 +559,8 @@ impl Sim {
                 "satisfaction": sat, "satisfaction_reason": 0, "anomalies": if sat < 70 { 1 } else { 0 },
                 "nss": if c.kind == Kind::Iot { 1 } else { 2 },
                 "is_11ax": ax, "is_11ac": na, "is_11n": true, "is_11r": !c.iot, "vlan_id": 1,
-                // In µs, as the AP reports it.
-                "wifi_tx_latency_mov": { "avg": if signal < -70 { 12_000 } else { 2000 }, "max": 40_000, "min": 0 },
+                // `avg` in ms and `max` in µs, as the AP reports them.
+                "wifi_tx_latency_mov": { "avg": if signal < -70 { 12 } else { 2 }, "max": 40_000, "min": 0 },
                 // TCP round trips in ms (-1 without samples), longer on a weak link.
                 "tx_tcp_stats": { "lat_avg": if signal < -72 { self.rng.range(40, 90) } else { self.rng.range(6, 20) }, "lat_samples": 12 },
                 "rx_tcp_stats": if c.kind == Kind::Iot { json!({ "lat_avg": -1, "lat_samples": 0 }) } else { json!({ "lat_avg": self.rng.range(8, 30), "lat_samples": 5 }) },

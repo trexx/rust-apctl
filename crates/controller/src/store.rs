@@ -480,7 +480,8 @@ pub const CLIENT: Table = Table {
     keys: &["mac"],
     texts: &["ap_mac", "bssid", "essid", "radio", "wifi_gen"],
     settings: &["channel"],
-    // `latency_avg`: Wi-Fi transmit latency, in µs; the TCP round trips are in ms.
+    // `latency_avg`: Wi-Fi transmit latency, in ms (the AP's `wifi_tx_latency_mov.avg`; only
+    // its `max` is in µs), as the TCP round trips are.
     gauges: &["signal", "noise", "tx_rate", "rx_rate", "satisfaction", "latency_avg", "tcp_tx_latency", "tcp_rx_latency"],
     counters: &["tx_bytes", "rx_bytes", "tx_packets", "rx_packets", "tx_retries", "mcast_tx_pkts", "mcast_rx_pkts", "wifi_tx_attempts", "wifi_tx_dropped"],
     raw_per: Some("ap_mac"),

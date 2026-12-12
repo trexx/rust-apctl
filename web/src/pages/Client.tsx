@@ -299,10 +299,9 @@ function ClientPage({ mac }: { mac: string }) {
                     color: COLORS.purple,
                   },
                   {
-                    // The AP reports it in µs.
+                    // In ms, as the AP reports its average (its `max` is in µs).
                     label: "Wi-Fi transmit",
                     values: f.latency_avg,
-                    scale: 0.001,
                     color: COLORS.teal,
                   },
                 ]}
