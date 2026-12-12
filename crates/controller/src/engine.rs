@@ -3500,15 +3500,18 @@ mod tests {
     fn a_short_inform_keeps_the_ap_figures_it_does_not_carry() {
         let mut h = harness();
         let mut full = inform(AP1, 1000, &[]);
-        let figures = json!({ "system-stats": { "cpu": "12.5", "mem": "40" }, "sys_stats": { "loadavg_1": "0.5" }, "satisfaction": 98, "emmc_wear_level": 2, "version": "8.8.11" });
+        let gateway = |state: &str| json!({ "targets": [{ "family": "ipv4", "type": "gateway", "state": state, "latency_us_ema": 500, "jitter_us_ema": 60, "loss_pcm_ema": 30 }] });
+        let figures = json!({ "system-stats": { "cpu": "12.5", "mem": "40" }, "sys_stats": { "loadavg_1": "0.5" }, "satisfaction": 98, "emmc_wear_level": 2, "version": "8.8.11", "pathmon": gateway("reachable") });
         full.as_object_mut().unwrap().extend(figures.as_object().unwrap().clone());
         h.engine.handle(Input::Inform { ts: 0, payload: full });
-        // One without a VAP table (as a notification is): its own uptime and version are taken.
-        h.engine.handle(Input::Inform { ts: 5, payload: json!({ "mac": AP1, "uptime": 1005, "version": "8.8.12" }) });
+        assert!(h.live.read().unwrap().devices[&AP1.parse().unwrap()].snapshot.ap.gateway.is_some());
+        // One without a VAP table (as a notification is): its own uptime, version and
+        // gateway (not measured yet, after the AP's gateway changed) are taken.
+        h.engine.handle(Input::Inform { ts: 5, payload: json!({ "mac": AP1, "uptime": 1005, "version": "8.8.12", "pathmon": gateway("pending") }) });
         let live = h.live.read().unwrap();
         let ap = &live.devices[&AP1.parse().unwrap()].snapshot.ap;
         assert_eq!((ap.cpu, ap.mem, ap.load1, ap.satisfaction, ap.flash_wear), (Some(12.5), Some(40.0), Some(0.5), Some(98), Some(2)), "kept from the full inform");
-        assert_eq!((ap.uptime, ap.version.as_deref()), (Some(1005), Some("8.8.12")), "the short inform's own");
+        assert_eq!((ap.uptime, ap.version.as_deref(), &ap.gateway), (Some(1005), Some("8.8.12"), &None), "the short inform's own");
     }
 
     #[test]

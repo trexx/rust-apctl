@@ -520,8 +520,11 @@ struct RadioHealth {
     pub attempts: f64,
     pub utilisation: Option<f64>,
     pub interference: Option<f64>,
+    /// Whether the radio reported its timeout counters in the window.
+    pub timeouts_reported: bool,
     /// The higher of the driver's transmit and carrier-sense timeouts per second;
-    /// `None` without them (older apctl data) or for a radio not judged.
+    /// `None` without them (older apctl data, a counter that only started again) or
+    /// for a radio not judged.
     pub timeouts: Option<f64>,
 }
 
@@ -557,18 +560,23 @@ fn radio_checks(h: &RadioHealth) -> [Check; 4] {
 /// The driver's timeout counters, for [`radio_health`].
 const TIMEOUTS: [&str; 2] = ["tx_timeouts", "cs_timeouts"];
 
-/// The higher of a radio's two timeout rates over the intervals that end in the
-/// window, leaving out those where a counter started again (the AP restarted);
-/// `None` without any interval that has both counters.
-fn timeout_rate(samples: &crate::series::Samples, from: Ts) -> Option<f64> {
-    let (mut counts, mut secs) = ([0.0; 2], 0.0);
-    for d in crate::series::deltas(samples, from).filter(|d| !d.fell(0) && !d.fell(1)) {
-        let (Some(tx), Some(cs)) = (d.inc(0), d.inc(1)) else { continue };
-        counts[0] += tx;
-        counts[1] += cs;
-        secs += d.dt;
+/// Whether a radio reported its timeout counters over the intervals that end in the
+/// window, and the higher of its two rates: each counter's over the intervals it has,
+/// leaving out those where it started again (the AP restarted), so that a radio that
+/// reports only one is judged by that one. `None` without any such interval.
+fn timeout_rate(samples: &crate::series::Samples, from: Ts) -> (bool, Option<f64>) {
+    let (mut reported, mut counts, mut secs) = (false, [0.0; 2], [0.0; 2]);
+    for d in crate::series::deltas(samples, from) {
+        for i in 0..TIMEOUTS.len() {
+            let Some(n) = d.inc(i) else { continue };
+            reported = true;
+            if !d.fell(i) {
+                counts[i] += n;
+                secs[i] += d.dt;
+            }
+        }
     }
-    (secs > 0.0).then(|| counts[0].max(counts[1]) / secs)
+    (reported, (0..TIMEOUTS.len()).filter(|&i| secs[i] > 0.0).map(|i| counts[i] / secs[i]).reduce(f64::max))
 }
 
 /// Each radio's channel use since `?1`, for [`radio_health`]. The upper bound
@@ -605,7 +613,7 @@ async fn radio_health(store: &Arc<Store>, now: Ts) -> anyhow::Result<HashMap<(Ma
             for (ex, samples) in crate::series::load(c, spec, 0, from, now)?.values() {
                 let Ok(mac) = ex[0].parse() else { continue };
                 if let Some(h) = out.get_mut(&(mac, ex[1].clone())) {
-                    h.timeouts = timeout_rate(samples, from);
+                    (h.timeouts_reported, h.timeouts) = timeout_rate(samples, from);
                 }
             }
             // Retries from the SSIDs' counters, counted as the other views count them,
@@ -994,9 +1002,10 @@ impl Watcher {
                 let k = (key, Entity::Radio(mac, radio.clone()));
                 let Some(v) = value else {
                     // Retries reported but not judged, for too little traffic or for not
-                    // having reported through the window (just back): an alert open for
-                    // the radio stays as it is.
-                    if key == Key::HighRetries && h.retries_reported {
+                    // having reported through the window (just back), or timeouts reported
+                    // but not judged (their counters only started again): an alert open
+                    // for the radio stays as it is.
+                    if (key == Key::HighRetries && h.retries_reported) || (key == Key::RadioTimeouts && h.timeouts_reported) {
                         judged.insert(k);
                     }
                     continue;
@@ -2229,11 +2238,16 @@ mod tests {
             row("ng", now - 900 + i * 60, Some(5000 + since), Some(90_000 * i64::from(i < 8) + since * 15));
             // Data from before apctl kept them.
             row("na", now - 900 + i * 60, None, None);
+            // A driver with only carrier-sense timeouts, 20 a second.
+            row("6e", now - 900 + i * 60, None, Some(i * 60 * 20));
         }
         flushed(&w.book.writer);
         let h = radio_health(&w.store, now).await.unwrap();
-        let of = |radio: &str| h[&("02:00:00:00:00:01".parse().unwrap(), radio.to_string())].timeouts;
-        assert_eq!((of("ng"), of("na")), (Some(15.0), None));
+        let of = |radio: &str| {
+            let h = &h[&("02:00:00:00:00:01".parse().unwrap(), radio.to_string())];
+            (h.timeouts_reported, h.timeouts)
+        };
+        assert_eq!((of("ng"), of("na"), of("6e")), ((true, Some(15.0)), (false, None), (true, Some(20.0))));
     }
 
     #[tokio::test]
@@ -2250,6 +2264,24 @@ mod tests {
         assert!(told(&mut rx).is_empty(), "7/s is between the two thresholds");
         w.judge_radios(1120, radio(2.0), &set, &set);
         assert_eq!(told(&mut rx), [("resolved", "radio_timeouts")]);
+        // Open, then the counters only start again (the AP restarted): it stays open,
+        // until the radio no longer reports them at all.
+        let key = (Key::RadioTimeouts, Entity::Radio(ap, "ng".into()));
+        w.judge_radios(1200 + HEALTH_COOLDOWN, radio(12.0), &set, &set);
+        assert_eq!(told(&mut rx), [("raised", "radio_timeouts")]);
+        let unjudged = |reported| HashMap::from([((ap, "ng".to_string()), RadioHealth { timeouts_reported: reported, utilisation: Some(10.0), ..Default::default() })]);
+        let mut at = 1200 + HEALTH_COOLDOWN;
+        for _ in 0..HEALTH_STALE_CHECKS {
+            at += 60;
+            w.judge_radios(at, unjudged(true), &set, &set);
+        }
+        assert!(told(&mut rx).is_empty() && w.book.open.contains_key(&key), "reported, not judged: kept");
+        for _ in 0..HEALTH_STALE_CHECKS {
+            at += 60;
+            w.judge_radios(at, unjudged(false), &set, &set);
+        }
+        assert_eq!(told(&mut rx), [("resolved", "radio_timeouts")]);
+        assert!(!w.book.open.contains_key(&key));
     }
 
     #[test]
@@ -2268,7 +2300,7 @@ mod tests {
 
     #[test]
     fn radio_thresholds_need_enough_traffic() {
-        let quiet = RadioHealth { retries_reported: true, retry_pct: Some(60.0), attempts: 100.0, utilisation: Some(10.0), interference: None, timeouts: None };
+        let quiet = RadioHealth { retries_reported: true, retry_pct: Some(60.0), attempts: 100.0, utilisation: Some(10.0), interference: None, timeouts_reported: false, timeouts: None };
         let checks = radio_checks(&quiet);
         assert_eq!(checks[0].value, None, "a few retries on an idle radio are not a problem");
         let busy = RadioHealth { retry_pct: Some(30.0), attempts: 5000.0, ..quiet };

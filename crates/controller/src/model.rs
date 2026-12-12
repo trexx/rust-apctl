@@ -116,18 +116,20 @@ pub struct ApSample {
 impl ApSample {
     /// Takes, from the AP's figures before, those this inform does not carry: one
     /// without a VAP table (a notification) has no CPU, memory, load, satisfaction or
-    /// flash wear, which should not blank until the next full inform.
+    /// flash wear, which should not blank until the next full inform. Not its gateway:
+    /// a short inform carries the AP's `pathmon`, and no figures there mean none yet.
     pub fn keep_missing(&mut self, before: ApSample) {
         let ApSample {
             mac: _, ts: _, hostname, model, model_display, version, ip, serial, hash_id, cfgversion, uptime, cpu, mem, load1, load5, load15, mem_total, mem_used,
-            satisfaction, flash_wear, gateway,
-            // The inform's own list, empty or not: every inform carries it.
+            satisfaction, flash_wear,
+            // The inform's own, empty or not: every inform carries them.
+            gateway: _,
             inform_errors: _,
         } = before;
         macro_rules! keep {
             ($($f:ident),*) => { $( if self.$f.is_none() { self.$f = $f; } )* };
         }
-        keep!(hostname, model, model_display, version, ip, serial, hash_id, cfgversion, uptime, cpu, mem, load1, load5, load15, mem_total, mem_used, satisfaction, flash_wear, gateway);
+        keep!(hostname, model, model_display, version, ip, serial, hash_id, cfgversion, uptime, cpu, mem, load1, load5, load15, mem_total, mem_used, satisfaction, flash_wear);
     }
 }
 
