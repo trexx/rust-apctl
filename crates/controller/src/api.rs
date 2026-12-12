@@ -645,7 +645,7 @@ impl Serialize for ListedSample<'_> {
         }
         only!(
             mac, ap_mac, essid, radio, channel, hostname, ip, signal, tx_rate, rx_rate, uptime, wifi_gen, nss;
-            not multicast, tx_packets, rx_packets, bssid, noise, tx_bytes, rx_bytes, tx_retries, wifi_tx_attempts, wifi_tx_dropped, ap_uptime, satisfaction, latency_avg
+            not multicast, tx_packets, rx_packets, bssid, noise, tx_bytes, rx_bytes, tx_retries, wifi_tx_attempts, wifi_tx_dropped, ap_uptime, satisfaction, latency_avg, power_save, tcp_tx_latency, tcp_rx_latency
         )
     }
 }
@@ -1491,8 +1491,8 @@ pub(crate) mod tests {
         assert_eq!(keys(&one), "alias,blocked,connected,first_seen,last_seen,locked_to,note,peers,sample,tx_retry_pct,usergroup_id,vendor", "no ap_name, as before");
         // The page's sample has what the page reads; the list's, only what the lists read.
         let mut page_sample = one["sample"].clone();
-        assert_eq!(keys(&page_sample), "ap_mac,channel,essid,hostname,ip,mac,multicast,noise,nss,radio,rx_bytes,rx_rate,satisfaction,signal,tx_bytes,tx_rate,uptime,wifi_gen");
-        for k in ["multicast", "noise", "tx_bytes", "rx_bytes", "satisfaction"] {
+        assert_eq!(keys(&page_sample), "ap_mac,channel,essid,hostname,ip,mac,multicast,noise,nss,power_save,radio,rx_bytes,rx_rate,satisfaction,signal,tcp_rx_latency,tcp_tx_latency,tx_bytes,tx_rate,uptime,wifi_gen");
+        for k in ["multicast", "noise", "tx_bytes", "rx_bytes", "satisfaction", "power_save", "tcp_tx_latency", "tcp_rx_latency"] {
             assert!(page_sample.as_object_mut().unwrap().remove(k).is_some(), "{k}");
         }
         assert_eq!(page_sample, clients[0]["sample"]);

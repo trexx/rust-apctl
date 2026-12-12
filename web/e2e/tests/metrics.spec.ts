@@ -79,6 +79,8 @@ test("a client's retry chart is at 0 where it sent nothing, as its retry rate is
   });
   const plot = chart.locator(".u-over");
   await expect(plot).toBeVisible();
+  // The mouse goes where the plot is on screen.
+  await plot.scrollIntoViewIfNeeded();
   const box = (await plot.boundingBox())!;
   await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
   await expect(chart.getByRole("button", { name: /TX retries/ })).toContainText(
@@ -116,6 +118,8 @@ test("a client's retry chart has a gap where its counters started again, as at a
   });
   const plot = chart.locator(".u-over");
   await expect(plot).toBeVisible();
+  // The mouse goes where the plot is on screen.
+  await plot.scrollIntoViewIfNeeded();
   const box = (await plot.boundingBox())!;
   const key = chart.getByRole("button", { name: /TX retries/ });
   await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);

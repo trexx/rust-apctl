@@ -49,6 +49,11 @@ export interface ClientSample {
   nss: number | null;
   wifi_gen: string | null;
   multicast: Multicast | null;
+  /** In power-save mode at the AP's last look. */
+  power_save: boolean | null;
+  /** TCP round trips the AP measured, in ms: on what it sent the client (tx) and what it received (rx); null without samples. */
+  tcp_tx_latency: number | null;
+  tcp_rx_latency: number | null;
 }
 
 /** A client's sample as the lists send it (the client list and an AP's page): the fields they show. */
@@ -72,6 +77,8 @@ export interface Multicast {
   services: ServiceCount[];
   /** How the AP delivers the client's groups: "optimized" only to members, "flooding" to everyone; null when it joined none. */
   delivery: "optimized" | "flooding" | null;
+  /** The AP's storm suppression of the client's multicast, per class: its learnt usual rate, the most it lets through, and what it dropped. */
+  suppressor: { class: string; baseline_pps: number | null; ceiling_pps: number | null; drops: number }[];
 }
 
 /** A client as an AP's page lists it: the listed fields of its latest sample, and when it was seen. */
@@ -149,6 +156,21 @@ export interface RadioSample {
   antenna_gain: number | null;
   min_txpower: number | null;
   max_txpower: number | null;
+  /** The radio's last spectrum scan went wrong. */
+  scan_failed: boolean;
+  /** Driver counters since the AP started: transmit and carrier-sense timeouts, radio resets. */
+  tx_timeouts: number | null;
+  cs_timeouts: number | null;
+  resets: number | null;
+}
+
+/** One of an AP's failed attempts to reach its controller, as it recorded it. */
+export interface InformError {
+  /** Seconds since the epoch; null when the AP's clock was not set. */
+  at: number | null;
+  reason: string | null;
+  /** The AP's own words, with the address it tried. */
+  detail: string | null;
 }
 
 export interface DeviceDetail {
@@ -169,6 +191,12 @@ export interface DeviceDetail {
         mem_total: number | null;
         mem_used: number | null;
         satisfaction: number | null;
+        /** eMMC wear estimate: 1 is 0–10% of its life used … 10 is 90–100%, 11 past it; null without eMMC. */
+        flash_wear: number | null;
+        /** The AP's own pings of its gateway (moving averages). */
+        gateway: { address: string | null; latency_ms: number | null; jitter_ms: number | null; loss_pct: number | null } | null;
+        /** Its last failures to reach a controller, newest first. */
+        inform_errors: InformError[];
       };
       uplink: {
         ifname: string;

@@ -243,6 +243,22 @@ fn ip(v: [u8; 4]) -> String {
 }
 
 /// Where the APs inform.
+/// A time as an AP writes its local time ("2026-10-09T18:11:40"), for an AP on UTC.
+fn local_time(ts: i64) -> String {
+    let (days, secs) = (ts.div_euclid(86_400), ts.rem_euclid(86_400));
+    // The civil date of a day count (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
+}
+
 fn inform_url() -> String {
     format!("http://{}:8080/inform", ip(CONTROLLER_IP))
 }
@@ -543,7 +559,12 @@ impl Sim {
                 "satisfaction": sat, "satisfaction_reason": 0, "anomalies": if sat < 70 { 1 } else { 0 },
                 "nss": if c.kind == Kind::Iot { 1 } else { 2 },
                 "is_11ax": ax, "is_11ac": na, "is_11n": true, "is_11r": !c.iot, "vlan_id": 1,
-                "wifi_tx_latency_mov": { "avg": if signal < -70 { 12 } else { 2 }, "max": 40, "min": 0 },
+                // `avg` in ms and `max` in µs, as the AP reports them.
+                "wifi_tx_latency_mov": { "avg": if signal < -70 { 12 } else { 2 }, "max": 40_000, "min": 0 },
+                // TCP round trips in ms (-1 without samples), longer on a weak link.
+                "tx_tcp_stats": { "lat_avg": if signal < -72 { self.rng.range(40, 90) } else { self.rng.range(6, 20) }, "lat_samples": 12 },
+                "rx_tcp_stats": if c.kind == Kind::Iot { json!({ "lat_avg": -1, "lat_samples": 0 }) } else { json!({ "lat_avg": self.rng.range(8, 30), "lat_samples": 5 }) },
+                "state_pwrmgt": matches!(c.kind, Kind::Iot | Kind::Speaker) || load < 0.2,
             }));
             // Now and then (about hourly and every two hours): poor experience, and a kick.
             let weak = c.quirk == Some(Quirk::WeakLink);
@@ -624,6 +645,11 @@ impl Sim {
         ath["n_tx_pkts"] = json!(totals.pkts as i64);
         ath["n_tx_retries"] = json!((totals.retries * if na { 0.7 } else { 1.6 }) as i64);
         ath["n_rx_pkts"] = json!((totals.pkts * 0.6) as i64);
+        // Driver counters since the AP started: the 2.4 GHz radios wait for a quiet channel now and then.
+        let up = self.uptime(i, ts);
+        ath["ast_cst"] = json!(if na { 0 } else { up / 90 });
+        ath["ast_txto"] = json!(if na { 0 } else { up / 3600 });
+        ath["ast_ath_reset"] = json!(i64::from(!na && i == 2));
         let mut scan: Vec<Value> = NEIGHBOURS
             .iter()
             .filter(|n| n.2 == band)
@@ -675,7 +701,25 @@ impl Sim {
         p["cfgversion"] = json!(self.cfgversion[i]);
         p["uptime"] = json!(uptime);
         p["time"] = json!(ts);
-        p["last_error_conns"] = json!([]);
+        // The APs keep UTC, so their local time is the same.
+        p["timestamp"] = json!(local_time(ts));
+        // The third AP lost its controller for a while before the capture began.
+        p["last_error_conns"] = if i == 2 {
+            json!([
+                { "error_reason": 4, "last_error_str": format!("Timeout ({})", inform_url()), "timestamp": local_time(self.start - 5400), "last_managed_s_time": 60, "last_managed_e_time": 0 },
+                { "error_reason": 3, "last_error_str": format!("Unreachable ({})", inform_url()), "timestamp": local_time(self.start - 5340), "last_managed_s_time": 60, "last_managed_e_time": 0 },
+            ])
+        } else {
+            json!([])
+        };
+        p["emmc_wear_level"] = json!(1 + i as i64 / 2);
+        // Its pings of the gateway, in µs and lost per 100 000.
+        let latency = 450 + self.rng.range(0, 120) + (busy * 300.0) as i64;
+        p["pathmon"] = json!({ "ema_samples": 60, "interval": 5, "targets": [
+            { "family": "ipv4", "type": "gateway", "resolved": "192.168.1.1", "state": "reachable", "latency_us": latency, "latency_us_ema": latency,
+              "jitter_us": 60, "jitter_us_ema": 60 + self.rng.range(0, 40), "loss_pcm_ema": if i == 2 { 120 } else { 30 }, "samples": uptime / 5, "last_update_ts": ts },
+            { "family": "ipv6", "type": "gateway", "state": "pending", "latency_us_ema": 0, "jitter_us_ema": 0, "loss_pcm_ema": 0 },
+        ] });
         p["fingerprint"] = json!(ids.fingerprint);
         p["qrid"] = json!(ids.qrid);
         p["satisfaction"] = json!(vaps.satisfaction);

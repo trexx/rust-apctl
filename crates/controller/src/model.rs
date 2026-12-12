@@ -103,6 +103,121 @@ pub struct ApSample {
     pub mem_total: Option<i64>,
     pub mem_used: Option<i64>,
     pub satisfaction: Option<i64>,
+    /// How worn the AP's flash storage is, as its eMMC estimates it: 1 is 0–10% of its
+    /// life used, … 10 is 90–100%, 11 past it (`emmc_wear_level`, the larger of the
+    /// chip's two estimates). None on APs without eMMC.
+    pub flash_wear: Option<i64>,
+    /// The AP's path to its gateway as it measures it (`pathmon`), when it does.
+    pub gateway: Option<GatewayPath>,
+    /// The AP's own record of its last failures to reach a controller, newest first.
+    pub inform_errors: Vec<InformError>,
+}
+
+impl ApSample {
+    /// Takes, from the AP's figures before, those this inform does not carry: one
+    /// without a VAP table (a notification) has no CPU, memory, load, satisfaction or
+    /// flash wear, which should not blank until the next full inform. Not its gateway:
+    /// a short inform carries the AP's `pathmon`, and no figures there mean none yet.
+    pub fn keep_missing(&mut self, before: ApSample) {
+        let ApSample {
+            mac: _, ts: _, hostname, model, model_display, version, ip, serial, hash_id, cfgversion, uptime, cpu, mem, load1, load5, load15, mem_total, mem_used,
+            satisfaction, flash_wear,
+            // The inform's own, empty or not: every inform carries them.
+            gateway: _,
+            inform_errors: _,
+        } = before;
+        macro_rules! keep {
+            ($($f:ident),*) => { $( if self.$f.is_none() { self.$f = $f; } )* };
+        }
+        keep!(hostname, model, model_display, version, ip, serial, hash_id, cfgversion, uptime, cpu, mem, load1, load5, load15, mem_total, mem_used, satisfaction, flash_wear);
+    }
+}
+
+/// The AP's own pings of its gateway (`pathmon`'s IPv4 gateway target, else its IPv6
+/// one): moving averages, as the official controller reads them.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct GatewayPath {
+    /// The gateway's address.
+    pub address: Option<String>,
+    /// Round trip and its jitter, in milliseconds.
+    pub latency_ms: Option<f64>,
+    pub jitter_ms: Option<f64>,
+    /// Pings lost, in per cent (the AP counts them per 100 000: `loss_pcm`).
+    pub loss_pct: Option<f64>,
+}
+
+fn gateway_path(p: &Value) -> Option<GatewayPath> {
+    let targets = p["pathmon"]["targets"].as_array()?;
+    // One measured ("pending" has no figures yet), IPv4 first.
+    let measured = |family: &str| {
+        targets.iter().find(|t| t["type"].as_str() == Some("gateway") && t["family"].as_str() == Some(family) && t["state"].as_str().is_some_and(|s| s != "pending"))
+    };
+    let t = measured("ipv4").or_else(|| measured("ipv6"))?;
+    let ms = |k: &str| float(&t[k]).filter(|v| *v >= 0.0).map(|us| us / 1000.0);
+    Some(GatewayPath {
+        address: string(&t["resolved"]),
+        latency_ms: ms("latency_us_ema"),
+        jitter_ms: ms("jitter_us_ema"),
+        loss_pct: float(&t["loss_pcm_ema"]).filter(|v| *v >= 0.0).map(|pcm| pcm / 1000.0),
+    })
+}
+
+/// One of the AP's failed attempts to reach its controller (`last_error_conns`).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct InformError {
+    /// When, from the AP's local time (see [`inform_errors`]); None when its clock was not set.
+    pub at: Option<Ts>,
+    /// Why, named from the AP's reason code (None for a code apctl doesn't know).
+    pub reason: Option<&'static str>,
+    /// The AP's own words, with the address it tried: "Timeout (http://unifi:8080/inform)".
+    pub detail: Option<String>,
+}
+
+/// The reasons an AP gives for failing to reach its controller, by code (as its own
+/// status output names them).
+const INFORM_ERRORS: [&str; 10] =
+    ["unable to resolve", "waiting for IP", "unreachable", "timeout", "server reject", "not adopted", "server busy", "decrypt error", "error response", "action failed"];
+
+/// An AP's `last_error_conns`, newest first. Their times are the AP's local time
+/// without a zone: they are taken back to UTC by the AP's offset now (its
+/// `timestamp`, local, less its `time`), so one from before a daylight-saving change
+/// may be an hour off.
+fn inform_errors(p: &Value) -> Vec<InformError> {
+    let offset = local_secs(&p["timestamp"]).zip(int(&p["time"])).map(|(local, utc)| local - utc);
+    let mut out: Vec<InformError> = p["last_error_conns"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|e| InformError {
+            at: local_secs(&e["timestamp"]).zip(offset).map(|(t, o)| t - o),
+            reason: int(&e["error_reason"]).and_then(|c| usize::try_from(c - 1).ok()).and_then(|i| INFORM_ERRORS.get(i).copied()),
+            detail: string(&e["last_error_str"]),
+        })
+        .collect();
+    out.sort_by_key(|e| std::cmp::Reverse(e.at));
+    out
+}
+
+/// A local time as the AP writes it ("2026-10-09T18:11:40"), as seconds since the
+/// epoch were it UTC. None for anything else, and for a clock not yet set (before 2000).
+fn local_secs(v: &Value) -> Option<Ts> {
+    let s = v.as_str()?.trim();
+    let num = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
+    if s.len() != 19 || s.as_bytes()[4] != b'-' || s.as_bytes()[7] != b'-' || s.as_bytes()[10] != b'T' || s.as_bytes()[13] != b':' || s.as_bytes()[16] != b':' {
+        return None;
+    }
+    let (y, m, d, hh, mm, ss) = (num(0..4)?, num(5..7)?, num(8..10)?, num(11..13)?, num(14..16)?, num(17..19)?);
+    if y < 2000 || !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 60 {
+        return None;
+    }
+    // Days from the civil date (Howard Hinnant's algorithm).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hh * 3600 + mm * 60 + ss)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -150,6 +265,15 @@ pub struct RadioSample {
     pub antenna_gain: Option<i64>,
     pub min_txpower: Option<i64>,
     pub max_txpower: Option<i64>,
+    /// The radio's last spectrum scan went wrong, as the AP says (`spectrum_scanning_abnormal`).
+    pub scan_failed: bool,
+    /// Driver counters since the AP started: transmit timeouts (`ast_txto`), carrier-sense
+    /// timeouts (`ast_cst`: the channel never fell quiet enough to send) and radio resets
+    /// (`ast_ath_reset`). The official controller takes many timeouts a second as a sign of
+    /// interference.
+    pub tx_timeouts: Option<i64>,
+    pub cs_timeouts: Option<i64>,
+    pub resets: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -271,6 +395,12 @@ pub struct ClientSample {
     pub wifi_gen: Option<&'static str>,
     #[serde(skip_serializing)]
     pub latency_avg: Option<i64>,
+    /// In power-save mode at the AP's last look (`state_pwrmgt`): asleep between beacons.
+    pub power_save: Option<bool>,
+    /// TCP round trips the AP measured on the client's connections, in ms: those it sent
+    /// to the client (`tx_tcp_stats`) and those it received (`rx_tcp_stats`); None without samples.
+    pub tcp_tx_latency: Option<i64>,
+    pub tcp_rx_latency: Option<i64>,
     /// Multicast and broadcast traffic by type, when the AP reports it.
     pub multicast: Option<Multicast>,
 }
@@ -307,6 +437,18 @@ pub struct Multicast {
     pub memberships: Vec<String>,
     /// mDNS service types the client's traffic concerned (e.g. `_googlecast._tcp.local`).
     pub services: Vec<McastService>,
+    /// The AP's storm suppression of the client's multicast, per class of traffic, when it runs.
+    pub suppressor: Vec<Suppressed>,
+}
+
+/// One class of a client's multicast under the AP's storm suppression: the rate it has
+/// learnt as the client's usual, the most it lets through, and what it dropped above that.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Suppressed {
+    pub class: String,
+    pub baseline_pps: Option<f64>,
+    pub ceiling_pps: Option<f64>,
+    pub drops: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -330,10 +472,11 @@ impl Serialize for Multicast {
             types: &'a std::collections::BTreeMap<Cow<'static, str>, McastCounts>,
             memberships: &'a [String],
             services: &'a [McastService],
+            suppressor: &'a [Suppressed],
             delivery: Option<&'static str>,
         }
-        let Multicast { types, has_groups: _, memberships, services } = self;
-        View { types, memberships, services, delivery: self.delivery() }.serialize(s)
+        let Multicast { types, has_groups: _, memberships, services, suppressor } = self;
+        View { types, memberships, services, suppressor, delivery: self.delivery() }.serialize(s)
     }
 }
 
@@ -348,7 +491,13 @@ impl Multicast {
             .flatten()
             .filter_map(|x| Some(McastService { name: x["name"].as_str()?.to_string(), pkts: int(&x["pkts"]).unwrap_or(0) }))
             .collect();
-        Some(Multicast { types, has_groups, memberships, services })
+        let suppressor = v["suppressor"]["classes"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(class, c)| Suppressed { class: class.clone(), baseline_pps: float(&c["baseline_pps"]), ceiling_pps: float(&c["ceiling_pps"]), drops: int(&c["drops"]).unwrap_or(0) })
+            .collect();
+        Some(Multicast { types, has_groups, memberships, services, suppressor })
     }
 
     /// "optimized" when the client joined groups and the AP tracks them,
@@ -410,6 +559,12 @@ fn float(v: &Value) -> Option<f64> {
 
 fn string(v: &Value) -> Option<String> {
     v.as_str().filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+/// A client's TCP round trip from its `{tx,rx}_tcp_stats`: their average, -1 without
+/// samples. (The VAP's own totals are not used: on 8.8 they are not sums of its clients'.)
+fn tcp_latency(v: &Value) -> Option<i64> {
+    int(&v["lat_avg"]).filter(|l| *l >= 0 && int(&v["lat_samples"]).is_none_or(|n| n > 0))
 }
 
 fn wifi_gen(sta: &Value) -> Option<&'static str> {
@@ -522,6 +677,9 @@ pub fn parse_with_scans(ts: Ts, p: &Value) -> anyhow::Result<(Snapshot, Scans)> 
                 nss: int(&s["nss"]),
                 wifi_gen: wifi_gen(s),
                 latency_avg: int(&s["wifi_tx_latency_mov"]["avg"]),
+                power_save: s["state_pwrmgt"].as_bool(),
+                tcp_tx_latency: tcp_latency(&s["tx_tcp_stats"]),
+                tcp_rx_latency: tcp_latency(&s["rx_tcp_stats"]),
                 multicast: Multicast::parse(&s["multicast"]),
             }));
         }
@@ -596,6 +754,10 @@ pub fn parse_with_scans(ts: Ts, p: &Value) -> anyhow::Result<(Snapshot, Scans)> 
             antenna_gain: int(&r["builtin_ant_gain"]),
             min_txpower: int(&r["min_txpower"]),
             max_txpower: int(&r["max_txpower"]),
+            scan_failed: r["spectrum_scanning_abnormal"].as_bool() == Some(true),
+            tx_timeouts: int(&ath["ast_txto"]),
+            cs_timeouts: int(&ath["ast_cst"]),
+            resets: int(&ath["ast_ath_reset"]),
             num_sta: clients.iter().filter(|c| c.radio.as_deref() == Some(radio.as_str())).count() as i64,
             radio,
         });
@@ -645,6 +807,9 @@ pub fn parse_with_scans(ts: Ts, p: &Value) -> anyhow::Result<(Snapshot, Scans)> 
         mem_total,
         mem_used,
         satisfaction: int(&p["satisfaction"]),
+        flash_wear: int(&p["emmc_wear_level"]).filter(|w| *w > 0),
+        gateway: gateway_path(p),
+        inform_errors: inform_errors(p),
     };
 
     Ok((Snapshot { ap, uplink, radios, vaps, clients, has_vap_table }, Scans { neighbors, spectrum }))
@@ -757,6 +922,65 @@ pub(crate) mod tests {
         assert!(same_hardware(num("78:45:58:3c:52:be"), num("7a:45:58:3c:52:ce")), "16 apart");
         assert!(!same_hardware(num("78:45:58:3c:52:be"), num("78:45:58:3c:52:cf")), "17 apart");
         assert!(same_hardware(num("78:45:58:3c:52:ff"), num("78:45:58:3c:53:01")), "across a byte");
+    }
+
+    #[test]
+    fn the_ap_s_failures_to_reach_its_controller_are_taken_to_utc_by_its_offset_now() {
+        // An AP two hours ahead of UTC (its local `timestamp` against `time`).
+        let p = serde_json::json!({
+            "mac": "02:00:00:00:00:01", "time": 1_791_830_666, "timestamp": "2026-10-12T20:44:26", "emmc_wear_level": 1,
+            "last_error_conns": [
+                { "error_reason": 4, "last_error_str": "Timeout (http://unifi:8080/inform)", "timestamp": "2026-10-09T18:11:40" },
+                { "error_reason": 7, "last_error_str": "Server Busy (http://unifi:8080/inform)", "timestamp": "2026-10-10T02:15:00" },
+                { "error_reason": 99, "timestamp": "1900-01-01T00:00:00" },
+            ],
+        });
+        let s = parse(1000, &p).unwrap();
+        assert_eq!(s.ap.flash_wear, Some(1));
+        let e = &s.ap.inform_errors;
+        assert_eq!(e.len(), 3);
+        // Newest first; 2026-10-10T02:15:00 local is 00:15:00 UTC.
+        assert_eq!((e[0].at, e[0].reason, e[0].detail.as_deref()), (Some(1_791_591_300), Some("server busy"), Some("Server Busy (http://unifi:8080/inform)")));
+        assert_eq!((e[1].at, e[1].reason), (Some(1_791_591_300 - 8 * 3600 - 3 * 60 - 20), Some("timeout")));
+        // A clock not yet set, and a code apctl doesn't know.
+        assert_eq!((e[2].at, e[2].reason, e[2].detail.as_deref()), (None, None, None));
+        // Without the AP's own clock, no time at all.
+        let p = serde_json::json!({ "mac": "02:00:00:00:00:01", "last_error_conns": [{ "error_reason": 1, "timestamp": "2026-10-09T18:11:40" }], "emmc_wear_level": 0 });
+        let s = parse(1000, &p).unwrap();
+        assert_eq!((s.ap.inform_errors[0].at, s.ap.inform_errors[0].reason, s.ap.flash_wear), (None, Some("unable to resolve"), None));
+        assert_eq!(local_secs(&serde_json::json!("1970-01-01T00:00:00")), None, "before 2000: a clock not set");
+        assert_eq!(local_secs(&serde_json::json!("2000-03-01T00:00:01")), Some(951_868_801));
+        assert_eq!(local_secs(&serde_json::json!("2026-10-12 20:44:26")), None);
+    }
+
+    #[test]
+    fn the_gateway_path_tcp_round_trips_storm_suppression_and_driver_counters() {
+        let p = serde_json::json!({
+            "mac": "02:00:00:00:00:01",
+            "pathmon": { "targets": [
+                { "family": "ipv6", "type": "gateway", "state": "reachable", "latency_us_ema": 900, "jitter_us_ema": 10, "loss_pcm_ema": 0 },
+                { "family": "ipv4", "type": "uplink", "state": "pending", "latency_us_ema": 0 },
+                { "family": "ipv4", "type": "gateway", "state": "reachable", "resolved": "192.168.1.1", "latency_us": 502, "latency_us_ema": 488, "jitter_us_ema": 71, "loss_pcm_ema": 30 },
+            ] },
+            "radio_table": [{ "radio": "na", "athstats": { "ast_txto": 3, "ast_cst": 40, "ast_ath_reset": 1 }, "spectrum_scanning_abnormal": true }],
+            "vap_table": [{ "bssid": "02:00:00:00:10:01", "radio": "na", "usage": "user", "sta_table": [
+                { "mac": "02:00:00:00:20:01", "state_pwrmgt": true,
+                  "tx_tcp_stats": { "lat_avg": 41, "lat_samples": 15, "lat_sum": 610 }, "rx_tcp_stats": { "lat_avg": -1, "lat_samples": 0 },
+                  "multicast": { "types": {}, "suppressor": { "learning": false, "classes": {
+                      "discovery": { "baseline_pps": 0.21, "ceiling_pps": 50, "drops": 7 }, "other": { "baseline_pps": 0.0, "ceiling_pps": 20, "drops": 0 } } } } },
+            ] }],
+        });
+        let s = parse(1000, &p).unwrap();
+        // The IPv4 gateway's moving averages, in ms and per cent (30 per 100 000).
+        assert_eq!(s.ap.gateway, Some(GatewayPath { address: Some("192.168.1.1".into()), latency_ms: Some(0.488), jitter_ms: Some(0.071), loss_pct: Some(0.03) }));
+        let r = &s.radios[0];
+        assert_eq!((r.tx_timeouts, r.cs_timeouts, r.resets, r.scan_failed), (Some(3), Some(40), Some(1), true));
+        let c = &s.clients[0];
+        assert_eq!((c.tcp_tx_latency, c.tcp_rx_latency, c.power_save), (Some(41), None, Some(true)), "-1: no samples");
+        let sup = &c.multicast.as_ref().unwrap().suppressor;
+        assert_eq!(sup[0], Suppressed { class: "discovery".into(), baseline_pps: Some(0.21), ceiling_pps: Some(50.0), drops: 7 });
+        // Without pathmon, or with only pending targets, no gateway.
+        assert_eq!(parse(1000, &serde_json::json!({ "mac": "02:00:00:00:00:01" })).unwrap().ap.gateway, None);
     }
 
     #[test]
