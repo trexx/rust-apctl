@@ -2397,7 +2397,8 @@ fn device_view(ts: Ts, snap: Snapshot, prev: Option<DeviceView>) -> (DeviceView,
                 Some(std::mem::replace(&mut p.snapshot, snap))
             } else {
                 p.snapshot.uplink = snap.uplink.or(p.snapshot.uplink.take());
-                p.snapshot.ap = snap.ap;
+                let before = std::mem::replace(&mut p.snapshot.ap, snap.ap);
+                p.snapshot.ap.keep_missing(before);
                 None
             };
             (DeviceView { online: true, last_seen: ts, ..p }, old)
@@ -3493,6 +3494,21 @@ mod tests {
         let evs = events(&mut h);
         assert!(evs.is_empty(), "{evs:?}");
         assert!(h.live.read().unwrap().clients[&C1.parse().unwrap()].connected);
+    }
+
+    #[test]
+    fn a_short_inform_keeps_the_ap_figures_it_does_not_carry() {
+        let mut h = harness();
+        let mut full = inform(AP1, 1000, &[]);
+        let figures = json!({ "system-stats": { "cpu": "12.5", "mem": "40" }, "sys_stats": { "loadavg_1": "0.5" }, "satisfaction": 98, "emmc_wear_level": 2, "version": "8.8.11" });
+        full.as_object_mut().unwrap().extend(figures.as_object().unwrap().clone());
+        h.engine.handle(Input::Inform { ts: 0, payload: full });
+        // One without a VAP table (as a notification is): its own uptime and version are taken.
+        h.engine.handle(Input::Inform { ts: 5, payload: json!({ "mac": AP1, "uptime": 1005, "version": "8.8.12" }) });
+        let live = h.live.read().unwrap();
+        let ap = &live.devices[&AP1.parse().unwrap()].snapshot.ap;
+        assert_eq!((ap.cpu, ap.mem, ap.load1, ap.satisfaction, ap.flash_wear), (Some(12.5), Some(40.0), Some(0.5), Some(98), Some(2)), "kept from the full inform");
+        assert_eq!((ap.uptime, ap.version.as_deref()), (Some(1005), Some("8.8.12")), "the short inform's own");
     }
 
     #[test]
