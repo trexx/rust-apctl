@@ -10,7 +10,8 @@
 //! kept (`x_ssh_hostkey_fingerprint`, which adoption also fills from the
 //! fingerprint an AP's inform reports). For an AP apctl already knows at that
 //! address, the key it expects ([`expected_host_key`]) is checked before any
-//! password is sent.
+//! password is sent. That fingerprint is of the AP's RSA host key, so apctl asks
+//! for RSA first, and tries the AP's other host keys before calling it a mismatch.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -45,18 +46,21 @@ struct Client {
     /// The fingerprint the server must present, if known.
     expected: Option<String>,
     seen: Arc<Mutex<Option<String>>>,
+    /// The kind of host key the server presented.
+    kind: Arc<Mutex<Option<russh::keys::Algorithm>>>,
 }
 
 impl russh::client::Handler for Client {
     type Error = russh::Error;
 
     async fn check_server_key(&mut self, key: &russh::keys::PublicKeyOrCertificate) -> Result<bool, Self::Error> {
-        let fp = match key {
-            russh::keys::PublicKeyOrCertificate::PublicKey { key, .. } => key.fingerprint(russh::keys::HashAlg::Sha256).to_string(),
+        let (fp, kind) = match key {
+            russh::keys::PublicKeyOrCertificate::PublicKey { key, .. } => (key.fingerprint(russh::keys::HashAlg::Sha256).to_string(), key.algorithm()),
             // APs present plain keys; a certificate is identified by its public key.
-            russh::keys::PublicKeyOrCertificate::Certificate(c) => c.public_key().fingerprint(russh::keys::HashAlg::Sha256).to_string(),
+            russh::keys::PublicKeyOrCertificate::Certificate(c) => (c.public_key().fingerprint(russh::keys::HashAlg::Sha256).to_string(), c.algorithm()),
         };
         *self.seen.lock().unwrap() = Some(fp.clone());
+        *self.kind.lock().unwrap() = Some(kind);
         Ok(self.expected.as_ref().is_none_or(|e| *e == fp))
     }
 }
@@ -102,26 +106,57 @@ const MAX_OUTPUT: usize = 64 << 10;
 /// A connection, and the fingerprint of the host key it was made with.
 type Conn = (russh::client::Handle<Client>, Arc<Mutex<Option<String>>>);
 
-/// A connection with the host key checked, and the key's fingerprint.
-async fn open(config: &Arc<russh::client::Config>, ip: &str, port: u16, expected: Option<&str>) -> Result<Conn, Failure> {
-    let seen = Arc::new(Mutex::new(None));
-    let client = Client { expected: expected.map(str::to_string), seen: seen.clone() };
-    match tokio::time::timeout(CONNECT_TIMEOUT, russh::client::connect(config.clone(), (ip, port), client)).await {
-        Err(_) => Err(Failure::Unreachable("timed out".into())),
-        Ok(Err(russh::Error::UnknownKey)) => Err(Failure::HostKey),
-        Ok(Err(e)) => Err(Failure::Unreachable(e.to_string())),
-        Ok(Ok(h)) => Ok((h, seen)),
+/// The host-key algorithms apctl accepts, RSA first: the fingerprint an AP's
+/// inform reports (and the official controller keeps) is its RSA key's, while
+/// dropbear also has an Ed25519 key, which russh would otherwise pick.
+fn host_key_order() -> Vec<russh::keys::Algorithm> {
+    let all = russh::Preferred::DEFAULT.key;
+    let rsa = |a: &&russh::keys::Algorithm| matches!(a, russh::keys::Algorithm::Rsa { .. });
+    all.iter().filter(rsa).chain(all.iter().filter(|a| !rsa(a))).cloned().collect()
+}
+
+/// Whether two host-key algorithms use the same key (RSA's hashes all sign with one).
+fn same_key(a: &russh::keys::Algorithm, b: &russh::keys::Algorithm) -> bool {
+    matches!((a, b), (russh::keys::Algorithm::Rsa { .. }, russh::keys::Algorithm::Rsa { .. })) || a == b
+}
+
+/// A connection with the host key checked, and the key's fingerprint. A server
+/// has a key of each kind: when the one it presents isn't the `expected` one,
+/// it is asked again for the kinds not tried yet, and the host key is wrong
+/// only when none of its keys is.
+async fn open(config: fn() -> russh::client::Config, ip: &str, port: u16, expected: Option<&str>) -> Result<Conn, Failure> {
+    let mut kinds = host_key_order();
+    let mut mismatched = false;
+    loop {
+        let (seen, kind) = (Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None)));
+        let client = Client { expected: expected.map(str::to_string), seen: seen.clone(), kind: kind.clone() };
+        let config = Arc::new(russh::client::Config { preferred: russh::Preferred { key: kinds.clone().into(), ..Default::default() }, ..config() });
+        match tokio::time::timeout(CONNECT_TIMEOUT, russh::client::connect(config, (ip, port), client)).await {
+            Err(_) => return Err(Failure::Unreachable("timed out".into())),
+            Ok(Err(russh::Error::UnknownKey)) => {
+                let tried = kind.lock().unwrap().take().ok_or(Failure::HostKey)?;
+                kinds.retain(|k| !same_key(k, &tried));
+                if kinds.is_empty() {
+                    return Err(Failure::HostKey);
+                }
+                mismatched = true;
+            }
+            // The server has no other kind of key.
+            Ok(Err(russh::Error::NoCommonAlgo { kind: russh::AlgorithmKind::Key, .. })) if mismatched => return Err(Failure::HostKey),
+            Ok(Err(e)) => return Err(Failure::Unreachable(e.to_string())),
+            Ok(Ok(h)) => return Ok((h, seen)),
+        }
     }
 }
 
 /// For running commands: a session quiet for 20 s has lost its AP.
-fn command_config() -> Arc<russh::client::Config> {
-    Arc::new(russh::client::Config { inactivity_timeout: Some(Duration::from_secs(20)), ..Default::default() })
+fn command_config() -> russh::client::Config {
+    russh::client::Config { inactivity_timeout: Some(Duration::from_secs(20)), ..Default::default() }
 }
 
 /// For a shell: kept open while nothing is typed; keepalives notice an AP that went away.
-pub(crate) fn shell_config() -> Arc<russh::client::Config> {
-    Arc::new(russh::client::Config { keepalive_interval: Some(Duration::from_secs(30)), keepalive_max: 3, ..Default::default() })
+pub(crate) fn shell_config() -> russh::client::Config {
+    russh::client::Config { keepalive_interval: Some(Duration::from_secs(30)), keepalive_max: 3, ..Default::default() }
 }
 
 /// Notes that the AP presented another host key than the one apctl knows for
@@ -133,7 +168,7 @@ pub(crate) async fn host_key_mismatch(s: &AppState, mac: Mac, ip: &str) -> Failu
 
 /// Logs in with each username and password in turn, on one connection while
 /// the AP keeps it open after a refusal (a new one when it doesn't).
-pub(crate) async fn connect(config: Arc<russh::client::Config>, ip: &str, port: u16, logins: &[(String, String)], expected: Option<String>) -> Result<Session, Failure> {
+pub(crate) async fn connect(config: fn() -> russh::client::Config, ip: &str, port: u16, logins: &[(String, String)], expected: Option<String>) -> Result<Session, Failure> {
     let login = |(mut handle, seen): Conn, user: String, pass: String| async move {
         let r = match tokio::time::timeout(STEP_TIMEOUT, handle.authenticate_password(user, pass)).await {
             Ok(Ok(r)) => Ok(r.success()),
@@ -142,7 +177,7 @@ pub(crate) async fn connect(config: Arc<russh::client::Config>, ip: &str, port: 
         };
         ((handle, seen), r)
     };
-    let (handle, seen) = try_logins(logins, || open(&config, ip, port, expected.as_deref()), login).await?;
+    let (handle, seen) = try_logins(logins, || open(config, ip, port, expected.as_deref()), login).await?;
     let fingerprint = seen.lock().unwrap().clone();
     Ok(Session { handle, fingerprint })
 }
@@ -435,7 +470,7 @@ async fn adopt_over_ssh(s: AppState, b: AdoptBody) -> Result<Json<Value>, ApiErr
     let bad = |f: Failure| ApiError(StatusCode::BAD_GATEWAY, f.to_string());
     // A known AP keeps its host key, checked before any password is sent; a new one is trusted the first time.
     let expected = known_host_key(&s.live.read().unwrap(), &ip);
-    let connected = connect(command_config(), &ip, b.port.unwrap_or(22), &logins(Some(&state), given), expected.as_ref().map(|e| e.1.clone())).await;
+    let connected = connect(command_config, &ip, b.port.unwrap_or(22), &logins(Some(&state), given), expected.as_ref().map(|e| e.1.clone())).await;
     let session = match (connected, &expected) {
         (Err(Failure::HostKey), Some((mac, _))) => return Err(bad(host_key_mismatch(&s, *mac, &ip).await)),
         (r, _) => r.map_err(bad)?,
@@ -628,8 +663,38 @@ mod tests {
 
     /// The port of a [`Refusing`] server on localhost.
     async fn refusing() -> u16 {
-        let key = russh::keys::PrivateKey::from(russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[7; 32]));
-        let config = Arc::new(russh::server::Config { keys: vec![key], ..Default::default() });
+        serve_refusing(vec![ed25519_key()]).await
+    }
+
+    fn ed25519_key() -> russh::keys::PrivateKey {
+        russh::keys::PrivateKey::from(russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[7; 32]))
+    }
+
+    /// The OS's random numbers, for making an RSA key.
+    struct OsRng;
+
+    impl russh::keys::ssh_key::rand_core::TryRng for OsRng {
+        type Error = std::convert::Infallible;
+
+        fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+            Ok(getrandom::u32().unwrap())
+        }
+
+        fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+            Ok(getrandom::u64().unwrap())
+        }
+
+        fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+            getrandom::fill(dst).unwrap();
+            Ok(())
+        }
+    }
+
+    impl russh::keys::ssh_key::rand_core::TryCryptoRng for OsRng {}
+
+    /// A [`Refusing`] server with `keys` as its host keys, on localhost.
+    async fn serve_refusing(keys: Vec<russh::keys::PrivateKey>) -> u16 {
+        let config = Arc::new(russh::server::Config { keys, ..Default::default() });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
@@ -647,11 +712,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn any_of_the_aps_host_keys_can_be_the_known_one() {
+        // As dropbear on an AP: an Ed25519 and an RSA key, and informs report the RSA one's fingerprint.
+        let rsa = russh::keys::PrivateKey::from(russh::keys::ssh_key::private::RsaKeypair::random(&mut OsRng, 2048).unwrap());
+        let fp = |k: &russh::keys::PrivateKey| k.public_key().fingerprint(russh::keys::HashAlg::Sha256).to_string();
+        let (rsa_fp, ed_fp) = (fp(&rsa), fp(&ed25519_key()));
+        let both = serve_refusing(vec![ed25519_key(), rsa.clone()]).await;
+        let login = [("ubnt".to_string(), "ubnt".to_string())];
+        for expected in [&rsa_fp, &ed_fp] {
+            let ssh = connect(command_config, "127.0.0.1", both, &login, Some(expected.clone())).await.unwrap_or_else(|e| panic!("{expected}: {e}"));
+            assert_eq!(ssh.fingerprint.as_ref(), Some(expected));
+        }
+        let unknown = Some("SHA256:not-this-ap".to_string());
+        assert_eq!(connect(command_config, "127.0.0.1", both, &login, unknown.clone()).await.err(), Some(Failure::HostKey), "none of its keys");
+        // With one key only, the second try finds no common kind: still a wrong host key, not an unreachable AP.
+        let ed_only = serve_refusing(vec![ed25519_key()]).await;
+        assert_eq!(connect(command_config, "127.0.0.1", ed_only, &login, unknown).await.err(), Some(Failure::HostKey));
+        let rsa_only = serve_refusing(vec![rsa]).await;
+        assert_eq!(connect(command_config, "127.0.0.1", rsa_only, &login, Some(ed_fp)).await.err(), Some(Failure::HostKey));
+        // With nothing known, the RSA key is the one seen (and kept), as the AP's informs report.
+        let first = connect(command_config, "127.0.0.1", both, &login, None).await.unwrap();
+        assert_eq!(first.fingerprint, Some(rsa_fp));
+    }
+
+    #[tokio::test]
     async fn a_refused_command_fails_at_once() {
         let port = refusing().await;
         // Neither waits out the step's time, nor counts as done (as a channel closed after set-adopt does).
         for user in ["ubnt", "closes"] {
-            let ssh = connect(command_config(), "127.0.0.1", port, &[(user.to_string(), "ubnt".to_string())], None).await.unwrap();
+            let ssh = connect(command_config, "127.0.0.1", port, &[(user.to_string(), "ubnt".to_string())], None).await.unwrap();
             let run = tokio::time::timeout(Duration::from_secs(2), ssh.run("cat /etc/board.info")).await.expect("at once");
             assert_eq!(run, Err(Failure::Command("the AP refused to run it".into())), "{user}");
         }

@@ -212,7 +212,7 @@ async fn bridge(socket: &mut WebSocket, s: &AppState, mac: Mac, t: Target, size:
     tokio::pin!(ended);
     let (cols, rows) = size.clamped();
     let start = async {
-        let ssh = match ssh::connect(ssh::shell_config(), &t.ip, t.port, &t.logins, Some(t.expected)).await {
+        let ssh = match ssh::connect(ssh::shell_config, &t.ip, t.port, &t.logins, Some(t.expected)).await {
             Err(Failure::HostKey) => return Err(ssh::host_key_mismatch(s, mac, &t.ip).await),
             r => r?,
         };
