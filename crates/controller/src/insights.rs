@@ -1448,6 +1448,84 @@ struct OwnLink {
     to_name: Option<String>,
 }
 
+#[derive(Deserialize)]
+pub struct SpectrumQuery {
+    band: String,
+}
+
+/// One AP's row of the channel scan view: its latest scan of the band, if any.
+#[derive(Serialize)]
+struct ScanRow {
+    mac: String,
+    name: Option<String>,
+    /// The channel and width the AP is on now, if it reports the band.
+    channel: Option<i64>,
+    bw: Option<i64>,
+    /// When its scan ran (the newest row's time), and its channels as it measured them.
+    scanned_at: Option<Ts>,
+    cells: Vec<ScanCell>,
+    /// A Scan now of this band is under way.
+    scanning: bool,
+}
+
+#[derive(Serialize)]
+struct ScanCell {
+    channel: i64,
+    width: Option<i64>,
+    /// Percent of the time the channel was busy, and its interference level (dBm).
+    utilization: Option<i64>,
+    interference: Option<i64>,
+}
+
+/// GET /api/rf/spectrum?band=ng|na: each AP's latest channel scan of the band
+/// (utilisation and interference per channel, at the width it scanned), when it
+/// ran and the channel the AP is on, beside the band's 20 MHz channels: which the
+/// site's country allows (indoor, or outdoor by the site's default) and which
+/// need radar detection (DFS). APs that report the band but have not scanned it
+/// are listed without cells.
+pub async fn spectrum(State(s): State<AppState>, Query(q): Query<SpectrumQuery>) -> Result<Json<Value>, ApiError> {
+    let band = q.band;
+    if !matches!(band.as_str(), "ng" | "na") {
+        return Err(ApiError::bad("band must be ng or na"));
+    }
+    let b = band.clone();
+    let rows = read(&s.store, Db::Config, move |c| {
+        let mut stmt = c.prepare("SELECT ap_mac, channel, width, utilization, interference, ts FROM spectrum WHERE radio = ?1 ORDER BY ap_mac, channel")?;
+        let rows = stmt.query_map([&b], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get::<_, Ts>(5)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<(String, i64, Option<i64>, Option<i64>, Option<i64>, Ts)>>>()?)
+    })
+    .await?;
+    let live = s.live.read().unwrap();
+    let mut aps: BTreeMap<String, ScanRow> = BTreeMap::new();
+    let row = |mac: &str| ScanRow { mac: mac.to_string(), name: None, channel: None, bw: None, scanned_at: None, cells: Vec::new(), scanning: false };
+    for (mac, d) in &live.devices {
+        if let Some(r) = d.snapshot.radios.iter().find(|r| r.radio == band) {
+            let a = aps.entry(mac.to_string()).or_insert_with(|| row(&mac.to_string()));
+            (a.channel, a.bw) = (r.channel, r.bw);
+        }
+    }
+    for (mac, channel, width, utilization, interference, ts) in rows {
+        let a = aps.entry(mac.clone()).or_insert_with(|| row(&mac));
+        a.scanned_at = a.scanned_at.max(Some(ts));
+        a.cells.push(ScanCell { channel, width, utilization, interference });
+    }
+    for a in aps.values_mut() {
+        let mac = a.mac.parse::<inform::Mac>().ok();
+        a.name = mac.and_then(|m| ap_name_of(&live, &m));
+        a.scanning = mac.is_some_and(|m| live.scans.get(&m).is_some_and(|sc| sc.band == band));
+    }
+    let (country, outdoor) = live.state.as_deref().map_or((None, false), |st| (Some(crate::settings::country(st)), crate::settings::mgmt_flag(st, "outdoor_mode_enabled")));
+    drop(live);
+    let legal = country.and_then(|c| crate::settings::legal_channels(c, &band, 20, outdoor));
+    let channels: Vec<Value> = crate::settings::band_channels(&band, 20)
+        .into_iter()
+        .map(|ch| json!({ "channel": ch, "allowed": legal.as_ref().is_none_or(|l| l.contains(&ch)), "dfs": band == "na" && apcfg::is_dfs_channel(ch) }))
+        .collect();
+    let mut aps: Vec<ScanRow> = aps.into_values().collect();
+    aps.sort_by(|a, b| (a.name.is_none(), &a.name, &a.mac).cmp(&(b.name.is_none(), &b.name, &b.mac)));
+    Ok(Json(json!({ "band": band, "country": country, "channels": channels, "aps": aps })))
+}
+
 /// GET /api/rf/neighbors: networks heard by our APs, the AP hearing each best,
 /// strongest (the best signal any AP heard) first, and our own APs' signal to
 /// each other (AP density), once per pair of APs and band; either list alone

@@ -455,7 +455,17 @@ const SCAN_TIME_SLACK: Ts = 30;
 const SPECTRUM_REFRESH_SECS: Ts = 3600;
 /// A spectrum row as written: its scan's time (if the AP gives its age), the `ts` it
 /// is dated by (that, or when first reported), and its figures.
-type ScanRow = (Option<Ts>, Ts, crate::model::SpectrumSample);
+/// A scanned channel as last written: the scan's time if dated, the date written, its
+/// figures, and its key in the table (channel and width).
+type ScanRow = (Option<Ts>, Ts, crate::model::SpectrumSample, ScanKey);
+
+/// A scanned channel's key in the `spectrum` table: one row per channel and width, so a
+/// scan measuring a channel at two widths (80 and 160 MHz) keeps both. No width is 20.
+type ScanKey = (i64, i64);
+
+fn scan_key(c: &crate::model::SpectrumSample) -> ScanKey {
+    (c.channel, c.width.unwrap_or(20))
+}
 /// The longest interval a multicast rate is worked out over: a client's or a
 /// network's sample further apart from the one before gives no rate. A raw
 /// sample in `mcast_stats` so covers at most this long before it.
@@ -471,7 +481,7 @@ struct Written {
     /// Per AP: each neighbour by BSSID.
     neighbors: HashMap<Mac, Rows<String, crate::model::NeighborSample>>,
     /// Per AP and radio, each channel's row as written, with its scan's time (if known).
-    spectrum: HashMap<Mac, HashMap<String, Rows<i64, ScanRow>>>,
+    spectrum: HashMap<Mac, HashMap<String, Rows<ScanKey, ScanRow>>>,
 }
 
 /// Rows by key.
@@ -2160,11 +2170,13 @@ impl Engine {
         }
         rows.retain(|_, r| r.seen == ts);
         let radios = self.written.spectrum.entry(s.ap.mac).or_default();
-        // Per radio, the channels the AP lists now, in all its scans of it (see the DELETE below).
-        let mut listed: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+        // Per radio, the channels (and widths) the AP lists now, in all its scans of it (see the DELETE below).
+        let mut listed: BTreeMap<String, Vec<ScanKey>> = BTreeMap::new();
         for survey in &spectrum {
-            listed.entry(survey.radio.clone()).or_default().extend(survey.channels.iter().map(|c| c.channel));
+            listed.entry(survey.radio.clone()).or_default().extend(survey.channels.iter().map(scan_key));
         }
+        // A key as the SQL below lists keys: "channel/width".
+        let keys = |ks: &mut dyn Iterator<Item = ScanKey>| serde_json::to_string(&ks.map(|(c, w)| format!("{c}/{w}")).collect::<Vec<_>>()).expect("strings");
         // A radio's rows to tidy (see below): one written now, or one whose channels as last
         // reported (or none, after a restart) are not all listed now.
         let mut wrote: std::collections::BTreeSet<String> = listed
@@ -2177,19 +2189,20 @@ impl Engine {
             // Dated by the scan, or, without its age, by the inform that first reported it: a
             // scan is one, so any of its channels changed (or one more listed) makes all of it
             // new. Another scan is a change.
-            let same = |(wat, wd, w): &ScanRow, (at, d, c): &ScanRow| {
+            let same = |(wat, wd, w, _): &ScanRow, (at, d, c, _): &ScanRow| {
                 w == c && match (wat, at) {
                     (Some(a), Some(b)) => (a - b).abs() < SCAN_TIME_SLACK,
                     (None, None) => wd == d,
                     _ => false,
                 }
             };
-            let rescanned = at.is_none() && !rows.is_empty() && channels.iter().any(|c| rows.get(&c.channel).is_none_or(|r| r.value.0.is_some() || r.value.2 != *c));
+            let rescanned = at.is_none() && !rows.is_empty() && channels.iter().any(|c| rows.get(&scan_key(c)).is_none_or(|r| r.value.0.is_some() || r.value.2 != *c));
             // With nothing kept of it (after a restart), only the table tells: see below.
-            let unknown = (at.is_none() && rows.is_empty()).then(|| serde_json::to_string(&channels.iter().map(|c| c.channel).collect::<Vec<_>>()).expect("integers"));
+            let unknown = (at.is_none() && rows.is_empty()).then(|| keys(&mut channels.iter().map(scan_key)));
             for c in channels {
-                let dated = at.unwrap_or_else(|| rows.get(&c.channel).filter(|r| !rescanned && r.value.0.is_none() && r.value.2 == c).map_or(ts, |r| r.value.1));
-                let Some((_, stamp, c)) = report(rows, (at, dated, c), |(_, _, c)| &c.channel, ts, ts, SPECTRUM_REFRESH_SECS, same) else { continue };
+                let k = scan_key(&c);
+                let dated = at.unwrap_or_else(|| rows.get(&k).filter(|r| !rescanned && r.value.0.is_none() && r.value.2 == c).map_or(ts, |r| r.value.1));
+                let Some((_, stamp, c, _)) = report(rows, (at, dated, c, k), |(_, _, _, k)| k, ts, ts, SPECTRUM_REFRESH_SECS, same) else { continue };
                 let stamp = *stamp;
                 // A scan without its age keeps the date the table has for the same figures: what
                 // is kept here of it is lost at a restart, the table's is not (?9: undated, and
@@ -2197,10 +2210,10 @@ impl Engine {
                 self.writer.exec(
                     Db::Config,
                     "INSERT INTO spectrum (ap_mac, radio, channel, width, utilization, interference, other_bss_count, ts) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
-                     ON CONFLICT (ap_mac, radio, channel) DO UPDATE SET width = excluded.width, utilization = excluded.utilization, interference = excluded.interference, \
-                     other_bss_count = excluded.other_bss_count, ts = CASE WHEN ?9 AND spectrum.width IS excluded.width AND spectrum.utilization IS excluded.utilization \
+                     ON CONFLICT (ap_mac, radio, channel, width) DO UPDATE SET utilization = excluded.utilization, interference = excluded.interference, \
+                     other_bss_count = excluded.other_bss_count, ts = CASE WHEN ?9 AND spectrum.utilization IS excluded.utilization \
                      AND spectrum.interference IS excluded.interference AND spectrum.other_bss_count IS excluded.other_bss_count THEN MIN(spectrum.ts, excluded.ts) ELSE excluded.ts END",
-                    vec![mac(), Sql::Text(radio.clone()), Sql::Integer(c.channel), c.width.into(), c.utilization.into(), c.interference.into(), c.other_bss_count.into(), Sql::Integer(stamp), Sql::Integer(i64::from(at.is_none() && !rescanned))],
+                    vec![mac(), Sql::Text(radio.clone()), Sql::Integer(c.channel), Sql::Integer(scan_key(c).1), c.utilization.into(), c.interference.into(), c.other_bss_count.into(), Sql::Integer(stamp), Sql::Integer(i64::from(at.is_none() && !rescanned))],
                 );
                 wrote.insert(radio.clone());
             }
@@ -2209,7 +2222,7 @@ impl Engine {
             if let Some(listed) = unknown {
                 self.writer.exec(
                     Db::Config,
-                    "UPDATE spectrum SET ts = ?3 WHERE ap_mac = ?1 AND radio = ?2 AND channel IN (SELECT value FROM json_each(?4)) \
+                    "UPDATE spectrum SET ts = ?3 WHERE ap_mac = ?1 AND radio = ?2 AND channel || '/' || width IN (SELECT value FROM json_each(?4)) \
                      AND EXISTS (SELECT 1 FROM spectrum WHERE ap_mac = ?1 AND radio = ?2 AND ts = ?3)",
                     vec![mac(), Sql::Text(radio.clone()), Sql::Integer(ts), Sql::Text(listed)],
                 );
@@ -2221,9 +2234,10 @@ impl Engine {
         // older apctl's, or one now left out (a placeholder): it goes. Those it lists are written
         // over. All of a radio's scans count (an AP listing the radio twice). A radio with no
         // scan left at all (every channel left out) is no new scan: its rows stay, and age.
+        // Rows are by channel and width: one at a width no longer listed goes too.
         for radio in wrote {
-            let channels = serde_json::to_string(&listed[&radio]).expect("integers");
-            self.writer.exec(Db::Config, "DELETE FROM spectrum WHERE ap_mac = ?1 AND radio = ?2 AND channel NOT IN (SELECT value FROM json_each(?3))", vec![mac(), Sql::Text(radio), Sql::Text(channels)]);
+            let listed = keys(&mut listed[&radio].iter().copied());
+            self.writer.exec(Db::Config, "DELETE FROM spectrum WHERE ap_mac = ?1 AND radio = ?2 AND channel || '/' || width NOT IN (SELECT value FROM json_each(?3))", vec![mac(), Sql::Text(radio), Sql::Text(listed)]);
         }
         radios.retain(|_, rows| {
             rows.retain(|_, r| r.seen == ts);
@@ -4477,6 +4491,11 @@ mod tests {
         ]);
         h.engine.handle(Input::Inform { ts: 50_000, payload: p });
         assert_eq!(rows(&h).iter().map(|r| r.0).collect::<Vec<_>>(), [36, 40, 100, 104]);
+        // A scan measuring a channel at two widths keeps both; the next, at one of them, only that.
+        feed(&mut h, 90_000, 60, &[(36, 80), (36, 160), (100, 160)]);
+        assert_eq!(rows(&h), [(36, 80, 89_940), (36, 160, 89_940), (100, 160, 89_940)]);
+        feed(&mut h, 95_000, 60, &[(36, 80)]);
+        assert_eq!(rows(&h), [(36, 80, 94_940)]);
     }
 
     #[test]

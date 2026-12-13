@@ -1737,7 +1737,7 @@ mod tests {
     fn a_scan_older_than_the_days_kept_travels_with_the_history_but_not_settings_only() {
         let src = data("scan-days");
         let now = clock::now_ts();
-        Connection::open(src.join("config.db")).unwrap().execute(&format!("INSERT INTO spectrum (ap_mac, radio, channel, ts) VALUES ('ap', 'na', 36, {})", now - 3 * 86400), []).unwrap();
+        Connection::open(src.join("config.db")).unwrap().execute(&format!("INSERT INTO spectrum (ap_mac, radio, channel, width, ts) VALUES ('ap', 'na', 36, 80, {})", now - 3 * 86400), []).unwrap();
         let scans = |cutoff: Option<Ts>| -> i64 {
             let dst = dir(&format!("scan-days-{cutoff:?}"));
             copy_for_backup("config.db", &src.join("config.db"), &dst.join("config.db"), cutoff).unwrap();
@@ -1946,7 +1946,7 @@ mod tests {
             "INSERT INTO controller_state (id, json, imported_at) VALUES (1, '{\"as\": \"backed up\"}', 1);
              INSERT INTO connections (ts, ap_mac, client_mac, event_type, detail) VALUES (10, 'ap', 'aa:aa:aa:aa:aa:01', 'success', '{\"a\": 1}');
              INSERT INTO neighbors (bssid, ap_mac, first_seen, last_seen) VALUES ('n1', 'ap', 10, 10);
-             INSERT INTO spectrum (ap_mac, radio, channel, ts) VALUES ('ap', 'na', 36, 10);
+             INSERT INTO spectrum (ap_mac, radio, channel, width, ts) VALUES ('ap', 'na', 36, 80, 10);
              INSERT INTO dryrun_results (ts, mac, matches, comparison) VALUES (10, 'ap', 1, '{}');
              INSERT INTO devices (mac, hostname, version, first_seen, last_seen, uptime) VALUES ('02:00:00:00:00:01', 'Hall', '6.6.55', 5, 10, 1000);
              INSERT INTO managed_devices (mac, cfgversion, content, gcm, updated) VALUES ('02:00:00:00:00:01', 'aaaaaaaaaaaaaaaa', NULL, 0, 5);
@@ -2148,7 +2148,7 @@ mod tests {
             .unwrap()
             .execute_batch(
                 "DELETE FROM events WHERE kind = 'old'; UPDATE neighbors SET last_seen = 40 WHERE bssid = 'n2'; UPDATE alerts SET resolved_ts = 40 WHERE id = 'later';
-                 DELETE FROM spectrum; INSERT INTO spectrum (ap_mac, radio, channel, ts) VALUES ('ap', 'ng', 6, 40);",
+                 DELETE FROM spectrum; INSERT INTO spectrum (ap_mac, radio, channel, width, ts) VALUES ('ap', 'ng', 6, 20, 40);",
             )
             .unwrap();
         keep_history(&staged, &live).unwrap();

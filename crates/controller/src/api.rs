@@ -180,6 +180,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/site/multicast", get(crate::insights::multicast))
         .route("/api/rf/radios", get(crate::insights::radios))
         .route("/api/rf/neighbors", get(crate::insights::neighbors))
+        .route("/api/rf/spectrum", get(crate::insights::spectrum))
         .route("/api/rf/channel-plan", get(crate::channelplan::channel_plan))
         .route("/api/rf/channel-plan/apply", axum::routing::post(crate::channelai::apply_plan))
         .route("/api/rf/channel-ai", get(crate::channelai::status).put(crate::channelai::put_settings))
@@ -1441,6 +1442,42 @@ pub(crate) mod tests {
         let res = app.clone().oneshot(Request::get(path).body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 22).await.unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_channel_scan_view_lists_each_aps_latest_scan_beside_the_bands_channels() {
+        let (s, _engine, _dir) = state();
+        let (tx, _) = broadcast::channel(16);
+        let mut engine = crate::engine::Engine::new(s.writer.clone(), Default::default(), s.live.clone(), tx);
+        // One AP on 36/80 that scanned the band's 80 MHz blocks a minute ago, one that never scanned it.
+        let scanned = json!({ "mac": "02:00:00:00:00:01", "hostname": "Hall", "uptime": 100,
+            "vap_table": [{ "bssid": "b1", "essid": "Home", "radio": "na", "channel": 36, "bw": 80, "usage": "user", "sta_table": [] }],
+            "radio_table": [{ "radio": "na", "name": "wifi1", "spectrum_table_time": 60, "spectrum_table": [
+                { "channel": 36, "width": 80, "utilization": 12, "interference": -95 },
+                { "channel": 52, "width": 80, "utilization": 3, "interference": -96 },
+            ] }] });
+        let unscanned = json!({ "mac": "02:00:00:00:00:02", "hostname": "Attic", "uptime": 100,
+            "vap_table": [{ "bssid": "b2", "essid": "Home", "radio": "na", "channel": 100, "bw": 80, "usage": "user", "sta_table": [] }],
+            "radio_table": [{ "radio": "na", "name": "wifi1" }] });
+        engine.handle(report(scanned));
+        engine.handle(report(unscanned));
+        flushed(&s.writer);
+        let app = router(s);
+        let got = get_json(&app, "/api/rf/spectrum?band=na").await;
+        let aps = got["aps"].as_array().unwrap();
+        // By name: Attic, which has no scan, then Hall.
+        assert_eq!((aps[0]["name"].as_str(), aps[0]["channel"].as_i64(), aps[0]["cells"].as_array().map(Vec::len), &aps[0]["scanned_at"]), (Some("Attic"), Some(100), Some(0), &Value::Null));
+        assert_eq!((aps[1]["name"].as_str(), aps[1]["channel"].as_i64(), aps[1]["bw"].as_i64()), (Some("Hall"), Some(36), Some(80)));
+        assert_eq!(aps[1]["cells"][0], json!({ "channel": 36, "width": 80, "utilization": 12, "interference": -95 }));
+        assert!(aps[1]["scanned_at"].as_i64().is_some_and(|t| t < clock::now_ts()), "when it ran, not when it was reported");
+        // The band's 20 MHz channels; radar detection from 52 to 144.
+        let channels = got["channels"].as_array().unwrap();
+        let ch = |n: i64| channels.iter().find(|c| c["channel"] == n).unwrap();
+        assert_eq!((&ch(36)["dfs"], &ch(52)["dfs"], &ch(149)["dfs"]), (&json!(false), &json!(true), &json!(false)));
+        assert!(channels.iter().all(|c| c["allowed"] == true), "no settings: no country's rules");
+        let app2 = app.clone();
+        let res = app2.oneshot(Request::get("/api/rf/spectrum?band=6e").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

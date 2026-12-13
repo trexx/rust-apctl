@@ -21,8 +21,9 @@ import {
   useNow,
 } from "../format";
 import { ApSpacing } from "../components/insights/ApSpacing";
+import { ChannelScan } from "../components/insights/ChannelScan";
 import { DeploymentDensity } from "../components/insights/DeploymentDensity";
-import { RadioPicker } from "../components/insights/shared";
+import { RadioPicker, centre } from "../components/insights/shared";
 import type { Radio } from "../components/insights/shared";
 import { ThreatList } from "../components/ThreatList";
 import { RoamingView } from "../components/RoamingView";
@@ -38,26 +39,6 @@ import {
 } from "../components/common";
 import { ChannelAiPanel, PlanActions } from "../components/ChannelAi";
 import { placeTip } from "../components/tip";
-
-/** Centre frequency (MHz) of a channel of the given width. */
-function centre(
-  channel: number,
-  width: number | null,
-  radio: string | null,
-): number {
-  if (radio === "ng" || channel <= 14) {
-    if (channel === 14) return 2484;
-    const f = 2407 + 5 * channel;
-    // At 40 MHz the AP picks the side of the second channel: taken as above
-    // on 1–7 and below on 8–13, the usual choice and the only one at the ends.
-    return width && width > 20 ? f + (channel <= 7 ? 10 : -10) : f;
-  }
-  const w = width && width > 20 ? width : 20;
-  const group = w / 5;
-  const base = channel >= 149 ? 149 : 36;
-  const start = Math.floor((channel - base) / group) * group + base;
-  return 5000 + 5 * (start + (group - 4) / 2);
-}
 
 const AXIS = {
   ng: { from: 2400, to: 2485, ticks: [1, 3, 5, 7, 9, 11, 13] },
@@ -520,6 +501,8 @@ function Environment() {
           (active mode).
         </p>
       </div>
+
+      <ChannelScan band={band} neighbors={heard} />
 
       <div className="panel">
         <div className="panel-head">

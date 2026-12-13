@@ -525,6 +525,7 @@ export const keys = {
   rfNeighbors: family<[span: TimeSpan, band: string]>("rf-neighbors"),
   rfLinks: family<[span: TimeSpan]>("rf-links"),
   rfPlan: family<[band: string, dfs: boolean]>("rf-plan"),
+  rfSpectrum: family<[band: string]>("rf-spectrum"),
   channelAi: family("channel-ai"),
   adoption: family("adoption"),
   /** The settings editor's data: `settings("site")`, `settings("device", mac)`, … */
@@ -779,6 +780,28 @@ export interface RadioOverview {
   tx_retry_pct: number | null;
   usage_bytes: number;
   avg_client_signal: number | null;
+}
+
+/** One AP's latest channel scan of a band: utilisation and interference per channel, at the width it scanned. */
+export interface ChannelScan {
+  mac: Mac;
+  name: string | null;
+  /** The channel and width it is on now. */
+  channel: number | null;
+  bw: number | null;
+  /** When the scan ran; null when it has not scanned the band. */
+  scanned_at: number | null;
+  cells: { channel: number; width: number | null; utilization: number | null; interference: number | null }[];
+  /** A Scan now of this band is under way. */
+  scanning: boolean;
+}
+
+/** GET /api/rf/spectrum: the APs' scans beside the band's 20 MHz channels (`allowed` by the site's country, `dfs` needing radar detection). */
+export interface SpectrumView {
+  band: string;
+  country: number | null;
+  channels: { channel: number; allowed: boolean; dfs: boolean }[];
+  aps: ChannelScan[];
 }
 
 /** A neighbouring network, one per BSSID, strongest first (`best_signal`, else `signal`). */
@@ -1269,6 +1292,10 @@ export const useChannelPlan = (band: string, dfs: boolean, enabled = true) =>
     queryKey: keys.rfPlan(band, dfs),
     queryFn: getting<ChannelPlanResult>(`/api/rf/channel-plan${qs({ band, dfs: dfs ? "true" : undefined })}`),
   });
+
+/** The APs' latest channel scans of a band; they change only when an AP scans, which `ap_scan_done` refreshes. */
+export const useSpectrum = (band: string) =>
+  useQuery({ queryKey: keys.rfSpectrum(band), queryFn: getting<SpectrumView>(`/api/rf/spectrum${qs({ band })}`) });
 
 /** The server's status; only the overview's counters need it to `poll`. */
 export const useStatus = (poll = false) =>
@@ -1779,14 +1806,14 @@ export function useLiveUpdates(): void {
           if (msg.kind.startsWith("ap_upgrade")) invalidate(keys.firmware());
           if (RF_EVENTS.has(msg.kind)) {
             // A plan run or a channel change can change the plan, and what the radios hear.
-            for (const key of [keys.rfPlan(), keys.rfRadios(), keys.rfNeighbors(), keys.rfLinks()]) invalidate(key, 5000);
+            for (const key of [keys.rfPlan(), keys.rfRadios(), keys.rfNeighbors(), keys.rfLinks(), keys.rfSpectrum()]) invalidate(key, 5000);
           }
           // A scan, including one started in another tab: what the radios hear changes, the plan and the links with it, as their
           // rows commit (a page without Channel AI on screen, as the AP spacing panel, has nothing else to follow it). The status lists
           // the scan until a later full inform, polls while it does, and `useChannelAi` refetches the plan, neighbours and links once
           // it is done; only a status on screen reads `scanAnnounced`.
           if (msg.kind === "ap_scan_done") {
-            for (const key of [keys.rfPlan(), keys.rfRadios(), keys.rfNeighbors(), keys.rfLinks()]) invalidate(key, 5000, true);
+            for (const key of [keys.rfPlan(), keys.rfRadios(), keys.rfNeighbors(), keys.rfLinks(), keys.rfSpectrum()]) invalidate(key, 5000, true);
             scanAnnounced = qc.getQueryCache().findAll({ queryKey: keys.channelAi(), type: "active" }).length > 0;
           }
           if (msg.kind === "channel_plan" || msg.kind === "ap_scan_done") invalidate(keys.channelAi());
@@ -2165,7 +2192,7 @@ export function useChannelAi() {
       scanAnnounced = false;
       if (announced || scansDone(prev, next).length)
         window.setTimeout(() => {
-          for (const key of [keys.rfPlan(), keys.rfNeighbors(), keys.rfLinks()]) void qc.invalidateQueries({ queryKey: key });
+          for (const key of [keys.rfPlan(), keys.rfNeighbors(), keys.rfLinks(), keys.rfSpectrum()]) void qc.invalidateQueries({ queryKey: key });
         }, STORED);
       return next;
     },
