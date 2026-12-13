@@ -10,7 +10,7 @@ import {
   onePerLine,
 } from "../form";
 import type { SettingsForm } from "../form";
-import { NTP_SERVERS, strayNetconsole } from "./form";
+import { NTP_SERVERS, SSH_HASH_ROUNDS, strayNetconsole } from "./form";
 import type { AnalyticsForm, MgmtForm, NtpForm, SnmpForm, SyslogForm, TopForm } from "./form";
 import { randomPassword } from "./randomPassword";
 
@@ -131,6 +131,19 @@ export function Ssh({
             Store it in your password manager before saving.
           </span>
         )}
+      </Row>
+      <Row
+        label="Password hash"
+        hint={`SHA-512 rounds, ${SSH_HASH_ROUNDS.min.toLocaleString()}–${SSH_HASH_ROUNDS.max.toLocaleString()}: more makes a leaked password slower to crack and every login slower (about 0.7 s at 50,000 on a U6-Mesh). A changed value hashes the current password again; a new password keeps it, or gets ${SSH_HASH_ROUNDS.default.toLocaleString()} over the official controller's 5,000.`}
+      >
+        <NumberInput
+          {...bind("ssh_hash_rounds")}
+          aria-label="SSH password hash rounds"
+          fallback={SSH_HASH_ROUNDS.default}
+          min={SSH_HASH_ROUNDS.min}
+          max={SSH_HASH_ROUNDS.max}
+          disabled={!d.mgmt.has_ssh_password && !password.value}
+        />
       </Row>
       <Row label="Public keys" hint="one OpenSSH key per line (RSA or Ed25519)">
         <ListInput

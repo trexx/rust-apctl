@@ -113,9 +113,24 @@ fn site_mgmt(doc: &mut Value, m: &Value, notes: &mut Vec<String>) -> Result<(), 
         }
         doc["x_ssh_username"] = json!(u);
     }
+    // apctl's own: how many rounds the password's hash takes. Not stored; the hash says.
+    let rounds = match &m["ssh_hash_rounds"] {
+        Value::Null => None,
+        r => Some(r.as_u64().and_then(|r| u32::try_from(r).ok()).filter(|r| crate::ssh::SSH_HASH_ROUNDS_RANGE.contains(r)).ok_or_else(|| {
+            let (lo, hi) = (crate::ssh::SSH_HASH_ROUNDS_RANGE.start(), crate::ssh::SSH_HASH_ROUNDS_RANGE.end());
+            format!("the SSH password hash takes {lo} to {hi} rounds")
+        })?),
+    };
     if let Some(pw) = str_field(m, "x_ssh_password")? {
-        set_ssh_password(doc, pw)?;
+        set_ssh_password(doc, pw, rounds)?;
         notes.push("SSH password".into());
+    } else if let Some(r) = rounds
+        && hash_rounds(doc) != Some(r)
+    {
+        // The same password, hashed again: apctl keeps it for its own logins.
+        let pw = doc["x_ssh_password"].as_str().filter(|p| !p.is_empty()).ok_or("apctl has no SSH password to hash again: set one with the new rounds")?.to_string();
+        doc["x_ssh_sha512passwd"] = json!(crate::ssh::sha512_crypt(&pw, r));
+        notes.push("SSH password hash rounds".into());
     }
     if !m["x_ssh_keys"].is_null() {
         let keys = ssh_keys(&m["x_ssh_keys"], &doc["x_ssh_keys"])?;
@@ -298,9 +313,21 @@ fn site_region(state: &mut Value, p: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// The rounds of the site's SHA-512 SSH password hash: as written in it, else
+/// crypt(3)'s default (the official controller's hashes write none).
+fn hash_rounds(doc: &Value) -> Option<u32> {
+    let rest = doc["x_ssh_sha512passwd"].as_str()?.strip_prefix("$6$")?;
+    match rest.strip_prefix("rounds=") {
+        Some(r) => r.split('$').next()?.parse().ok(),
+        None => Some(5_000),
+    }
+}
+
 /// The APs' SSH password: kept for apctl's own SSH (adoption) and as the
-/// crypt(3) hashes the AP config carries.
-pub(crate) fn set_ssh_password(doc: &mut Value, pw: &str) -> Result<(), String> {
+/// crypt(3) hashes the AP config carries. Hashed with `rounds`, else the rounds
+/// the site's hash was given in apctl (written in it), else apctl's default: an
+/// official hash, at crypt's default, is not kept to.
+pub(crate) fn set_ssh_password(doc: &mut Value, pw: &str, rounds: Option<u32>) -> Result<(), String> {
     // The official rule is 12 or more with upper and lower case, a digit and a
     // symbol; a long password (20 or more, e.g. a generated one) is accepted too.
     let classes = [|c: char| c.is_ascii_uppercase(), |c: char| c.is_ascii_lowercase(), |c: char| c.is_ascii_digit(), |c: char| c.is_ascii_punctuation() || c == ' '];
@@ -309,7 +336,9 @@ pub(crate) fn set_ssh_password(doc: &mut Value, pw: &str) -> Result<(), String> 
         return Err("the SSH password must be at most 128 printable ASCII characters: 12 or more with upper and lower case, a digit and a symbol, or 20 or more of any kind".into());
     }
     doc["x_ssh_password"] = json!(pw);
-    doc["x_ssh_sha512passwd"] = json!(crate::ssh::sha512_crypt(pw));
+    let chosen = doc["x_ssh_sha512passwd"].as_str().is_some_and(|h| h.starts_with("$6$rounds=")).then(|| hash_rounds(doc)).flatten();
+    let rounds = rounds.or(chosen).filter(|r| crate::ssh::SSH_HASH_ROUNDS_RANGE.contains(r)).unwrap_or(crate::ssh::SSH_HASH_ROUNDS);
+    doc["x_ssh_sha512passwd"] = json!(crate::ssh::sha512_crypt(pw, rounds));
     // Only firmware without SHA-512 crypt used the MD5 one; a stale copy must not stay.
     if let Some(o) = doc.as_object_mut() {
         o.remove("x_ssh_md5passwd");
@@ -397,6 +426,7 @@ fn site_view(state: &Value, secrets: bool) -> Value {
         "x_ssh_enabled": flag(m, "x_ssh_enabled", true), "x_ssh_username": apcfg::ssh_username(m),
         "x_ssh_auth_password_enabled": flag(m, "x_ssh_auth_password_enabled", true), "x_ssh_bind_wildcard": flag(m, "x_ssh_bind_wildcard", false),
         "x_ssh_keys": m["x_ssh_keys"], "has_ssh_password": m["x_ssh_password"].as_str().is_some_and(|p| !p.is_empty()),
+        "ssh_hash_rounds": hash_rounds(m),
     });
     // Off when unset, as the render (and the official controller) reads it.
     let super_mgmt = json!({ "enable_analytics": flag(setting(state, "super_mgmt"), "enable_analytics", false) });
@@ -447,6 +477,39 @@ mod tests {
 
     fn edit(s: &mut Value, patch: Value) -> Result<String, String> {
         apply_site(s, &patch)
+    }
+
+    #[test]
+    fn the_ssh_password_hash_takes_the_rounds_asked_for() {
+        let mut s = state();
+        let rounds = |s: &Value| site_view(s, false)["mgmt"]["ssh_hash_rounds"].clone();
+        let hash = |s: &Value| setting(s, "mgmt")["x_ssh_sha512passwd"].as_str().unwrap_or_default().to_string();
+        // No hash yet, then the official controller's: crypt's default, written nowhere.
+        assert_eq!(rounds(&s), Value::Null);
+        setting_mut(&mut s, "mgmt")["x_ssh_sha512passwd"] = json!(crate::ssh::sha512_crypt("old-password", 5_000).replacen("rounds=5000$", "", 1));
+        assert_eq!(rounds(&s), 5_000);
+        // A new password leaves it for apctl's default.
+        edit(&mut s, json!({ "mgmt": { "x_ssh_password": "a much better passphrase" } })).unwrap();
+        assert_eq!(rounds(&s), 50_000);
+        // Other rounds hash the same password again, and only when they differ.
+        let what = edit(&mut s, json!({ "mgmt": { "ssh_hash_rounds": 6_000 } })).unwrap();
+        assert!(what.contains("SSH password hash rounds"), "{what}");
+        let h = hash(&s);
+        assert!(h.starts_with("$6$rounds=6000$"), "{h}");
+        sha_crypt::PasswordVerifier::verify_password(&sha_crypt::ShaCrypt::SHA512, b"a much better passphrase", h.as_str()).unwrap();
+        edit(&mut s, json!({ "mgmt": { "ssh_hash_rounds": 6_000 } })).unwrap();
+        assert_eq!(hash(&s), h, "the same rounds: the hash is kept");
+        // A later password keeps the rounds chosen, unless it comes with others.
+        edit(&mut s, json!({ "mgmt": { "x_ssh_password": "another long passphrase" } })).unwrap();
+        assert_eq!(rounds(&s), 6_000);
+        edit(&mut s, json!({ "mgmt": { "x_ssh_password": "and yet another passphrase", "ssh_hash_rounds": 7_000 } })).unwrap();
+        assert_eq!(rounds(&s), 7_000);
+        for bad in [json!(4_999), json!(500_001), json!("50000"), json!(-1)] {
+            assert!(edit(&mut s, json!({ "mgmt": { "ssh_hash_rounds": bad } })).unwrap_err().contains("5000 to 500000"));
+        }
+        // Without the password apctl can't hash it again.
+        setting_mut(&mut s, "mgmt").as_object_mut().unwrap().remove("x_ssh_password");
+        assert!(edit(&mut s, json!({ "mgmt": { "ssh_hash_rounds": 8_000 } })).unwrap_err().contains("no SSH password"));
     }
 
     #[test]

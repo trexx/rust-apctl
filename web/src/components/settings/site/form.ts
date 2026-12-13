@@ -17,7 +17,12 @@ export type MgmtForm = {
   x_ssh_auth_password_enabled: boolean;
   /** One OpenSSH key line each. */
   x_ssh_keys: string[];
+  /** The password hash's rounds; sent only when changed (then apctl hashes the password again). */
+  ssh_hash_rounds: number;
 };
+
+/** The rounds apctl gives a new password's hash, and the range it takes. */
+export const SSH_HASH_ROUNDS = { default: 50000, min: 5000, max: 500000 };
 
 const keyLine = (k: SshKey) =>
   [k.type, k.key, k.comment].filter(Boolean).join(" ");
@@ -29,6 +34,7 @@ export const mgmtForm = ({ mgmt }: SiteSettings): MgmtForm => ({
   x_ssh_username: mgmt.x_ssh_username,
   x_ssh_auth_password_enabled: mgmt.x_ssh_auth_password_enabled,
   x_ssh_keys: (mgmt.x_ssh_keys ?? []).map(keyLine),
+  ssh_hash_rounds: mgmt.ssh_hash_rounds ?? SSH_HASH_ROUNDS.default,
 });
 
 export type AnalyticsForm = { enable_analytics: boolean };

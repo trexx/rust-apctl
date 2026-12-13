@@ -56,7 +56,7 @@ pub fn state(country: &Value, timezone: &str) -> Result<Value, String> {
         ],
         "wlanconf": [], "config_meta": [], "devices": [], "clients": [],
     });
-    crate::site::set_ssh_password(setting_mut(&mut s, "mgmt"), &random_alnum(24))?;
+    crate::site::set_ssh_password(setting_mut(&mut s, "mgmt"), &random_alnum(24), None)?;
     crate::site::apply_site(&mut s, &json!({ "country": country, "timezone": timezone }))?;
     if setting_mut(&mut s, "country")["code"].is_null() {
         return Err("choose the country the APs are in".into());

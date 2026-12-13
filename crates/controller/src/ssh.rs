@@ -550,18 +550,24 @@ async fn adopt_over_ssh(s: AppState, b: AdoptBody) -> Result<Json<Value>, ApiErr
     Ok(Json(json!({ "mac": mac })))
 }
 
-/// The rounds of the SSH password hashes apctl makes: ten times crypt(3)'s
-/// default 5000, which the official controller uses. A U6-Mesh (musl, 8.8.16)
-/// checks about 70 000 rounds a second, so a login there takes about 0.7 s,
-/// and its firmware copies a `rounds=` hash into /etc/shadow whole. Each guess
-/// at a leaked hash costs ten times as much.
-const SSH_HASH_ROUNDS: u32 = 50_000;
+/// The rounds of the SSH password hashes apctl makes unless the site's settings
+/// say otherwise: ten times crypt(3)'s default 5000, which the official
+/// controller uses. A U6-Mesh (musl, 8.8.16) checks about 70 000 rounds a
+/// second, so a login there takes about 0.7 s, and its firmware copies a
+/// `rounds=` hash into /etc/shadow whole. Each guess at a leaked hash costs ten
+/// times as much.
+pub const SSH_HASH_ROUNDS: u32 = 50_000;
 
-/// A SHA-512 crypt(3) hash (`$6$rounds=50000$salt$hash`, 8-character salt):
-/// what the AP config carries for the SSH password.
-pub fn sha512_crypt(password: &str) -> String {
+/// The rounds the site's settings take: no fewer than crypt(3)'s default, and few
+/// enough that a slower AP still answers a login within apctl's 15 s (500 000 is
+/// about 7 s on a U6-Mesh).
+pub const SSH_HASH_ROUNDS_RANGE: std::ops::RangeInclusive<u32> = 5_000..=500_000;
+
+/// A SHA-512 crypt(3) hash (`$6$rounds=N$salt$hash`, 8-character salt, `rounds=`
+/// always written): what the AP config carries for the SSH password.
+pub fn sha512_crypt(password: &str, rounds: u32) -> String {
     use sha_crypt::{Algorithm, Params, PasswordHasher, ShaCrypt};
-    let hasher = ShaCrypt::new(Algorithm::Sha512Crypt, Params::new(SSH_HASH_ROUNDS).expect("rounds within crypt's range"));
+    let hasher = ShaCrypt::new(Algorithm::Sha512Crypt, Params::new(rounds).expect("rounds within crypt's range"));
     hasher.hash_password_with_salt(password.as_bytes(), &crate::random_bytes::<6>()).expect("SHA-512 crypt").to_string()
 }
 
@@ -572,9 +578,11 @@ mod tests {
         use sha_crypt::{PasswordVerifier, ShaCrypt};
         // The test vector from the SHA-crypt specification checks the verifier reads this form.
         ShaCrypt::SHA512.verify_password(b"Hello world!", "$6$saltstring$svn8UoSVapNtMuq1ukKS4tPQd8iKwSMHWjl/O817G3uBnIFNjnQJuesI68u4OTLiBFdcbYEdFCoEOfaS35inz1").unwrap();
-        let h = super::sha512_crypt("correct horse");
+        let h = super::sha512_crypt("correct horse", super::SSH_HASH_ROUNDS);
         let parts: Vec<&str> = h.split('$').collect();
         assert_eq!((parts[1], parts[2], parts[3].len(), parts[4].len()), ("6", "rounds=50000", 8, 86), "{h}");
+        // crypt(3)'s default is written too, so a hash says what it was made with.
+        assert!(super::sha512_crypt("correct horse", 5_000).starts_with("$6$rounds=5000$"));
         ShaCrypt::SHA512.verify_password(b"correct horse", h.as_str()).unwrap();
         // The same form as glibc's crypt(3) makes it (mkpasswd -m sha-512 -R 50000), which the APs' musl reads.
         ShaCrypt::SHA512.verify_password(b"correct horse", "$6$rounds=50000$abcdefghijklmnop$.G.mVLr3GKVFJ6qaxBifdrRnQkinTiASCWuM3RRZ04cRlJkMW5DLIG3DUcBgEfxazGKwJXvNDcssGXcTbFnZ/.").unwrap();

@@ -2076,6 +2076,8 @@ export interface SiteSettings {
     x_ssh_username: string;
     x_ssh_auth_password_enabled: boolean;
     x_ssh_keys: SshKey[] | null;
+    /** The rounds of the SSH password's SHA-512 hash (5000 for the official controller's); null without one. */
+    ssh_hash_rounds: number | null;
   };
   /** Controller-wide: whether the APs send Ubiquiti reports of reboots, faults and crashes (off when unset). */
   super_mgmt: { enable_analytics: boolean };
