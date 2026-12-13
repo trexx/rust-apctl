@@ -559,9 +559,11 @@ async fn adopt_over_ssh(s: AppState, b: AdoptBody) -> Result<Json<Value>, ApiErr
 pub const SSH_HASH_ROUNDS: u32 = 50_000;
 
 /// The rounds the site's settings take: no fewer than crypt(3)'s default, and few
-/// enough that a slower AP still answers a login within apctl's 15 s (500 000 is
-/// about 7 s on a U6-Mesh).
-pub const SSH_HASH_ROUNDS_RANGE: std::ops::RangeInclusive<u32> = 5_000..=500_000;
+/// enough that a slower AP still answers a login within apctl's 15 s. 100 000 is
+/// about 1.4 s on a U6-Mesh; older 32-bit MIPS APs, doing SHA-512's 64-bit
+/// arithmetic in pairs of 32-bit steps, are likely several times slower (not
+/// measured).
+pub const SSH_HASH_ROUNDS_RANGE: std::ops::RangeInclusive<u32> = 5_000..=100_000;
 
 /// A SHA-512 crypt(3) hash (`$6$rounds=N$salt$hash`, 8-character salt, `rounds=`
 /// always written): what the AP config carries for the SSH password.

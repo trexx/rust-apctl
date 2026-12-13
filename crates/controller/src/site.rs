@@ -44,13 +44,38 @@ const SECRETS: &[&str] = &["x_ssh_password", "x_ssh_sha512passwd", "x_ssh_md5pas
 /// The `setting` documents [`apply_site`] can change (Channel AI's follows the country).
 const SITE_KEYS: [&str; 8] = ["mgmt", "super_mgmt", "rsyslogd", "ntp", "snmp", "country", "locale", "radio_ai"];
 
+/// Makes the SSH password's SHA-512 hash for a password and rounds, or says why not.
+type Hasher<'a> = &'a dyn Fn(&str, u32) -> Result<String, String>;
+
+/// Hashes there and then: for a preview, which runs off the engine, and for tests.
+fn hash_now(pw: &str, rounds: u32) -> Result<String, String> {
+    Ok(crate::ssh::sha512_crypt(pw, rounds))
+}
+
 /// Applies a patch: `{ mgmt: {...}, super_mgmt: {...}, rsyslogd: {...}, snmp: {...}, ntp: {...}, country, timezone }`.
 pub fn apply_site(state: &mut Value, p: &Value) -> Result<String, String> {
+    apply_site_with(state, p, &hash_now)
+}
+
+/// The hashes a save needs, made before it, off the engine: (password, rounds, hash).
+type Hashes = Vec<(String, u32, String)>;
+
+/// A save with the hashes made for it: the engine, which handles the APs' informs,
+/// runs no SHA-512 (about 50 ms at the most rounds on a laptop, more on a small
+/// host). Hashes missing mean the
+/// settings changed since they were made (another password stored).
+fn apply_site_hashed(state: &mut Value, (p, hashes): &(Value, Hashes)) -> Result<String, String> {
+    apply_site_with(state, p, &|pw, rounds| {
+        hashes.iter().find(|(p, r, _)| p == pw && *r == rounds).map(|h| h.2.clone()).ok_or_else(|| "the SSH settings changed while saving: try again".to_string())
+    })
+}
+
+fn apply_site_with(state: &mut Value, p: &Value, hash: Hasher) -> Result<String, String> {
     let before = SITE_KEYS.map(|k| setting(state, k).clone());
     let rules_before = (country(state), mgmt_flag(state, "outdoor_mode_enabled"));
     let mut notes: Vec<String> = Vec::new();
     if !p["mgmt"].is_null() {
-        site_mgmt(setting_mut(state, "mgmt"), &p["mgmt"], &mut notes)?;
+        site_mgmt(setting_mut(state, "mgmt"), &p["mgmt"], &mut notes, hash)?;
     }
     if !p["super_mgmt"].is_null() {
         site_analytics(state, &p["super_mgmt"])?;
@@ -99,7 +124,7 @@ fn changed_settings(before: &[Value; SITE_KEYS.len()], state: &Value) -> Vec<Str
 }
 
 /// LEDs, the outdoor default and the APs' SSH access (`mgmt`).
-fn site_mgmt(doc: &mut Value, m: &Value, notes: &mut Vec<String>) -> Result<(), String> {
+fn site_mgmt(doc: &mut Value, m: &Value, notes: &mut Vec<String>, hash: Hasher) -> Result<(), String> {
     copy_fields(m, doc, &[("led_enabled", Bool), ("outdoor_mode_enabled", Bool), ("x_ssh_enabled", Bool), ("x_ssh_auth_password_enabled", Bool), ("x_ssh_bind_wildcard", Bool)])?;
     // The official controller turns this on with every save of these settings; the
     // features it gates (band steering, minimum signal and more) need it.
@@ -122,14 +147,14 @@ fn site_mgmt(doc: &mut Value, m: &Value, notes: &mut Vec<String>) -> Result<(), 
         })?),
     };
     if let Some(pw) = str_field(m, "x_ssh_password")? {
-        set_ssh_password(doc, pw, rounds)?;
+        set_ssh_password_with(doc, pw, rounds, hash)?;
         notes.push("SSH password".into());
     } else if let Some(r) = rounds
         && hash_rounds(doc) != Some(r)
     {
         // The same password, hashed again: apctl keeps it for its own logins.
         let pw = doc["x_ssh_password"].as_str().filter(|p| !p.is_empty()).ok_or("apctl has no SSH password to hash again: set one with the new rounds")?.to_string();
-        doc["x_ssh_sha512passwd"] = json!(crate::ssh::sha512_crypt(&pw, r));
+        doc["x_ssh_sha512passwd"] = json!(hash(&pw, r)?);
         notes.push("SSH password hash rounds".into());
     }
     if !m["x_ssh_keys"].is_null() {
@@ -328,6 +353,10 @@ fn hash_rounds(doc: &Value) -> Option<u32> {
 /// the site's hash was given in apctl (written in it), else apctl's default: an
 /// official hash, at crypt's default, is not kept to.
 pub(crate) fn set_ssh_password(doc: &mut Value, pw: &str, rounds: Option<u32>) -> Result<(), String> {
+    set_ssh_password_with(doc, pw, rounds, &hash_now)
+}
+
+fn set_ssh_password_with(doc: &mut Value, pw: &str, rounds: Option<u32>, hash: Hasher) -> Result<(), String> {
     // The official rule is 12 or more with upper and lower case, a digit and a
     // symbol; a long password (20 or more, e.g. a generated one) is accepted too.
     let classes = [|c: char| c.is_ascii_uppercase(), |c: char| c.is_ascii_lowercase(), |c: char| c.is_ascii_digit(), |c: char| c.is_ascii_punctuation() || c == ' '];
@@ -338,7 +367,7 @@ pub(crate) fn set_ssh_password(doc: &mut Value, pw: &str, rounds: Option<u32>) -
     doc["x_ssh_password"] = json!(pw);
     let chosen = doc["x_ssh_sha512passwd"].as_str().is_some_and(|h| h.starts_with("$6$rounds=")).then(|| hash_rounds(doc)).flatten();
     let rounds = rounds.or(chosen).filter(|r| crate::ssh::SSH_HASH_ROUNDS_RANGE.contains(r)).unwrap_or(crate::ssh::SSH_HASH_ROUNDS);
-    doc["x_ssh_sha512passwd"] = json!(crate::ssh::sha512_crypt(pw, rounds));
+    doc["x_ssh_sha512passwd"] = json!(hash(pw, rounds)?);
     // Only firmware without SHA-512 crypt used the MD5 one; a stale copy must not stay.
     if let Some(o) = doc.as_object_mut() {
         o.remove("x_ssh_md5passwd");
@@ -458,7 +487,25 @@ fn site_view(state: &Value, secrets: bool) -> Value {
 
 /// PUT /api/settings/site {patch} (`?preview=true` to see the effect)
 pub async fn put_site(State(s): State<AppState>, Query(q): Query<PreviewQuery>, Json(b): Json<Patch>) -> Result<Json<Value>, ApiError> {
-    crate::settings::change(&s, &q, apply_site, b.patch).await
+    let m = &b.patch["mgmt"];
+    if q.preview || !s.active || m["x_ssh_password"].is_null() && m["ssh_hash_rounds"].is_null() {
+        return crate::settings::change(&s, &q, apply_site, b.patch).await;
+    }
+    // The same edit on a copy, off the engine, makes the hashes the save needs. Its
+    // errors are the save's, which reports them.
+    let current = crate::api::current_state(&s)?;
+    let patch = b.patch.clone();
+    let hashes = tokio::task::spawn_blocking(move || {
+        let made = std::cell::RefCell::new(Hashes::new());
+        let _ = apply_site_with(&mut (*current).clone(), &patch, &|pw, rounds| {
+            let h = crate::ssh::sha512_crypt(pw, rounds);
+            made.borrow_mut().push((pw.to_string(), rounds, h.clone()));
+            Ok(h)
+        });
+        made.into_inner()
+    })
+    .await?;
+    crate::settings::change(&s, &q, apply_site_hashed, (b.patch, hashes)).await
 }
 
 #[cfg(test)]
@@ -504,12 +551,28 @@ mod tests {
         assert_eq!(rounds(&s), 6_000);
         edit(&mut s, json!({ "mgmt": { "x_ssh_password": "and yet another passphrase", "ssh_hash_rounds": 7_000 } })).unwrap();
         assert_eq!(rounds(&s), 7_000);
-        for bad in [json!(4_999), json!(500_001), json!("50000"), json!(-1)] {
-            assert!(edit(&mut s, json!({ "mgmt": { "ssh_hash_rounds": bad } })).unwrap_err().contains("5000 to 500000"));
+        for bad in [json!(4_999), json!(100_001), json!("50000"), json!(-1)] {
+            assert!(edit(&mut s, json!({ "mgmt": { "ssh_hash_rounds": bad } })).unwrap_err().contains("5000 to 100000"));
         }
         // Without the password apctl can't hash it again.
         setting_mut(&mut s, "mgmt").as_object_mut().unwrap().remove("x_ssh_password");
         assert!(edit(&mut s, json!({ "mgmt": { "ssh_hash_rounds": 8_000 } })).unwrap_err().contains("no SSH password"));
+    }
+
+    #[test]
+    fn a_save_uses_the_hashes_made_for_it() {
+        let mut s = state();
+        let patch = json!({ "mgmt": { "x_ssh_password": "a much better passphrase", "ssh_hash_rounds": 6_000 } });
+        // Made beforehand for this password and rounds: used, not made again.
+        let made = vec![("a much better passphrase".to_string(), 6_000, "$6$rounds=6000$made$before".to_string())];
+        apply_site_hashed(&mut s, &(patch.clone(), made)).unwrap();
+        assert_eq!(setting(&s, "mgmt")["x_ssh_sha512passwd"], "$6$rounds=6000$made$before");
+        // Made for other settings than the save finds (the rounds again, for another
+        // password stored since): no hash is made in the save.
+        let made = vec![("old-password".to_string(), 7_000, "$6$rounds=7000$x$y".to_string())];
+        let err = apply_site_hashed(&mut s, &(json!({ "mgmt": { "ssh_hash_rounds": 7_000 } }), made)).unwrap_err();
+        assert!(err.contains("changed while saving"), "{err}");
+        assert_eq!(setting(&s, "mgmt")["x_ssh_sha512passwd"], "$6$rounds=6000$made$before", "nothing saved");
     }
 
     #[test]

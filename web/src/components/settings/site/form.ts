@@ -22,7 +22,7 @@ export type MgmtForm = {
 };
 
 /** The rounds apctl gives a new password's hash, and the range it takes. */
-export const SSH_HASH_ROUNDS = { default: 50000, min: 5000, max: 500000 };
+export const SSH_HASH_ROUNDS = { default: 50000, min: 5000, max: 100000 };
 
 const keyLine = (k: SshKey) =>
   [k.type, k.key, k.comment].filter(Boolean).join(" ");

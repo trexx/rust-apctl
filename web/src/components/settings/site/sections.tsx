@@ -134,7 +134,7 @@ export function Ssh({
       </Row>
       <Row
         label="Password hash"
-        hint={`SHA-512 rounds, ${SSH_HASH_ROUNDS.min.toLocaleString()}–${SSH_HASH_ROUNDS.max.toLocaleString()}: more makes a leaked password slower to crack and every login slower (about 0.7 s at 50,000 on a U6-Mesh). A changed value hashes the current password again; a new password keeps it, or gets ${SSH_HASH_ROUNDS.default.toLocaleString()} over the official controller's 5,000.`}
+        hint={`SHA-512 rounds, ${SSH_HASH_ROUNDS.min.toLocaleString()}–${SSH_HASH_ROUNDS.max.toLocaleString()}: more makes a leaked password slower to crack and every login slower: about 0.7 s at 50,000 on a U6-Mesh, several times that on older APs, and apctl waits 15 s. A changed value hashes the current password again; a new password keeps it, or gets ${SSH_HASH_ROUNDS.default.toLocaleString()} over the official controller's 5,000.`}
       >
         <NumberInput
           {...bind("ssh_hash_rounds")}
