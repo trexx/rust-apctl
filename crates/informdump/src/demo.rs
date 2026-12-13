@@ -56,6 +56,9 @@ const APS: [Ap; 3] = [
     Ap { mac: "0e:5d:7a:10:00:03", name: "Studio", ip: [192, 168, 1, 23], ng: RadioPlan { channel: 11, width: 20, power: 12 }, na: RadioPlan { channel: 44, width: 40, power: 17 }, reboot: Some((5 * 3600 + 1200, 420)) },
 ];
 
+/// The router the APs are plugged into (a real manufacturer prefix, a made-up device part).
+const ROUTER_MAC: &str = "48:a9:8a:5e:01:01";
+
 /// The center frequency (MHz) of a 20 MHz channel on a band: `na`, else 2.4 GHz.
 fn center_freq(band: &str, channel: i64) -> i64 {
     if band == "na" { 5000 + channel * 5 } else { 2407 + channel * 5 }
@@ -736,6 +739,10 @@ impl Sim {
             eth["rx_packets"] = json!((totals.rx / 900.0) as i64);
             eth["tx_packets"] = json!((totals.tx / 600.0) as i64);
         }
+        // The router it is plugged into, heard over LLDP, as a U6-Mesh reports a router
+        // that powers it: the port ID is the router's MAC again, not the port's name.
+        p["lldp_table"] = json!([{ "chassis_id": ROUTER_MAC, "chassis_id_subtype": "mac", "is_wired": true, "local_port_idx": 1, "local_port_name": "eth0",
+                                   "mgmt_ips": ["192.168.1.1"], "port_id": ROUTER_MAC, "power_allocated": 15400, "power_requested": 0 }]);
         p["vap_table"] = Value::Array(vaps.rows);
     }
 }

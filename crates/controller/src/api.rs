@@ -557,6 +557,9 @@ struct DeviceDetail<'a> {
     device: DeviceOut<'a>,
     clients: Vec<ListedView<'a>>,
     locating: bool,
+    /// The manufacturer of the switch or router its uplink is plugged into, by the
+    /// MAC it reports over LLDP.
+    uplink_vendor: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -583,7 +586,9 @@ async fn device(State(s): State<AppState>, MacPath(mac): MacPath) -> Result<Resp
         }
     };
     let clients = clients.iter().map(ListedView::new).collect();
-    Ok(Json(DeviceDetail { device: DeviceOut { view: &view, stored_only }, clients, locating }).into_response())
+    let neighbor = view.snapshot.uplink.as_ref().and_then(|u| u.neighbor.as_ref());
+    let uplink_vendor = neighbor.and_then(|n| n.chassis_id.parse::<Mac>().ok()).and_then(|m| s.vendors.lookup(&m));
+    Ok(Json(DeviceDetail { device: DeviceOut { view: &view, stored_only }, clients, locating, uplink_vendor }).into_response())
 }
 
 /// A client as its page shows it: its view, plus its name, manufacturer and controls.
@@ -1439,13 +1444,16 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn device_and_client_lists() {
-        let (s, _engine, _dir) = state();
+        let (mut s, _engine, dir) = state();
+        let oui = dir.join("oui.csv");
+        std::fs::write(&oui, "Registry,Assignment,Organization Name,Organization Address\nMA-L,48A98A,Routerboard.com,\"Riga\"\n").unwrap();
+        s.get_mut().vendors = crate::vendor::Vendors::load(&oui).unwrap();
         // One AP reporting with a client, one only in the database.
         let (tx, _) = broadcast::channel(16);
         let mut engine = crate::engine::Engine::new(s.writer.clone(), Default::default(), s.live.clone(), tx);
         let payload = json!({ "mac": "02:00:00:00:00:01", "hostname": "Hall", "uptime": 100, "vap_table": [
             { "bssid": "b1", "essid": "Home", "radio": "na", "channel": 36, "usage": "user", "sta_table": [{ "mac": "02:00:00:00:01:01", "hostname": "phone" }] },
-        ] });
+        ], "if_table": [{ "name": "eth0", "up": true }], "lldp_table": [{ "chassis_id": "48:a9:8a:00:00:01", "local_port_name": "eth0", "is_wired": true }] });
         // The one in the database is restored as at start, before any inform.
         s.writer.exec(Db::Config, "INSERT INTO devices (mac, hostname, model, first_seen, last_seen) VALUES ('02:00:00:00:00:02', 'Attic', 'U6', 10, 20)", vec![]);
         s.writer.exec(Db::Config, "INSERT INTO clients (mac, first_seen, last_seen, ap_mac, bssid) VALUES ('02:00:00:00:01:02', 10, 20, '02:00:00:00:00:02', 'b2')", vec![]);
@@ -1462,6 +1470,8 @@ pub(crate) mod tests {
         }));
         let one = get_json(&app, "/api/devices/02:00:00:00:00:01").await;
         assert_eq!((one["clients"][0]["sample"]["hostname"].as_str(), one["locating"].as_bool()), (Some("phone"), Some(false)));
+        // The router its uplink is plugged into, named by its MAC's manufacturer.
+        assert_eq!((one["device"]["snapshot"]["uplink"]["neighbor"]["chassis_id"].as_str(), one["uplink_vendor"].as_str()), (Some("48:a9:8a:00:00:01"), Some("Routerboard.com")));
         let stored = get_json(&app, "/api/devices/02:00:00:00:00:02").await;
         assert_eq!((stored["device"]["snapshot"]["ap"]["hostname"].as_str(), stored["device"]["stored_only"].as_bool()), (Some("Attic"), Some(true)));
         // A stored AP is shaped like a live one, with only stored_only added.

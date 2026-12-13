@@ -238,6 +238,41 @@ pub struct UplinkSample {
     pub rx_dropped: Option<i64>,
     #[serde(skip_serializing)]
     pub tx_dropped: Option<i64>,
+    /// The switch or router the uplink is plugged into, when the AP hears it over LLDP.
+    pub neighbor: Option<LldpNeighbor>,
+}
+
+/// What an AP hears over LLDP on its uplink: its `lldp_table` row for that interface.
+/// The firmware passes on the neighbour's chassis ID (a MAC), its management
+/// addresses and the PoE power it allocated, but not its name or description; from
+/// a MikroTik router (U6-Mesh 8.8.16) the port ID it sends is the chassis MAC again,
+/// not the port's name, which `lldpcli` on the AP does show.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct LldpNeighbor {
+    pub chassis_id: String,
+    /// Its port, when the AP reports one other than the chassis ID.
+    pub port_id: Option<String>,
+    pub mgmt_ips: Vec<String>,
+    /// The PoE power it allocated to the AP and the power the AP asked for over LLDP,
+    /// in milliwatts, when not 0.
+    pub power_allocated_mw: Option<i64>,
+    pub power_requested_mw: Option<i64>,
+}
+
+/// The first wired LLDP neighbour on `ifname` with a chassis ID, as the official
+/// controller keeps the rows of the AP's uplink.
+fn lldp_neighbor(p: &Value, ifname: &str) -> Option<LldpNeighbor> {
+    p["lldp_table"].as_array()?.iter().filter(|r| r["local_port_name"].as_str() == Some(ifname) && r["is_wired"].as_bool() != Some(false)).find_map(|r| {
+        let chassis_id = string(&r["chassis_id"])?;
+        let power = |k: &str| int(&r[k]).filter(|w| *w > 0);
+        Some(LldpNeighbor {
+            port_id: string(&r["port_id"]).filter(|p| *p != chassis_id),
+            mgmt_ips: r["mgmt_ips"].as_array().into_iter().flatten().filter_map(string).collect(),
+            power_allocated_mw: power("power_allocated"),
+            power_requested_mw: power("power_requested"),
+            chassis_id,
+        })
+    })
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -783,6 +818,7 @@ pub fn parse_with_scans(ts: Ts, p: &Value) -> anyhow::Result<(Snapshot, Scans)> 
             tx_errors: int(&i["tx_errors"]),
             rx_dropped: int(&i["rx_dropped"]),
             tx_dropped: int(&i["tx_dropped"]),
+            neighbor: lldp_neighbor(p, uplink_name),
         });
 
     let mem_total = int(&sys["mem_total"]);
@@ -951,6 +987,25 @@ pub(crate) mod tests {
         assert_eq!(local_secs(&serde_json::json!("1970-01-01T00:00:00")), None, "before 2000: a clock not set");
         assert_eq!(local_secs(&serde_json::json!("2000-03-01T00:00:01")), Some(951_868_801));
         assert_eq!(local_secs(&serde_json::json!("2026-10-12 20:44:26")), None);
+    }
+
+    #[test]
+    fn the_uplink_s_lldp_neighbour_is_its_row_for_that_interface() {
+        // As a U6-Mesh reports a router (8.8.16): the port ID is the chassis MAC again.
+        let row = |port: &str, local: &str, wired: bool| {
+            serde_json::json!({ "chassis_id": "02:00:00:00:00:fe", "chassis_id_subtype": "mac", "is_wired": wired, "local_port_idx": 1, "local_port_name": local,
+                                "mgmt_ips": ["192.0.2.1"], "port_id": port, "power_allocated": 15400, "power_requested": 0 })
+        };
+        let inform = |lldp: Value| serde_json::json!({ "mac": "02:00:00:00:00:01", "if_table": [{ "name": "eth0", "up": true }], "lldp_table": lldp });
+        let neighbor = |lldp: Value| parse(1000, &inform(lldp)).unwrap().uplink.unwrap().neighbor;
+        let n = neighbor(serde_json::json!([row("02:00:00:00:00:fe", "eth0", true)])).unwrap();
+        assert_eq!(n, LldpNeighbor { chassis_id: "02:00:00:00:00:fe".into(), port_id: None, mgmt_ips: vec!["192.0.2.1".into()], power_allocated_mw: Some(15400), power_requested_mw: None });
+        // A port named apart from the chassis; rows of other interfaces, or wireless ones, are not the uplink's.
+        let n = neighbor(serde_json::json!([row("x", "eth1", true), row("y", "eth0", false), row("Port 5", "eth0", true)])).unwrap();
+        assert_eq!(n.port_id.as_deref(), Some("Port 5"));
+        assert_eq!(neighbor(serde_json::json!([])), None);
+        assert_eq!(neighbor(serde_json::json!([{ "chassis_id": "", "local_port_name": "eth0" }])), None, "no chassis ID");
+        assert_eq!(parse(1000, &serde_json::json!({ "mac": "02:00:00:00:00:01", "if_table": [{ "name": "eth0" }] })).unwrap().uplink.unwrap().neighbor, None);
     }
 
     #[test]

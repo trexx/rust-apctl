@@ -12,7 +12,7 @@ import {
   useSeries,
   useSiteTop,
 } from "../api";
-import type { InformError, TimeSpan } from "../api";
+import type { InformError, LldpNeighbor, TimeSpan } from "../api";
 import { COLORS, Chart, SpanPage, useTimeSpan } from "../components/Chart";
 import {
   Dot,
@@ -101,7 +101,7 @@ function DevicePage({ mac }: { mac: string }) {
       </div>
     );
   if (!detail.data) return <QueryNote q={detail} />;
-  const { device: d, clients } = detail.data;
+  const { device: d, clients, uplink_vendor } = detail.data;
   const ap = d.snapshot.ap;
   const up = d.snapshot.uplink;
   // A stored AP not heard from yet may know neither its firmware nor its address.
@@ -175,6 +175,13 @@ function DevicePage({ mac }: { mac: string }) {
             label={`Uplink ${up.ifname}`}
             value={uplinkText(up)}
             sub={`${bytes(up.rx_bytes)} received, ${bytes(up.tx_bytes)} sent · packets ${compact(up.rx_packets)} in, ${compact(up.tx_packets)} out · since start`}
+          />
+        )}
+        {up?.neighbor && (
+          <Stat
+            label="Plugged into"
+            value={uplink_vendor ?? canonicalMac(up.neighbor.chassis_id)}
+            sub={neighborText(up.neighbor, uplink_vendor != null)}
           />
         )}
         {ap.gateway && (
@@ -334,6 +341,21 @@ const ms = (v: number | null) =>
 
 const lossText = (v: number | null) =>
   v == null ? "—" : `${v.toFixed(v < 1 ? 2 : 1)}%`;
+
+/** What else the AP hears of its LLDP neighbour: its port, address and the PoE power
+ * it allocated; its MAC too when the manufacturer stands for it above. */
+function neighborText(n: LldpNeighbor, named: boolean) {
+  const watts = (mw: number) => `${(mw / 1000).toFixed(1)} W`;
+  return [
+    n.port_id && `port ${n.port_id}`,
+    named && canonicalMac(n.chassis_id),
+    ...n.mgmt_ips,
+    n.power_allocated_mw != null && `PoE ${watts(n.power_allocated_mw)} allocated`,
+    n.power_requested_mw != null && `${watts(n.power_requested_mw)} asked for`,
+  ]
+    .filter(Boolean)
+    .join(" · ") || "over LLDP";
+}
 
 /** The eMMC's estimate, a tenth of its life per step. */
 function wearText(level: number) {

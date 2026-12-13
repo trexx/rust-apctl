@@ -207,6 +207,8 @@ export interface DeviceDetail {
         tx_bytes: number | null;
         rx_packets: number | null;
         tx_packets: number | null;
+        /** The switch or router it is plugged into, when the AP hears it over LLDP. */
+        neighbor: LldpNeighbor | null;
       } | null;
       radios: RadioSample[];
       vaps: VapSample[];
@@ -220,6 +222,19 @@ export interface DeviceDetail {
   /** Its connected clients, without their names (`useClientNames` has them). */
   clients: ListedClientView[];
   locating: boolean;
+  /** The manufacturer of the switch or router its uplink is plugged into, by its MAC. */
+  uplink_vendor: string | null;
+}
+
+/** An AP's LLDP neighbour on its uplink, as its firmware passes it on (no name). */
+export interface LldpNeighbor {
+  chassis_id: string;
+  /** Only when it is not the chassis ID again. */
+  port_id: string | null;
+  mgmt_ips: string[];
+  /** PoE power in milliwatts, when not 0. */
+  power_allocated_mw: number | null;
+  power_requested_mw: number | null;
 }
 
 /** `fields`: a column for each field asked for (`useSeries` types them by its list, so a chart draws only what it fetched). */

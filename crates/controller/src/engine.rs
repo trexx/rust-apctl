@@ -3470,7 +3470,7 @@ mod tests {
         let s = &v["snapshot"];
         assert_eq!(keys(s), "ap radios uplink vaps");
         assert_eq!(keys(&s["ap"]), "cpu flash_wear gateway hostname inform_errors ip load1 load15 load5 mem mem_total mem_used model model_display satisfaction uptime version");
-        assert_eq!(keys(&s["uplink"]), "full_duplex ifname rx_bytes rx_packets speed tx_bytes tx_packets up");
+        assert_eq!(keys(&s["uplink"]), "full_duplex ifname neighbor rx_bytes rx_packets speed tx_bytes tx_packets up");
         assert_eq!(keys(&s["radios"][0]), "antenna_gain bw channel cs_timeouts cu_interf cu_self_rx cu_self_tx cu_total max_txpower min_txpower noise_floor radio resets scan_failed tx_power tx_timeouts");
         assert_eq!(
             keys(&s["vaps"][0]),
