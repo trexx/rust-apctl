@@ -587,7 +587,8 @@ async fn device(State(s): State<AppState>, MacPath(mac): MacPath) -> Result<Resp
     };
     let clients = clients.iter().map(ListedView::new).collect();
     let neighbor = view.snapshot.uplink.as_ref().and_then(|u| u.neighbor.as_ref());
-    let uplink_vendor = neighbor.and_then(|n| n.chassis_id.parse::<Mac>().ok()).and_then(|m| s.vendors.lookup(&m));
+    // As for a BSSID: a locally administered MAC on a router or bridge is no phone's privacy MAC.
+    let uplink_vendor = neighbor.and_then(|n| s.vendors.lookup_str(&n.chassis_id));
     Ok(Json(DeviceDetail { device: DeviceOut { view: &view, stored_only }, clients, locating, uplink_vendor }).into_response())
 }
 
@@ -1472,6 +1473,10 @@ pub(crate) mod tests {
         assert_eq!((one["clients"][0]["sample"]["hostname"].as_str(), one["locating"].as_bool()), (Some("phone"), Some(false)));
         // The router its uplink is plugged into, named by its MAC's manufacturer.
         assert_eq!((one["device"]["snapshot"]["uplink"]["neighbor"]["chassis_id"].as_str(), one["uplink_vendor"].as_str()), (Some("48:a9:8a:00:00:01"), Some("Routerboard.com")));
+        // One with a locally administered MAC (a Linux bridge, say) has no manufacturer, not a phone's privacy label.
+        engine.handle(report(json!({ "mac": "02:00:00:00:00:03", "hostname": "Loft", "uptime": 100, "vap_table": [], "if_table": [{ "name": "eth0", "up": true }],
+            "lldp_table": [{ "chassis_id": "02:11:22:33:44:55", "local_port_name": "eth0", "is_wired": true }] })));
+        assert_eq!(get_json(&app, "/api/devices/02:00:00:00:00:03").await["uplink_vendor"], Value::Null);
         let stored = get_json(&app, "/api/devices/02:00:00:00:00:02").await;
         assert_eq!((stored["device"]["snapshot"]["ap"]["hostname"].as_str(), stored["device"]["stored_only"].as_bool()), (Some("Attic"), Some(true)));
         // A stored AP is shaped like a live one, with only stored_only added.
