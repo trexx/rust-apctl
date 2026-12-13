@@ -6,14 +6,15 @@ import { centre } from "./shared";
 
 type Cell = ApScan["cells"][number];
 
-/** The 20 MHz channels a scanned channel of `width` spans: on 2.4 GHz a 40 MHz one
- *  takes its partner above on 1–7 and below on 8–13 (as `centre` places it); on
- *  5 GHz the block of its width that holds it. */
+/** The 20 MHz channels a channel of `width` spans: on 2.4 GHz a 40 MHz one runs to
+ *  its partner four above on 1–7 and four below on 8–13 (as `centre` places it), the
+ *  channels between included; on 5 GHz the block of its width that holds it. */
 function spanned(channel: number, width: number | null, band: string): number[] {
   const w = width && width > 20 ? width : 20;
   if (band === "ng") {
     if (w === 20) return [channel];
-    return channel <= 7 ? [channel, channel + 4] : [channel - 4, channel];
+    const lo = channel <= 7 ? channel : channel - 4;
+    return [lo, lo + 1, lo + 2, lo + 3, lo + 4];
   }
   const group = w / 5;
   const base = channel >= 149 ? 149 : 36;
@@ -28,10 +29,16 @@ const step = (u: number | null) =>
 const range = (chs: number[]) =>
   chs.length > 1 ? `${chs[0]}–${chs[chs.length - 1]}` : `${chs[0]}`;
 
+/** The grid columns a scanned channel takes: on 2.4 GHz only its own, as wider ones
+ *  overlap each other (each channel has its own 40 MHz entry); on 5 GHz its block. */
+const columnsOf = (c: Cell, width: number, band: string) => (band === "ng" ? [c.channel] : spanned(c.channel, width, band));
+
 /** What a cell says when hovered. */
-function cellTitle(c: Cell, chs: number[], own: boolean) {
+function cellTitle(c: Cell, band: string, own: boolean) {
+  const chs = spanned(c.channel, c.width, band);
+  const pair = band === "ng" && chs.length > 1 ? ` (${c.channel} with ${c.channel === chs[0] ? chs[4] : chs[0]})` : "";
   return [
-    `Channel ${range(chs)}${c.width ? ` · ${c.width} MHz` : ""}`,
+    `Channel ${range(chs)}${pair}${c.width ? ` · ${c.width} MHz` : ""}`,
     `busy ${c.utilization ?? "—"}%`,
     `interference ${c.interference ?? "—"} dBm`,
     own && "the AP's own channel: its own traffic counts as busy",
@@ -59,12 +66,12 @@ function heardOn(neighbors: Neighbor[], channels: number[], band: string) {
   return out;
 }
 
-/** A row's cells at one width: each scanned channel spanning its 20 MHz columns, a gap where none was scanned. */
+/** A row's cells at one width: each scanned channel over its columns (see `columnsOf`), a gap where none was scanned. */
 function rowCells(cells: Cell[], width: number, columns: number[], band: string) {
   const out: { col: number; cell: Cell | null; chs: number[] }[] = [];
   for (let col = 0; col < columns.length; ) {
-    const cell = cells.find((c) => (c.width ?? 20) === width && spanned(c.channel, width, band)[0] === columns[col]);
-    const chs = cell ? spanned(cell.channel, width, band).filter((c) => columns.includes(c)) : [columns[col]!];
+    const cell = cells.find((c) => (c.width ?? 20) === width && columnsOf(c, width, band)[0] === columns[col]);
+    const chs = cell ? columnsOf(cell, width, band).filter((c) => columns.includes(c)) : [columns[col]!];
     out.push({ col, cell: cell ?? null, chs });
     col += Math.max(1, chs.length);
   }
@@ -111,7 +118,7 @@ function ScanRows({ ap, view, now }: { ap: ApScan; view: SpectrumView; now: numb
               key={col}
               colSpan={chs.length}
               className={`scan-cell${s === null ? "" : ` u${s}`}${mine ? " own" : ""}`}
-              title={cellTitle(cell, chs, mine)}
+              title={cellTitle(cell, view.band, mine)}
             >
               <b>{cell.utilization ?? "—"}%</b>
               {cell.interference !== null && <div className="small">{cell.interference}</div>}
@@ -242,7 +249,7 @@ export function ChannelScan({ band, neighbors }: { band: string; neighbors: Neig
               </div>
               <p className="muted small">
                 Each AP measures the channels when it scans (in the background now and then, or with Scan now) at the width it
-                scans at: on 5 GHz the U6-Mesh scans whole 80 MHz blocks. Interference is the level of other signals it heard
+                scans at: on 5 GHz an AP may scan whole 40 or 80 MHz blocks. Interference is the level of other signals it heard
                 (dBm: lower is quieter). On its own channel the AP's own traffic counts as busy. Networks heard come from the
                 APs' scans of neighbouring networks, counted on each channel they span, with the strongest signal (dBm).
               </p>

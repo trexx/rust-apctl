@@ -454,9 +454,7 @@ const SCAN_TIME_SLACK: Ts = 30;
 /// reported without its age, the time it was first reported (an old scan so ages).
 const SPECTRUM_REFRESH_SECS: Ts = 3600;
 /// A spectrum row as written: its scan's time (if the AP gives its age), the `ts` it
-/// is dated by (that, or when first reported), and its figures.
-/// A scanned channel as last written: the scan's time if dated, the date written, its
-/// figures, and its key in the table (channel and width).
+/// is dated by (that, or when first reported), its figures, and its key in the table.
 type ScanRow = (Option<Ts>, Ts, crate::model::SpectrumSample, ScanKey);
 
 /// A scanned channel's key in the `spectrum` table: one row per channel and width, so a
