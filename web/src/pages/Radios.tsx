@@ -288,13 +288,23 @@ function ChannelPlan({
                           </b>
                         ) : p.change ? (
                           <b className="suggest">
-                            → {p.suggested_channel}{" "}
+                            → {p.suggested_channel}
+                            {p.suggested_width !== p.width &&
+                              ` / ${p.suggested_width} MHz`}{" "}
                             <span className="muted small">
                               (score {p.suggested_score})
                             </span>
                           </b>
                         ) : (
                           <span className="muted">keep</span>
+                        )}
+                        {p.width_hint !== null && (
+                          <div
+                            className="muted small"
+                            title="Set its width to auto in its radio settings for Channel AI to change it"
+                          >
+                            {p.width_hint} MHz would be better
+                          </div>
                         )}
                       </td>
                       <td className="small">

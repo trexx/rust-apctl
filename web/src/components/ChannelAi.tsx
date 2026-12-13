@@ -54,6 +54,8 @@ export function PlanActions({
       name: p.name,
       from: p.current_channel,
       to: p.suggested_channel,
+      width: p.suggested_width,
+      newWidth: p.suggested_width !== p.width,
     }));
   return (
     <div className="actions">
@@ -84,10 +86,13 @@ export function PlanActions({
           disabled={!active || busy || changes.length === 0}
           onClick={() =>
             window.confirm(
-              `Move ${changes.map((c) => `${c.name ?? c.mac} to channel ${c.to}`).join(", ")}? Clients reconnect briefly.`,
+              `Move ${changes.map((c) => `${c.name ?? c.mac} to channel ${c.to}${c.newWidth ? ` at ${c.width} MHz` : ""}`).join(", ")}? Clients reconnect briefly.`,
             ) &&
             void run(async () => {
-              const { applied } = await applyChannelPlan(band, changes);
+              const { applied } = await applyChannelPlan(
+                band,
+                changes.map(({ newWidth: _, ...c }) => c),
+              );
               return applied === 1
                 ? "1 AP gets the new channel with its next report."
                 : `${applied} APs get the new channel with their next report.`;
@@ -108,6 +113,9 @@ export function PlanActions({
     </div>
   );
 }
+
+/** The 5 GHz widths Channel AI may give an AP. */
+const WIDTHS = [20, 40, 80, 160];
 
 /** The hours to choose from, at the setting's minute (an imported one keeps it). */
 const hours = (minute: number) =>
@@ -160,8 +168,9 @@ export function ChannelAiPanel() {
       </div>
       <p className="muted small">
         Each night every AP scans its bands, then APs move to clearly better
-        channels among the ones allowed below, at their current width, when the
-        plan as a whole is better by more than 10%. An AP on a channel no longer
+        channels among the ones allowed below, when the plan as a whole is
+        better by more than 10%. An AP keeps its width unless widths are
+        suggested below and its width is set to auto in its radio settings. An AP on a channel no longer
         allowed moves regardless. APs on a wireless uplink, excluded APs, APs
         being upgraded and, on 2.4 GHz, APs broadcasting an SSID locked to
         channel 6 keep their channel, even one no longer allowed.
@@ -206,6 +215,28 @@ export function ChannelAiPanel() {
             onChange={(dfs) => save({ dfs })}
             label="DFS channels (radar can force an AP off them)"
           />
+        </Row>
+        <Row
+          label="5 GHz widths"
+          hint="applied to APs whose width is auto; suggested for the rest"
+        >
+          <Toggle
+            value={s.suggest_width}
+            disabled={!can}
+            onChange={(suggest_width) => save({ suggest_width })}
+            label="Suggest widths"
+          />
+          {s.suggest_width &&
+            WIDTHS.map((w) => (
+              <Toggle
+                key={w}
+                value={s.widths.includes(w)}
+                // At least one stays.
+                disabled={!can || (s.widths.length === 1 && s.widths[0] === w)}
+                onChange={(on) => save({ widths: toggled(s.widths, w, on) })}
+                label={`${w} MHz`}
+              />
+            ))}
         </Row>
         <Row label="Excluded APs">
           {/* Once the APs are known: until then, every excluded AP would show as unknown. */}

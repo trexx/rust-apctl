@@ -656,7 +656,7 @@ const EVENTS: { [K in EventKind]: EventSpec<K> } = {
           : moves
               .map(
                 (m) =>
-                  `${m.name ?? names[m.mac] ?? m.mac} ${m.from ?? "?"} → ${m.to ?? "?"}`,
+                  `${m.name ?? names[m.mac] ?? m.mac} ${m.from ?? "?"} → ${m.to ?? "?"}${m.width ? ` (${m.width} MHz)` : ""}`,
               )
               .join(", ")
       }${moves.length > 0 && !d.applied ? ` (not applied${d.error ? `: ${d.error}` : ""})` : ""}`;

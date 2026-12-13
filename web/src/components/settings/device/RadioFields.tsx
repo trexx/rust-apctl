@@ -19,6 +19,8 @@ type RadioForm = {
   loadbalance_enabled: boolean;
   /** Null while unset (the AP then keeps its own limit). */
   maxsta: number | null;
+  /** Channel AI may change the width. */
+  apctl_width_auto: boolean;
 };
 
 /** The sensitivity level shown while unset: the weakest the settings accept. */
@@ -47,6 +49,7 @@ export function radioForm(r: RadioSettings): RadioForm {
     sens_level: r.sens_level,
     loadbalance_enabled: r.loadbalance_enabled ?? false,
     maxsta: r.maxsta,
+    apctl_width_auto: r.apctl_width_auto ?? false,
   };
 }
 
@@ -139,6 +142,12 @@ export function RadioFields({
             }),
           ]}
         />
+        {r.radio === "na" && (
+          <Toggle
+            {...bind("apctl_width_auto")}
+            label="Channel AI may change the width"
+          />
+        )}
       </Row>
       <Row label="Transmit power">
         <Select

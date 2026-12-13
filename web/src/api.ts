@@ -298,7 +298,8 @@ export interface ConfigPushed {
 export interface ChannelPlanRun {
   band?: string;
   trigger?: string;
-  changes?: { mac: Mac; name?: string | null; from?: number | null; to: number | null }[];
+  /** `width`: the width (MHz) it runs at after (older events lack it). */
+  changes?: { mac: Mac; name?: string | null; from?: number | null; to: number | null; width?: number | null }[];
   applied?: boolean;
   error?: string | null;
 }
@@ -838,9 +839,15 @@ export interface PlanEntry {
   current_score: number;
   current_reasons: string[];
   suggested_channel: number;
+  /** The width (MHz) with the suggested channel: another than `width` only for an AP whose width is auto. */
+  suggested_width: number;
   suggested_score: number;
   suggested_reasons: string[];
   change: boolean;
+  /** Channel AI may change its width (set in its radio settings). */
+  width_auto: boolean;
+  /** For an AP whose width isn't auto: the width that would be better, when another than its own. */
+  width_hint: number | null;
   /** Kept as is: excluded, on a wireless uplink, or being upgraded. */
   pinned: boolean;
   /** Its channel is not one Channel AI may use, so it moves regardless. */
@@ -2033,6 +2040,8 @@ export interface RadioSettings {
   antenna_id: number | null;
   loadbalance_enabled: boolean | null;
   maxsta: number | null;
+  /** apctl's own: Channel AI may change the width (never sent to the AP). */
+  apctl_width_auto: boolean | null;
   has_blocker: boolean;
   /** What the radio can do, from the AP's record (the power range also from its inform, else 1 to 30 dBm): the ranges the server checks an edit against. */
   caps: { min_txpower: number; max_txpower: number; max_width: number };
@@ -2157,7 +2166,8 @@ export interface ChannelPlanResult {
 }
 
 export interface ChannelAiStatus {
-  settings: { enabled: boolean; hour: number; minute: number; radios: string[]; dfs: boolean; exclude_devices: Mac[] };
+  /** `suggest_width`: plans weigh other 5 GHz widths (`widths`), applied to APs whose width is auto. */
+  settings: { enabled: boolean; hour: number; minute: number; radios: string[]; dfs: boolean; exclude_devices: Mac[]; suggest_width: boolean; widths: number[] };
   timezone: string | null;
   next_run: number | null;
   running: boolean;
@@ -2201,7 +2211,7 @@ export function useChannelAi() {
 }
 export const startScan = (band: string) => send<{ scanning: Mac[] }>("POST", "/api/rf/scan", { band });
 export const runChannelAi = (bands?: string[]) => send<{ started: boolean }>("POST", "/api/rf/channel-ai/run", { bands });
-export const applyChannelPlan = (band: string, changes: { mac: Mac; name: string | null; from: number | null; to: number }[]) =>
+export const applyChannelPlan = (band: string, changes: { mac: Mac; name: string | null; from: number | null; to: number; width: number }[]) =>
   send<{ applied: number }>("POST", "/api/rf/channel-plan/apply", { band, changes });
 export const saveChannelAi = (patch: Record<string, unknown>) => send<{ saved: boolean; what: string }>("PUT", "/api/rf/channel-ai", { patch });
 

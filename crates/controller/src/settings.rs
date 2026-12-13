@@ -493,13 +493,13 @@ pub async fn passphrase(State(s): State<AppState>, Path(id): Path<String>) -> Re
 /// Fields of an AP radio an edit may change, which its description names.
 const RADIO_FIELDS: &[&str] = &[
     "radio", "name", "channel", "ht", "tx_power_mode", "tx_power", "min_rssi_enabled", "min_rssi", "hard_noise_floor_enabled", "sens_level_enabled", "sens_level",
-    "antenna_gain", "antenna_id", "vwire_enabled", "loadbalance_enabled", "maxsta",
+    "antenna_gain", "antenna_id", "vwire_enabled", "loadbalance_enabled", "maxsta", "apctl_width_auto",
 ];
 
 /// The [`RADIO_FIELDS`] the editor shows.
 const RADIO_VIEW_FIELDS: &[&str] = &[
     "radio", "channel", "ht", "tx_power_mode", "tx_power", "min_rssi_enabled", "min_rssi", "hard_noise_floor_enabled", "sens_level_enabled", "sens_level",
-    "antenna_gain", "antenna_id", "loadbalance_enabled", "maxsta",
+    "antenna_gain", "antenna_id", "loadbalance_enabled", "maxsta", "apctl_width_auto",
 ];
 
 /// Fields of an AP the editor shows and edits, besides its radios.
@@ -709,7 +709,7 @@ pub(crate) fn outdoor(state: &Value, d: &Value) -> bool {
 
 /// The channel widths (MHz) of a band, narrowest first; a radio has those up
 /// to its [`RadioCaps::max_width`].
-fn band_widths(band: &str) -> &'static [i64] {
+pub(crate) fn band_widths(band: &str) -> &'static [i64] {
     match band {
         "ng" => &[20, 40],
         "na" => &[20, 40, 80, 160],
@@ -1877,6 +1877,9 @@ fn radio_edit(e: &DeviceEdit, rp: &Value, before: &Value, d: &mut Value, iot_loc
         }
         r["ht"] = json!(ht);
     }
+    // apctl's own: Channel AI may change this radio's width (see `channelai::set_channels`).
+    // The render never reads it, so the AP's config is as before.
+    copy_fields(rp, r, &[("apctl_width_auto", Bool)])?;
     match &rp["channel"] {
         Value::Null => {}
         Value::String(a) if a == "auto" => r["channel"] = json!("auto"),
@@ -2602,6 +2605,17 @@ mod tests {
     }
 
     #[test]
+    fn whether_channel_ai_may_change_a_radios_width_is_kept_with_it() {
+        let mut s = state();
+        let what = dev(&mut s, json!({ "radios": [{ "radio": "na", "apctl_width_auto": true }] })).unwrap();
+        assert!(what.contains("apctl_width_auto"), "{what}");
+        let r = &s["devices"][0]["radio_table"][1];
+        assert_eq!((&r["radio"], &r["apctl_width_auto"]), (&json!("na"), &json!(true)));
+        assert_eq!(radio_view(&s, r, &Value::Null)["apctl_width_auto"], json!(true));
+        assert!(dev(&mut s, json!({ "radios": [{ "radio": "na", "apctl_width_auto": "yes" }] })).is_err());
+    }
+
+    #[test]
     fn ap_edits_are_checked_against_the_radio_and_country() {
         let mut s = state();
         let what = dev(&mut s, json!({ "name": "Hallway", "led_override": "off", "radios": [{ "radio": "na", "channel": 100, "tx_power_mode": "custom", "tx_power": 12 }] })).unwrap();
@@ -2774,7 +2788,7 @@ mod tests {
         assert_eq!(radio_view(&s, &json!({ "radio": "na", "ht": "40" }), &Value::Null)["ht"], json!(40), "a width stored as text is sent as a number");
         s["setting"].as_array_mut().unwrap().retain(|x| x["key"] != "radio_ai");
         // So is the channel Channel AI or a plan would set.
-        crate::channelai::set_channels(&mut s, "na", &[(AP1.parse().unwrap(), 153)], &HashSet::new()).unwrap();
+        crate::channelai::set_channels(&mut s, "na", &[(AP1.parse().unwrap(), 153, None)], &HashSet::new()).unwrap();
         assert_eq!(s["devices"][0]["radio_table"][1]["channel"], 153);
     }
 

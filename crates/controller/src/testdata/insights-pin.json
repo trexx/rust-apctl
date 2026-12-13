@@ -972,7 +972,9 @@
         "suggested_reasons": [],
         "suggested_score": 0.0,
         "suggested_width": 80,
-        "width": 80
+        "width": 80,
+        "width_auto": false,
+        "width_hint": null
       },
       {
         "change": true,
@@ -993,7 +995,9 @@
         "suggested_reasons": [],
         "suggested_score": 0.0,
         "suggested_width": 80,
-        "width": 80
+        "width": 80,
+        "width_auto": false,
+        "width_hint": null
       }
     ]
   },
@@ -1018,7 +1022,9 @@
         "suggested_reasons": [],
         "suggested_score": 0.0,
         "suggested_width": 20,
-        "width": 20
+        "width": 20,
+        "width_auto": false,
+        "width_hint": null
       },
       {
         "change": false,
@@ -1034,7 +1040,9 @@
         "suggested_reasons": [],
         "suggested_score": 0.0,
         "suggested_width": 20,
-        "width": 20
+        "width": 20,
+        "width_auto": false,
+        "width_hint": null
       }
     ]
   },
