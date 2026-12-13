@@ -493,13 +493,13 @@ pub async fn passphrase(State(s): State<AppState>, Path(id): Path<String>) -> Re
 /// Fields of an AP radio an edit may change, which its description names.
 const RADIO_FIELDS: &[&str] = &[
     "radio", "name", "channel", "ht", "tx_power_mode", "tx_power", "min_rssi_enabled", "min_rssi", "hard_noise_floor_enabled", "sens_level_enabled", "sens_level",
-    "antenna_gain", "antenna_id", "vwire_enabled", "loadbalance_enabled", "maxsta", "apctl_width_auto",
+    "antenna_gain", "antenna_id", "vwire_enabled", "loadbalance_enabled", "maxsta", "apctl_width_auto", "apctl_power_auto",
 ];
 
 /// The [`RADIO_FIELDS`] the editor shows.
 const RADIO_VIEW_FIELDS: &[&str] = &[
     "radio", "channel", "ht", "tx_power_mode", "tx_power", "min_rssi_enabled", "min_rssi", "hard_noise_floor_enabled", "sens_level_enabled", "sens_level",
-    "antenna_gain", "antenna_id", "loadbalance_enabled", "maxsta", "apctl_width_auto",
+    "antenna_gain", "antenna_id", "loadbalance_enabled", "maxsta", "apctl_width_auto", "apctl_power_auto",
 ];
 
 /// Fields of an AP the editor shows and edits, besides its radios.
@@ -1900,6 +1900,13 @@ fn radio_edit(e: &DeviceEdit, rp: &Value, before: &Value, d: &mut Value, iot_loc
         return Err("the 2.4 GHz channel is locked by an SSID's IoT setting: it can only go to 6".into());
     }
     copy_fields(rp, r, &[("tx_power_mode", Enum(&["auto", "high", "medium", "low", "custom", "disabled"]))])?;
+    // A power mode chosen by hand: Channel AI no longer sets this radio's power (see `channelai::set_channels`).
+    if !rp["tx_power_mode"].is_null()
+        && let Some(r) = r.as_object_mut()
+    {
+        r.remove("apctl_power_auto");
+        r.remove("apctl_power_before");
+    }
     let (lo, hi) = (caps.min_txpower, caps.max_txpower);
     if let Some(tx) = int_field(rp, "tx_power", lo, hi).map_err(|_| format!("{label}: power must be {lo} to {hi} dBm"))? {
         r["tx_power"] = json!(tx);
@@ -2616,6 +2623,22 @@ mod tests {
     }
 
     #[test]
+    fn a_power_mode_chosen_by_hand_takes_the_power_back_from_channel_ai() {
+        let mut s = state();
+        let r = |s: &mut Value| s["devices"][0]["radio_table"][1].as_object_mut().unwrap().clone();
+        for (k, v) in [("tx_power_mode", json!("custom")), ("tx_power", json!(17)), ("apctl_power_auto", json!(true)), ("apctl_power_before", json!(null))] {
+            s["devices"][0]["radio_table"][1][k] = v;
+        }
+        assert_eq!(radio_view(&s, &s["devices"][0]["radio_table"][1], &Value::Null)["apctl_power_auto"], json!(true));
+        // Another field leaves it to Channel AI.
+        dev(&mut s, json!({ "radios": [{ "radio": "na", "min_rssi_enabled": true }] })).unwrap();
+        assert!(r(&mut s).contains_key("apctl_power_auto"));
+        dev(&mut s, json!({ "radios": [{ "radio": "na", "tx_power_mode": "custom", "tx_power": 15 }] })).unwrap();
+        let after = r(&mut s);
+        assert_eq!((after.get("tx_power"), after.contains_key("apctl_power_auto"), after.contains_key("apctl_power_before")), (Some(&json!(15)), false, false));
+    }
+
+    #[test]
     fn ap_edits_are_checked_against_the_radio_and_country() {
         let mut s = state();
         let what = dev(&mut s, json!({ "name": "Hallway", "led_override": "off", "radios": [{ "radio": "na", "channel": 100, "tx_power_mode": "custom", "tx_power": 12 }] })).unwrap();
@@ -2788,7 +2811,7 @@ mod tests {
         assert_eq!(radio_view(&s, &json!({ "radio": "na", "ht": "40" }), &Value::Null)["ht"], json!(40), "a width stored as text is sent as a number");
         s["setting"].as_array_mut().unwrap().retain(|x| x["key"] != "radio_ai");
         // So is the channel Channel AI or a plan would set.
-        crate::channelai::set_channels(&mut s, "na", &[(AP1.parse().unwrap(), 153, None)], &HashSet::new()).unwrap();
+        crate::channelai::set_channels(&mut s, "na", &[crate::channelai::Move::to(AP1.parse().unwrap(), 153)], &HashSet::new()).unwrap();
         assert_eq!(s["devices"][0]["radio_table"][1]["channel"], 153);
     }
 

@@ -48,15 +48,24 @@ export function PlanActions({
   // A run scans each band itself, and the server refuses a scan meanwhile.
   const running = ai.data.running;
   const changes = (plan?.plan ?? [])
-    .filter((p) => p.change)
+    .filter((p) => p.change || p.suggested_power !== null)
     .map((p) => ({
       mac: p.mac,
       name: p.name,
       from: p.current_channel,
       to: p.suggested_channel,
       width: p.suggested_width,
+      power: p.suggested_power,
       newWidth: p.suggested_width !== p.width,
     }));
+  const say = (c: (typeof changes)[number]) => {
+    const parts = [
+      c.from !== c.to || c.newWidth ? `to channel ${c.to}` : "",
+      c.newWidth ? `at ${c.width} MHz` : "",
+      c.power !== null ? `at ${c.power} dBm` : "",
+    ];
+    return `${c.name ?? c.mac} ${parts.filter(Boolean).join(" ")}`;
+  };
   return (
     <div className="actions">
       <div className="actions-row">
@@ -86,7 +95,7 @@ export function PlanActions({
           disabled={!active || busy || changes.length === 0}
           onClick={() =>
             window.confirm(
-              `Move ${changes.map((c) => `${c.name ?? c.mac} to channel ${c.to}${c.newWidth ? ` at ${c.width} MHz` : ""}`).join(", ")}? Clients reconnect briefly.`,
+              `Set ${changes.map(say).join(", ")}? Clients reconnect briefly.`,
             ) &&
             void run(async () => {
               const { applied } = await applyChannelPlan(
@@ -170,7 +179,12 @@ export function ChannelAiPanel() {
         Each night every AP scans its bands, then APs move to clearly better
         channels among the ones allowed below, when the plan as a whole is
         better by more than 10%. An AP keeps its width unless widths are
-        suggested below and its width is set to auto in its radio settings. An AP on a channel no longer
+        suggested below and its width is set to auto in its radio settings.
+        With power suggested, an AP whose power is auto is turned down (3 dB a
+        night at most, not under 12 dBm) while another of your APs on its
+        channel hears it at −82 dBm or louder, as far as its weakest regular
+        client stays 9 dB over the radio's minimum signal (−80 dBm when unset);
+        and turned up while that client is within 6 dB of it. An AP on a channel no longer
         allowed moves regardless. APs on a wireless uplink, excluded APs, APs
         being upgraded and, on 2.4 GHz, APs broadcasting an SSID locked to
         channel 6 keep their channel, even one no longer allowed.
@@ -237,6 +251,23 @@ export function ChannelAiPanel() {
                 label={`${w} MHz`}
               />
             ))}
+        </Row>
+        <Row
+          label="Transmit power"
+          hint="set on APs whose power is auto; suggested for the rest"
+        >
+          <Toggle
+            value={s.suggest_power}
+            disabled={!can}
+            onChange={(suggest_power) =>
+              (suggest_power ||
+                window.confirm(
+                  "APs whose power Channel AI set go back to auto. Continue?",
+                )) &&
+              save({ suggest_power })
+            }
+            label="Suggest power"
+          />
         </Row>
         <Row label="Excluded APs">
           {/* Once the APs are known: until then, every excluded AP would show as unknown. */}

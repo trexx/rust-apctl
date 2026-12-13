@@ -275,28 +275,47 @@ function ChannelPlan({
                         <span className="muted small">
                           {" "}
                           / {r?.bw ?? p.width} MHz
+                          {p.tx_power !== null && ` · ${p.tx_power} dBm`}
                         </span>
                       </td>
                       <td>{p.current_score}</td>
-                      <td className="nowrap">
-                        {p.change && p.not_allowed ? (
-                          <b className="suggest">
-                            → {p.suggested_channel}{" "}
-                            <span className="muted small">
-                              (now on a channel it may not use)
-                            </span>
-                          </b>
-                        ) : p.change ? (
-                          <b className="suggest">
-                            → {p.suggested_channel}
-                            {p.suggested_width !== p.width &&
-                              ` / ${p.suggested_width} MHz`}{" "}
-                            <span className="muted small">
-                              (score {p.suggested_score})
-                            </span>
-                          </b>
-                        ) : (
-                          <span className="muted">keep</span>
+                      <td>
+                        <div className="nowrap">
+                          {p.change && p.not_allowed ? (
+                            <b className="suggest">
+                              → {p.suggested_channel}{" "}
+                              <span className="muted small">
+                                (now on a channel it may not use)
+                              </span>
+                            </b>
+                          ) : p.change ? (
+                            <b className="suggest">
+                              → {p.suggested_channel}
+                              {p.suggested_width !== p.width &&
+                                ` / ${p.suggested_width} MHz`}{" "}
+                              <span className="muted small">
+                                (score {p.suggested_score})
+                              </span>
+                            </b>
+                          ) : (
+                            <span className="muted">keep</span>
+                          )}
+                        </div>
+                        {p.suggested_power !== null && (
+                          <div className="small">
+                            <b className="suggest">
+                              power → {p.suggested_power} dBm
+                            </b>{" "}
+                            <span className="muted">({p.power_reason})</span>
+                          </div>
+                        )}
+                        {p.power_hint !== null && (
+                          <div
+                            className="muted small"
+                            title="Set its power to auto in its radio settings for Channel AI to change it"
+                          >
+                            {p.power_hint} dBm would be better ({p.power_reason})
+                          </div>
                         )}
                         {p.width_hint !== null && (
                           <div

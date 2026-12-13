@@ -39,7 +39,8 @@ export function radioForm(r: RadioSettings): RadioForm {
     radio: r.radio,
     channel: r.channel === "auto" ? "auto" : Number(r.channel),
     ht: r.width,
-    tx_power_mode: r.tx_power_mode,
+    // A power Channel AI sets is shown as the auto it was: choosing a mode takes it back.
+    tx_power_mode: r.apctl_power_auto ? "auto" : r.tx_power_mode,
     tx_power:
       r.tx_power === null || r.tx_power === "auto" ? null : Number(r.tx_power),
     min_rssi_enabled: r.min_rssi_enabled ?? false,
@@ -155,6 +156,11 @@ export function RadioFields({
           onChange={setPowerMode}
           options={POWER}
         />
+        {r.apctl_power_auto && form.tx_power_mode === "auto" && (
+          <span className="muted small">
+            Channel AI set it to {r.tx_power} dBm
+          </span>
+        )}
         {form.tx_power_mode === "custom" && (
           <label className="small">
             <NumberInput
