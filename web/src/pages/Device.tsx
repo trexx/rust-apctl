@@ -158,7 +158,7 @@ function DevicePage({ mac }: { mac: string }) {
         <Stat
           label="CPU"
           value={pct(ap.cpu)}
-          sub={`load ${ap.load1 ?? "—"} · ${ap.load5 ?? "—"} · ${ap.load15 ?? "—"}`}
+          sub={`load ${[ap.load1, ap.load5, ap.load15].map(loadText).join(" · ")}`}
         />
         <Stat
           label="Memory"
@@ -338,6 +338,9 @@ function DeviceLogs({ mac }: { mac: string }) {
 /** Milliseconds, to a tenth below 10. */
 const ms = (v: number | null) =>
   v == null ? "—" : `${v.toFixed(v < 10 ? 1 : 0)} ms`;
+
+/** A load average as the AP reports it, with two decimals: "1.00", not "1". */
+const loadText = (v: number | null | undefined) => (v == null ? "—" : v.toFixed(2));
 
 const lossText = (v: number | null) =>
   v == null ? "—" : `${v.toFixed(v < 1 ? 2 : 1)}%`;
