@@ -309,7 +309,7 @@ async fn run(s: AppState, bands: Vec<String>, trigger: &'static str, _running: R
             let dfs = settings(live.state.as_deref()).dfs;
             (dfs, allowed(live.state.as_deref(), band, dfs), pinned(&live, band))
         };
-        let plan = match crate::channelplan::compute_plan(&s, band.clone(), dfs, allowed, pinned).await {
+        let plan = match crate::channelplan::compute_plan(&s, band.clone(), dfs, allowed, pinned, None).await {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!("channel AI: no plan for {band}: {}", e.1);

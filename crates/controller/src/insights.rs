@@ -2592,7 +2592,7 @@ mod tests {
         async fn outputs() -> Value {
             let (s, base, _store) = site();
             let q = |band: Option<&str>, mac: Option<&str>| Query(RangeQuery { range: None, from: Some(base), to: Some(base + 3600), band: band.map(Into::into), mac: mac.map(|m| m.parse().unwrap()) });
-            let plan = |band: &str, dfs: bool| Query(PlanQuery { band: Some(band.into()), dfs: Some(dfs) });
+            let plan = |band: &str, dfs: bool| Query(PlanQuery { band: Some(band.into()), dfs: Some(dfs), widths: None });
             let st = || State(s.clone());
             let mut out = json!({
                 "activity": ok(activity(st(), q(None, None), Query(Default::default())).await),
@@ -2861,12 +2861,12 @@ mod tests {
         #[tokio::test]
         async fn plans_leave_out_old_scans() {
             let (s, base, t) = site();
-            let before = json!(ok(channel_plan(State(s.clone()), Query(PlanQuery { band: Some("na".into()), dfs: Some(true) })).await));
+            let before = json!(ok(channel_plan(State(s.clone()), Query(PlanQuery { band: Some("na".into()), dfs: Some(true), widths: None })).await));
             // A scan from long ago saying the channel the plan picks for A2 is full.
             let c = t.db(Db::Config);
             let row = vec![text(A2), text("na"), int(52), int(80), int(100), int(100), int(9), int(base - 8 * 86400)];
             insert(&c, "spectrum", &["ap_mac", "radio", "channel", "width", "utilization", "interference", "other_bss_count", "ts"], vec![row]);
-            let after = json!(ok(channel_plan(State(s), Query(PlanQuery { band: Some("na".into()), dfs: Some(true) })).await));
+            let after = json!(ok(channel_plan(State(s), Query(PlanQuery { band: Some("na".into()), dfs: Some(true), widths: None })).await));
             assert_eq!(before, after);
         }
 
@@ -2882,7 +2882,7 @@ mod tests {
                 live.state = Some(std::sync::Arc::new(state));
             }
             // A2 sits on 36, which Germany allows indoors only; of what it lists (36, 52, 100) only 100 is left.
-            let plan = ok(channel_plan(State(s), Query(PlanQuery { band: Some("na".into()), dfs: Some(true) })).await);
+            let plan = ok(channel_plan(State(s), Query(PlanQuery { band: Some("na".into()), dfs: Some(true), widths: None })).await);
             let a2 = plan.plan.iter().find(|p| p.mac == A2).unwrap();
             assert_eq!((a2.current_channel, a2.suggested_channel, a2.not_allowed), (36, 100, true));
             let a1 = plan.plan.iter().find(|p| p.mac == A1).unwrap();
