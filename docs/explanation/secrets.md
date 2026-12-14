@@ -1,0 +1,55 @@
+# About secrets in apctl
+
+apctl handles a few secrets that give control of the network, and several files carry
+them. This page is about which secrets those are, where they live, and what protects
+them.
+
+## What is secret
+
+- **The APs' keys.** Each AP encrypts its informs with a key shared only with its
+  controller. Whoever has an AP's key can read its informs, and answer them as its
+  controller (see [About apctl and the APs](apctl-and-the-aps.md)).
+- **The Wi-Fi passphrases**, and the SNMP community.
+- **The site's SSH login** for the APs, which apctl uses to adopt APs by IP and for the
+  terminal.
+- **apctl's own account.**
+
+## Where they are
+
+The keys and passphrases are in apctl's settings, in `config.db`, and so in every file
+that copies the settings:
+
+- apctl's backups;
+- the Network Application's `.unf` backup you import;
+- an `informdump import` snapshot.
+
+The Network Application's backups are encrypted with a fixed key built into it, the same
+for every installation, so they hide nothing from whoever has the file. apctl's backups are encrypted only with
+a key you provide (`--backup-key`), and are written in clear without one. Treat each of
+these files as you would the passphrases themselves. Once apctl has a key, it restores
+only backups sealed with that key.
+
+## The account
+
+The account is kept apart from the settings: a `username:hash` line with an Argon2id
+hash, either in the `accounts` file in the data directory, or in a users file you keep
+(`--users-file`). Backups do not include it, so a restore does not change who can log
+in.
+
+Sessions are random tokens, of which apctl keeps only the SHA-256, so a copy of
+`config.db` cannot be used to log in. A session lasts 30 days from its last use, and
+ends when the account's line changes, as it does with a new password.
+
+## Without a login
+
+`--no-login` makes the web UI read-only for anyone who reaches it. That still shows the
+whole site, so it withholds the secrets: the Wi-Fi passphrases, the SNMP community,
+backup downloads, and the AP terminals.
+
+## Headers from proxies
+
+The login throttle counts failed logins per client address, and the session cookie is
+marked Secure over HTTPS. Behind a proxy, apctl learns those from `X-Forwarded-*`
+headers, which any client can send. So apctl believes them only from the addresses in
+`--trusted-proxies`; see
+[How to run apctl behind a reverse proxy](../how-to/reverse-proxy.md).

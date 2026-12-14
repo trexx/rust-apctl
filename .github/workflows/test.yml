@@ -28,7 +28,7 @@ jobs:
           components: 'clippy'
       - uses: 'trexx/actions/.github/actions/rust-cache@main'
       # The tests built on real captures need fixtures kept outside the repository
-      # (APCTL_TESTDATA, docs/captures.md), which CI never has: they pass without
+      # (APCTL_TESTDATA, docs/development/captures.md), which CI never has: they pass without
       # checking anything.
       - name: 'Capture fixtures'
         run: 'echo "::notice::the capture-based golden tests have no fixtures in CI (APCTL_TESTDATA): they return early and show as passed without checking anything"'

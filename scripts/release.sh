@@ -13,11 +13,11 @@
 # waits for the tag's Build run (which tests the published images) to pass, and pins
 # its digest. The Build run is checked with gh; without gh that is left out, with a note.
 #
-# The version must match crates/controller/Cargo.toml, and docs/kubernetes.md must
+# The version must match crates/controller/Cargo.toml, and docs/how-to/kubernetes.md must
 # name its image. Stops at the first failure.
 #
 # The checks need the capture fixtures ($APCTL_TESTDATA/2026-10-12-u6m-8.8.11, see
-# docs/captures.md): the tests built on them, the rendered-config goldens among them,
+# docs/development/captures.md): the tests built on them, the rendered-config goldens among them,
 # return early as passed without them, and CI never has them, so this is the one place
 # they run before a release. Without the fixtures the script stops before the checks;
 # --no-fixtures goes on without them, with a note. --no-test runs no checks at all.
@@ -76,8 +76,8 @@ if [ "$crate" != "$version" ]; then
   exit 1
 fi
 # The Kubernetes example names the image of the latest release.
-if ! grep -Eq "rust-apctl:${version//./\\.}([^0-9A-Za-z.-]|$)" docs/kubernetes.md; then
-  echo "docs/kubernetes.md does not name rust-apctl:$version; update its image line" >&2
+if ! grep -Eq "rust-apctl:${version//./\\.}([^0-9A-Za-z.-]|$)" docs/how-to/kubernetes.md; then
+  echo "docs/how-to/kubernetes.md does not name rust-apctl:$version; update its image line" >&2
   exit 1
 fi
 
@@ -105,7 +105,7 @@ if [ $test = 1 ]; then
   # The capture-based tests return early, as passed, without their fixtures.
   if [ -z "${APCTL_TESTDATA:-}" ] || [ ! -d "$APCTL_TESTDATA/2026-10-12-u6m-8.8.11" ]; then
     if [ $fixtures = 1 ]; then
-      echo "the capture fixtures are not there: set APCTL_TESTDATA to the directory that holds 2026-10-12-u6m-8.8.11 (docs/captures.md)," >&2
+      echo "the capture fixtures are not there: set APCTL_TESTDATA to the directory that holds 2026-10-12-u6m-8.8.11 (docs/development/captures.md)," >&2
       echo "or pass --no-fixtures to run the checks without them (the capture-based tests, the rendered-config goldens among them, then check nothing)" >&2
       exit 1
     fi

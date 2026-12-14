@@ -1,10 +1,13 @@
-# Capture session 2026-10-12: two U6-Mesh APs, firmware 8.8.11
+# Capture fixtures
 
-The captures themselves are not in this repository. Tests that replay them read them from
-`$APCTL_TESTDATA/2026-10-12-u6m-8.8.11/` and are skipped when it is not set.
+The capture session of 2026-10-12: two U6-Mesh APs on firmware 8.8.11, managed by the
+official controller 10.6.106.
+
+The captures themselves are not in this repository. Tests that replay them read them
+from `$APCTL_TESTDATA/2026-10-12-u6m-8.8.11/` and are skipped when it is not set.
 
 Config pushes (`setparam` replies) and sample informs, captured while settings were
-changed one at a time in the official controller (10.6.106). They were decoded with
+changed one at a time in the official controller. They were decoded with
 `informdump` and sanitised with `informdump sanitize` as it was on 2026-10-15:
 
 - MACs are replaced with `02:00:00:00:xx:yy`.
