@@ -769,7 +769,8 @@ fn plans_with_hints(
     if let Some((aps, own_bssids, neigh, measured)) = all {
         let what_if = plan_channels(radio, dfs, allowed, pinned, aps, own_bssids, neigh, measured);
         for (e, w) in plan.plan.iter_mut().zip(what_if.plan) {
-            if !e.width_auto && w.suggested_width != e.width {
+            // Against the width set: the one reported may differ (narrowed for radar, say).
+            if !e.width_auto && w.suggested_width != e.set_width {
                 e.width_hint = Some(w.suggested_width);
             }
         }
@@ -1021,7 +1022,10 @@ fn plan_channels(
         .enumerate()
         .map(|(i, ap)| {
             let (cur_score, cur_reasons) = explain(i, &ap.current, &current);
-            let change = evict[i].is_some();
+            // Staying on its channel at the width already set (which the one reported may
+            // differ from) is nothing to change.
+            let set_width = ap.set_width.unwrap_or(ap.width);
+            let change = evict[i].is_some() && !(fin[i].primary == ap.current.primary && fin[i].width == set_width);
             // The reasons for a suggestion are only shown for an AP that moves.
             let (sug_score, sug_reasons) = if change { explain(i, &fin[i], &fin) } else { (cost(i, &fin[i], &fin), Vec::new()) };
             let auto = ap.power.as_ref().is_some_and(|p| p.auto);
@@ -1037,7 +1041,7 @@ fn plan_channels(
                 suggested_channel: fin[i].primary,
                 suggested_width: fin[i].width,
                 width_auto: ap.width_auto && !ap.alt.is_empty(),
-                set_width: ap.set_width.unwrap_or(ap.width),
+                set_width,
                 width_hint: None,
                 suggested_score: sug_score.round(),
                 suggested_reasons: sug_reasons,
@@ -1315,6 +1319,20 @@ mod tests {
         let ap = PlanAp { mac: "a".into(), name: None, current: block("na", 36, 80), width: 80, clients: 3, available: None, legal: None, alt: vec![], demand: 1.0, width_auto: true, power: None, busy: 0.0, set_width: Some(160) };
         let plan = plans_with_hints("na".into(), false, None, HashSet::new(), vec![ap], HashMap::new(), vec![], Measured::default());
         assert_eq!((plan.plan[0].width_auto, plan.plan[0].set_width), (false, 160));
+    }
+
+    #[test]
+    fn widening_to_the_width_already_set_is_no_change_nor_a_hint() {
+        // Set to 160, running at 80 on 36 (narrowed for radar, say): 160 on 36 is where it is.
+        let plan = |width_auto: bool, set_width: i64| {
+            let ap = PlanAp { mac: "a".into(), name: None, current: block("na", 36, 80), width: 80, clients: 3, available: None, legal: None, alt: vec![(160, None, None)], demand: 1.0, width_auto, power: None, busy: 0.0, set_width: Some(set_width) };
+            plans_with_hints("na".into(), true, Some(vec![36, 40, 44, 48, 52, 56, 60, 64]), HashSet::new(), vec![ap], HashMap::new(), vec![], Measured::default())
+        };
+        let as_set = plan(true, 160);
+        assert_eq!((as_set.plan[0].suggested_channel, as_set.plan[0].suggested_width, as_set.plan[0].change), (36, 160, false), "{as_set:?}");
+        assert!(plan(true, 80).plan[0].change, "set to 80, 160 is a change");
+        assert_eq!(plan(false, 160).plan[0].width_hint, None);
+        assert_eq!(plan(false, 80).plan[0].width_hint, Some(160));
     }
 
     /// Each AP's suggested (channel, width).

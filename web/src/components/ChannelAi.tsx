@@ -61,7 +61,9 @@ export function PlanActions({
           ? p.suggested_width
           : null,
       power: p.suggested_power,
-    }));
+    }))
+    // Nothing to write: the same channel, at the width set, at the power it has.
+    .filter((c) => c.from !== c.to || c.width !== null || c.power !== null);
   const say = (c: (typeof changes)[number]) => {
     const parts = [
       c.from !== c.to || c.width !== null ? `to channel ${c.to}` : "",

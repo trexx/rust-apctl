@@ -441,6 +441,10 @@ fn plan_changes(plan: &crate::channelplan::Plan) -> Vec<Change> {
             // set (which the one reported may differ from): no width is a width as set. A
             // change of power alone changes no width.
             let width = (p.change && p.width_auto && p.suggested_width != p.set_width).then_some(p.suggested_width);
+            // Nothing to write: the same channel, at the width set, at the power it has.
+            if p.suggested_channel == p.current_channel && width.is_none() && p.suggested_power.is_none() {
+                return None;
+            }
             Some(Change { mac: p.mac.parse().ok()?, name: p.name.clone(), from: Some(p.current_channel), to: p.suggested_channel, width, power: p.suggested_power })
         })
         .collect()
@@ -917,10 +921,12 @@ mod tests {
         // A width the plan changes is sent, for an AP whose width is auto, against the width
         // set: one set to 80 and running at 40 that the plan keeps at 40 gets 40.
         let auto = |e: crate::channelplan::PlanEntry, set_width: i64| crate::channelplan::PlanEntry { width_auto: true, set_width, ..e };
-        assert_eq!(plan_changes(&plan(entry(36, 80, 36, 40, None)))[0].width, None, "not auto");
+        assert!(plan_changes(&plan(entry(36, 80, 36, 40, None))).is_empty(), "not auto: no width, so nothing to send");
         assert_eq!(plan_changes(&plan(auto(entry(36, 80, 36, 40, None), 80)))[0].width, Some(40));
         assert_eq!(plan_changes(&plan(auto(entry(36, 40, 44, 40, None), 80)))[0].width, Some(40));
         assert_eq!(plan_changes(&plan(auto(entry(36, 40, 44, 80, None), 80)))[0].width, None, "as set");
+        // A move to where it is, at the width set, is nothing to send.
+        assert!(plan_changes(&plan(auto(crate::channelplan::PlanEntry { change: true, ..entry(36, 80, 36, 160, None) }, 160))).is_empty());
         // Set to 160, running at 80: a change of power alone leaves the width as it is.
         assert_eq!(plan_changes(&plan(auto(entry(36, 80, 36, 80, Some(12)), 160)))[0].width, None);
     }
