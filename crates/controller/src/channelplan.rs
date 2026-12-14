@@ -240,6 +240,10 @@ pub struct PlanEntry {
     pub not_allowed: bool,
 }
 
+/// Another width an AP may have: the width (MHz), the primary channels the country
+/// allows it at it, the channel blocks it lists at it (see [`PlanAp::alt`]).
+type AltWidth = (i64, Option<Vec<i64>>, Option<Vec<i64>>);
+
 /// An AP radio as the plan sees it.
 #[derive(Clone)]
 struct PlanAp {
@@ -256,8 +260,9 @@ struct PlanAp {
     /// checks a plan against); `None`: no rules known, or no settings.
     legal: Option<Vec<i64>>,
     /// Other widths the plan may give it (up to the widest its radio can do), each
-    /// with the primary channels the country allows it at that width (as `legal`).
-    alt: Vec<(i64, Option<Vec<i64>>)>,
+    /// with the primary channels the country allows it at that width (as `legal`) and
+    /// the channel blocks it lists at that width (as `available`).
+    alt: Vec<AltWidth>,
     /// How much its clients need the air, 0.25 to 1: by the clients it served this
     /// week, against the AP that served most (see [`WIDTH_GAIN`]).
     demand: f64,
@@ -584,16 +589,19 @@ fn plan_inputs(live: &Live, radio: &str, used: &[crate::threats::UsedBss], since
             let r = d.snapshot.radios.iter().find(|r| r.radio == radio)?;
             let ch = r.channel?;
             let width = if radio == "ng" { 20 } else { r.bw.unwrap_or(80) };
-            let available = live.raw_informs.get(m).and_then(|p| {
-                let rt = crate::settings::inform_radio(p, radio)?;
-                let list: Vec<i64> = rt["spectrum_table"]
-                    .as_array()?
-                    .iter()
-                    .filter(|c| radio == "ng" || c["width"].as_i64() == Some(width))
-                    .filter_map(|c| c["channel"].as_i64())
-                    .collect();
-                (!list.is_empty()).then_some(list)
-            });
+            let available_at = |w: i64| {
+                live.raw_informs.get(m).and_then(|p| {
+                    let rt = crate::settings::inform_radio(p, radio)?;
+                    let list: Vec<i64> = rt["spectrum_table"]
+                        .as_array()?
+                        .iter()
+                        .filter(|c| radio == "ng" || c["width"].as_i64() == Some(w))
+                        .filter_map(|c| c["channel"].as_i64())
+                        .collect();
+                    (!list.is_empty()).then_some(list)
+                })
+            };
+            let available = available_at(width);
             // As `set_channels` judges a channel: at the width its settings run the radio at, not the one reported.
             let doc = docs.get(m).copied();
             let legal_at = |w: i64| state.zip(doc).and_then(|(st, doc)| crate::settings::legal_channels(country, radio, w, crate::settings::outdoor(st, doc)));
@@ -609,7 +617,7 @@ fn plan_inputs(live: &Live, radio: &str, used: &[crate::threats::UsedBss], since
                 .flatten()
                 .copied()
                 .filter(|w| radio == "na" && *w != width && (20..=widest).contains(w))
-                .map(|w| (w, legal_at(w)))
+                .map(|w| (w, legal_at(w), available_at(w)))
                 .collect();
             let doc_radio = doc.and_then(|doc| crate::settings::inform_radio(doc, radio));
             let width_auto = doc_radio.is_some_and(|r| r["apctl_width_auto"].as_bool() == Some(true));
@@ -670,11 +678,14 @@ fn client_edges(samples: &[ClientSample], aps: &[PlanAp]) -> HashMap<String, f64
 /// `CONTEND`. Whole dB; an AP with no regular client is only lowered.
 fn power_for(p: &Power, loudest: Option<(f64, &str)>) -> Option<(i64, String)> {
     let whole = |x: f64| x.floor() as i64;
+    // A power set over the radio's most (imported, say) counts as its most, so what a
+    // plan sets is always one the radio takes.
+    let now = p.now.min(p.high);
     if let Some((heard, by)) = loudest.filter(|(h, _)| *h >= CONTEND) {
         let needed = whole(heard - CONTEND) + 1;
         let room = p.edge.map_or(i64::MAX, |e| whole(e - (p.floor + KEEP_ABOVE)));
-        let d = POWER_STEP.min(needed).min(room).min(p.now - p.low);
-        return (d >= 1).then(|| (p.now - d, format!("{by} hears it at {heard:.0} dBm on its channel")));
+        let d = POWER_STEP.min(needed).min(room).min(now - p.low);
+        return (d >= 1).then(|| (now - d, format!("{by} hears it at {heard:.0} dBm on its channel")));
     }
     let edge = p.edge?;
     if edge >= p.floor + RAISE_BELOW {
@@ -682,8 +693,8 @@ fn power_for(p: &Power, loudest: Option<(f64, &str)>) -> Option<(i64, String)> {
     }
     let needed = (p.floor + RAISE_BELOW - edge).ceil() as i64;
     let room = loudest.map_or(i64::MAX, |(heard, _)| (CONTEND - heard).ceil() as i64 - 1);
-    let d = POWER_STEP.min(needed).min(room).min(p.high - p.now);
-    (d >= 1).then(|| (p.now + d, format!("its weakest client at {edge:.0} dBm")))
+    let d = POWER_STEP.min(needed).min(room).min(p.high - now);
+    (d >= 1).then(|| (now + d, format!("its weakest client at {edge:.0} dBm")))
 }
 
 /// Each AP's demand (see [`PlanAp::demand`]): the clients it served this week (as
@@ -838,8 +849,8 @@ fn plan_channels(
                 c
             };
             let mut c = at(ap.width, ap.available.as_deref(), ap.legal.as_deref());
-            for (w, legal) in &ap.alt {
-                c.extend(at(*w, None, legal.as_deref()));
+            for (w, legal, available) in &ap.alt {
+                c.extend(at(*w, available.as_deref(), legal.as_deref()));
             }
             c
         })
@@ -847,9 +858,10 @@ fn plan_channels(
     let is_pinned: Vec<bool> = aps.iter().map(|ap| ap.mac.parse().is_ok_and(|m: Mac| pinned.contains(&m))).collect();
     // What AP `i` would put up with on block `b`, the others placed as in `placed`
     // (its own entry there is ignored), with (weight, reason) per contribution when `why`.
-    // The widest width each AP may have, and what being narrower costs it (none for an
-    // AP with no other width to have).
-    let widest: Vec<i64> = aps.iter().map(|a| a.alt.iter().map(|(w, _)| *w).chain([a.width]).max().unwrap_or(a.width)).collect();
+    // The widest width each AP may have (that it has a channel block at), and what being
+    // narrower costs it: none for an AP with no other width to have, nor for one the
+    // plan leaves where it is.
+    let widest: Vec<i64> = (0..n).map(|i| if is_pinned[i] { aps[i].width } else { cands[i].iter().map(|b| b.width).chain([aps[i].width]).max().unwrap_or(aps[i].width) }).collect();
     let narrower = |i: usize, w: i64| WIDTH_GAIN * aps[i].demand * (widest[i] as f64 / w.max(20) as f64).log2().max(0.0);
     let contributions = |i: usize, b: &Block, placed: &[Block], mut why: Option<&mut Vec<(f64, String)>>| -> f64 {
         let mut total = narrower(i, b.width);
@@ -929,7 +941,7 @@ fn plan_channels(
     // all do (two sharing one block, each half of it): so the search also starts
     // from every AP at each width it may have (in the block of its channel now), and
     // the best of those plans is kept.
-    let mut levels: Vec<i64> = aps.iter().flat_map(|a| a.alt.iter().map(|(w, _)| *w)).collect();
+    let mut levels: Vec<i64> = aps.iter().flat_map(|a| a.alt.iter().map(|(w, _, _)| *w)).collect();
     levels.sort_unstable();
     levels.dedup();
     let starts = levels.into_iter().map(|w| {
@@ -1154,7 +1166,7 @@ mod tests {
     fn sharing_one_block_as(signal: f64, demand: [f64; 2], auto: [bool; 2]) -> Plan {
         let ap = |mac: &str, ch: i64, demand: f64, width_auto: bool| PlanAp {
             mac: mac.into(), name: None, current: block("na", ch, 80), width: 80, clients: 3, available: None, legal: None,
-            alt: vec![(20, None), (40, None)], demand, width_auto, power: None, busy: 0.0,
+            alt: vec![(20, None, None), (40, None, None)], demand, width_auto, power: None, busy: 0.0,
         };
         let own: HashMap<String, String> = [("bssid-a", "a"), ("bssid-b", "b")].map(|(b, m)| (b.to_string(), m.to_string())).into();
         // Each hears the other's network on its 80 MHz block (centre 5210).
@@ -1224,6 +1236,14 @@ mod tests {
     }
 
     #[test]
+    fn a_power_set_over_the_radios_most_is_planned_from_its_most() {
+        // 27 dBm stored on a radio that does 23 at most: a step down is from 23, and nothing above.
+        let over = Power { now: 27, reported: 23, ..pw(27, Some(-55.0)) };
+        assert_eq!(power_for(&over, Some((-75.0, "Hall"))).map(|p| p.0), Some(20));
+        assert_eq!(power_for(&Power { edge: Some(-77.0), ..over }, None), None);
+    }
+
+    #[test]
     fn a_clients_signal_is_taken_at_the_aps_power_now_and_only_a_regular_ones() {
         let ap = |mac: &str, now: i64| PlanAp {
             mac: mac.into(), name: None, current: block("na", 36, 80), width: 80, clients: 1, available: None, legal: None, alt: vec![], demand: 1.0, width_auto: false,
@@ -1284,10 +1304,49 @@ mod tests {
 
     #[test]
     fn an_ap_alone_keeps_its_width() {
-        let ap = PlanAp { mac: "a".into(), name: None, current: block("na", 36, 80), width: 80, clients: 3, available: None, legal: None, alt: vec![(20, None), (40, None)], demand: 1.0, width_auto: true, power: None, busy: 0.0 };
+        let ap = PlanAp { mac: "a".into(), name: None, current: block("na", 36, 80), width: 80, clients: 3, available: None, legal: None, alt: vec![(20, None, None), (40, None, None)], demand: 1.0, width_auto: true, power: None, busy: 0.0 };
         let plan = plan_channels("na".into(), false, Some(vec![36, 40, 44, 48]), HashSet::new(), vec![ap], HashMap::new(), vec![], Measured::default());
         assert!(!accepted(&plan));
         assert_eq!(placed(&plan), [(36, 80)]);
+    }
+
+    #[test]
+    fn another_width_offers_only_the_channels_the_ap_lists_at_it() {
+        // As below, but the AP lists 44 alone at 40 MHz: 36-40 is not to be had, so it stays.
+        let neigh = vec![("a".to_string(), "n1".to_string(), Some("Next door".to_string()), Some(5230.0), Some(40.0), Some(-45.0))];
+        let ap = PlanAp { mac: "a".into(), name: None, current: block("na", 36, 80), width: 80, clients: 3, available: None, legal: None, alt: vec![(40, None, Some(vec![44]))], demand: 1.0, width_auto: true, power: None, busy: 0.0 };
+        let plan = plan_channels("na".into(), false, Some(vec![36, 40, 44, 48]), HashSet::new(), vec![ap], HashMap::new(), neigh, Measured::default());
+        assert_eq!(placed(&plan), [(36, 80)]);
+        // The AP's list is read width by width.
+        let mac: Mac = "02:00:00:00:00:01".parse().unwrap();
+        let mut live = Live::default();
+        let p = serde_json::json!({ "mac": mac.to_string(), "hostname": "AP1", "radio_table": [{ "name": "wifi1", "radio": "na" }],
+            "vap_table": [{ "name": "ath1", "radio": "na", "channel": 36, "bw": 80, "bssid": "02:00:00:00:01:01", "essid": "Home" }] });
+        live.devices.insert(mac, crate::engine::DeviceView { snapshot: crate::model::parse(1000, &p).unwrap(), online: true, last_seen: 1000, interval: 10, last_full_inform: 1000, last_config_push: None });
+        let table = serde_json::json!([{ "channel": 36, "width": 80 }, { "channel": 36, "width": 40 }, { "channel": 44, "width": 40 }, { "channel": 100, "width": 20 }]);
+        live.raw_informs.insert(mac, std::sync::Arc::new(serde_json::json!({ "radio_table": [{ "radio": "na", "spectrum_table": table }] })));
+        live.state = Some(std::sync::Arc::new(serde_json::json!({ "devices": [{ "mac": mac.to_string(), "radio_table": [{ "radio": "na", "is_11ac": true }] }], "setting": [] })));
+        let (aps, _, _) = plan_inputs(&live, "na", &[], 0, Some(&[20, 40, 80]), None);
+        assert_eq!(aps[0].available, Some(vec![36]));
+        assert_eq!(aps[0].alt.iter().map(|(w, _, a)| (*w, a.clone())).collect::<Vec<_>>(), [(20, Some(vec![100])), (40, Some(vec![36, 44]))]);
+    }
+
+    #[test]
+    fn a_width_with_no_channel_to_have_costs_nothing_nor_does_one_for_an_ap_kept_where_it_is() {
+        // 160 MHz, but no 160 MHz block allowed: no cost, no reason.
+        let plan = |alt: Vec<AltWidth>, pinned: HashSet<Mac>| {
+            let ap = PlanAp { mac: "02:00:00:00:00:01".into(), name: None, current: block("na", 36, 80), width: 80, clients: 3, available: None, legal: None, alt, demand: 1.0, width_auto: true, power: None, busy: 0.0 };
+            plan_channels("na".into(), false, Some(vec![36, 40, 44, 48]), pinned, vec![ap], HashMap::new(), vec![], Measured::default())
+        };
+        let alone = plan(vec![], HashSet::new());
+        let wider = plan(vec![(160, None, None)], HashSet::new());
+        assert_eq!((wider.plan[0].current_score, &wider.plan[0].current_reasons), (alone.plan[0].current_score, &alone.plan[0].current_reasons));
+        // Kept where it is: narrower widths it may not take cost it nothing either.
+        let kept = plan(vec![(20, None, None), (40, None, None)], HashSet::from(["02:00:00:00:00:01".parse().unwrap()]));
+        let narrow = PlanAp { current: block("na", 36, 40), width: 40, ..PlanAp { mac: "02:00:00:00:00:01".into(), name: None, current: block("na", 36, 80), width: 80, clients: 3, available: None, legal: None, alt: vec![(80, None, None)], demand: 1.0, width_auto: true, power: None, busy: 0.0 } };
+        let kept_narrow = plan_channels("na".into(), false, Some(vec![36, 40, 44, 48]), HashSet::from(["02:00:00:00:00:01".parse().unwrap()]), vec![narrow], HashMap::new(), vec![], Measured::default());
+        assert_eq!(kept.plan[0].current_score, alone.plan[0].current_score);
+        assert!(kept_narrow.plan[0].current_reasons.iter().all(|r| !r.starts_with("only")), "{:?}", kept_narrow.plan[0].current_reasons);
     }
 
     #[test]
@@ -1295,7 +1354,7 @@ mod tests {
         // A neighbouring network on 44-48 (40 MHz, centre 5230): the AP on 36-48 at 80 MHz
         // may take 36-40 at 40 MHz instead, clear of it, for half its width.
         let plan = |signal: f64| {
-            let ap = PlanAp { mac: "a".into(), name: None, current: block("na", 36, 80), width: 80, clients: 3, available: None, legal: None, alt: vec![(20, None), (40, None)], demand: 1.0, width_auto: true, power: None, busy: 0.0 };
+            let ap = PlanAp { mac: "a".into(), name: None, current: block("na", 36, 80), width: 80, clients: 3, available: None, legal: None, alt: vec![(20, None, None), (40, None, None)], demand: 1.0, width_auto: true, power: None, busy: 0.0 };
             let neigh = vec![("a".to_string(), "n1".to_string(), Some("Next door".to_string()), Some(5230.0), Some(40.0), Some(signal))];
             plan_channels("na".into(), false, Some(vec![36, 40, 44, 48]), HashSet::new(), vec![ap], HashMap::new(), neigh, Measured::default())
         };
