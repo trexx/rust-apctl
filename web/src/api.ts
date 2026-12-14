@@ -846,7 +846,7 @@ export interface PlanEntry {
   suggested_score: number;
   suggested_reasons: string[];
   change: boolean;
-  /** Channel AI may change its width (set in its radio settings). */
+  /** This plan may change its width: set so in its radio settings, with widths suggested. */
   width_auto: boolean;
   /** For an AP whose width isn't auto: the width that would be better, when another than its own. */
   width_hint: number | null;

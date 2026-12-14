@@ -437,9 +437,10 @@ fn plan_changes(plan: &crate::channelplan::Plan) -> Vec<Change> {
         .iter()
         .filter(|p| p.change || p.suggested_power.is_some())
         .filter_map(|p| {
-            // Only for an AP whose width Channel AI may change, against the width set (which
-            // the one reported may differ from): no width is a width as set.
-            let width = (p.width_auto && p.suggested_width != p.set_width).then_some(p.suggested_width);
+            // Only for an AP the plan moves and whose width it may change, against the width
+            // set (which the one reported may differ from): no width is a width as set. A
+            // change of power alone changes no width.
+            let width = (p.change && p.width_auto && p.suggested_width != p.set_width).then_some(p.suggested_width);
             Some(Change { mac: p.mac.parse().ok()?, name: p.name.clone(), from: Some(p.current_channel), to: p.suggested_channel, width, power: p.suggested_power })
         })
         .collect()
@@ -920,6 +921,8 @@ mod tests {
         assert_eq!(plan_changes(&plan(auto(entry(36, 80, 36, 40, None), 80)))[0].width, Some(40));
         assert_eq!(plan_changes(&plan(auto(entry(36, 40, 44, 40, None), 80)))[0].width, Some(40));
         assert_eq!(plan_changes(&plan(auto(entry(36, 40, 44, 80, None), 80)))[0].width, None, "as set");
+        // Set to 160, running at 80: a change of power alone leaves the width as it is.
+        assert_eq!(plan_changes(&plan(auto(entry(36, 80, 36, 80, Some(12)), 160)))[0].width, None);
     }
 
     #[test]

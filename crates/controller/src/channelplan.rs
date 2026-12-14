@@ -216,7 +216,8 @@ pub struct PlanEntry {
     pub suggested_channel: i64,
     /// The width (MHz) with the suggested channel: its own unless the plan was given others.
     pub suggested_width: i64,
-    /// Channel AI may change its width (a 5 GHz radio set so in its radio settings).
+    /// This plan may change its width: a 5 GHz radio set so in its radio settings, with
+    /// widths suggested (and another it may have).
     pub width_auto: bool,
     /// The width (MHz) its settings run it at, which can differ from the one it reports
     /// (`width`): a plan changes the width only where `suggested_width` differs from this.
@@ -347,7 +348,7 @@ pub async fn compute_plan(s: &AppState, radio: String, dfs: bool, allowed: Optio
     // Each client's signal by the hour this week, with the power its AP had then; and how
     // busy each AP was.
     if aps.iter().any(|a| a.power.is_some()) {
-        let r4 = radio.clone();
+        let (r4, macs4): (String, Vec<String>) = (radio.clone(), aps.iter().map(|a| a.mac.clone()).collect());
         let (samples, busy) = read(&s.store, Db::Metrics, move |c| {
             let mut stmt = c.prepare(
                 "SELECT c.ap_mac, c.mac, c.signal, r.tx_power FROM client_stats_1h c LEFT JOIN radio_stats_1h r ON r.mac = c.ap_mac AND r.radio = c.radio AND r.ts = c.ts \
@@ -355,9 +356,16 @@ pub async fn compute_plan(s: &AppState, radio: String, dfs: bool, allowed: Optio
             )?;
             let rows = stmt.query_map(rusqlite::params![r4, since], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
             let samples = rows.collect::<rusqlite::Result<Vec<ClientSample>>>()?;
-            let mut stmt = c.prepare("SELECT mac, AVG(COALESCE(cu_self_rx, 0) + COALESCE(cu_self_tx, 0)) FROM radio_stats_1h WHERE radio = ?1 AND ts >= ?2 GROUP BY mac")?;
-            let busy = stmt.query_map(rusqlite::params![r4, since], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<f64>>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok((samples, busy.into_iter().filter_map(|(m, b)| Some((m, b?))).collect::<HashMap<String, f64>>()))
+            // AP by AP, a seek on the primary key to its week (by band and time alone, the
+            // grouping by AP would read the whole table).
+            let mut stmt = c.prepare("SELECT AVG(COALESCE(cu_self_rx, 0) + COALESCE(cu_self_tx, 0)) FROM radio_stats_1h WHERE mac = ?1 AND radio = ?2 AND ts >= ?3")?;
+            let mut busy = HashMap::new();
+            for mac in &macs4 {
+                if let Some(b) = stmt.query_row(rusqlite::params![mac, r4, since], |r| r.get::<_, Option<f64>>(0))? {
+                    busy.insert(mac.clone(), b);
+                }
+            }
+            Ok((samples, busy))
         })
         .await?;
         let edges = client_edges(&samples, &aps);
@@ -1028,7 +1036,7 @@ fn plan_channels(
                 current_reasons: cur_reasons,
                 suggested_channel: fin[i].primary,
                 suggested_width: fin[i].width,
-                width_auto: ap.width_auto,
+                width_auto: ap.width_auto && !ap.alt.is_empty(),
                 set_width: ap.set_width.unwrap_or(ap.width),
                 width_hint: None,
                 suggested_score: sug_score.round(),
@@ -1302,6 +1310,11 @@ mod tests {
         assert!(neither.plan.iter().all(|p| p.suggested_width == 80 && p.width_hint == Some(40)));
         // A hint only where the width would change.
         assert!(sharing_one_block_as(-80.0, [1.0, 1.0], [false, false]).plan.iter().all(|p| p.width_hint.is_none()));
+        // Widths not suggested: an AP whose width is auto has none other to have, so this plan
+        // may not change it.
+        let ap = PlanAp { mac: "a".into(), name: None, current: block("na", 36, 80), width: 80, clients: 3, available: None, legal: None, alt: vec![], demand: 1.0, width_auto: true, power: None, busy: 0.0, set_width: Some(160) };
+        let plan = plans_with_hints("na".into(), false, None, HashSet::new(), vec![ap], HashMap::new(), vec![], Measured::default());
+        assert_eq!((plan.plan[0].width_auto, plan.plan[0].set_width), (false, 160));
     }
 
     /// Each AP's suggested (channel, width).

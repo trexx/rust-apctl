@@ -54,10 +54,10 @@ export function PlanActions({
       name: p.name,
       from: p.current_channel,
       to: p.suggested_channel,
-      // Only for an AP whose width is auto, where the plan's is not the one set (the one
-      // reported may differ from it).
+      // Only for an AP the plan moves and whose width it may change, where the plan's is
+      // not the one set (the one reported may differ from it): power alone changes none.
       width:
-        p.width_auto && p.suggested_width !== p.set_width
+        p.change && p.width_auto && p.suggested_width !== p.set_width
           ? p.suggested_width
           : null,
       power: p.suggested_power,
