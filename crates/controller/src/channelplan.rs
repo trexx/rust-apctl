@@ -285,6 +285,9 @@ struct PlanAp {
     /// It is on a wireless uplink on this band (a mesh link), so on its uplink AP's
     /// channel, which it hears loudly (see the power in [`plan_channels`]).
     mesh: bool,
+    /// On a wireless uplink: the AP of ours it is on, by the BSSID it reports being
+    /// connected to (`uplink_bssid`, as the official controller finds it), when found.
+    uplink: Option<String>,
 }
 
 /// An AP radio's transmit power as a plan weighs it (see [`power_for`]).
@@ -667,13 +670,19 @@ fn plan_inputs(live: &Live, radio: &str, used: &[crate::threats::UsedBss], since
                 let ceiling = if auto { crate::settings::num(&dr["apctl_power_max"]).unwrap_or(now) } else { now };
                 Some(Power { auto, now, reported, low: caps.min_txpower.max(least), high: caps.max_txpower, ceiling, floor, edge: None })
             });
-            Some(PlanAp { mac: m.to_string(), name: d.snapshot.ap.hostname.clone(), current: block(radio, ch, width), width, clients: r.num_sta, available, legal, alt, demand: 1.0, width_auto, power, busy: 0.0, set_width: at, mesh })
+            Some(PlanAp { mac: m.to_string(), name: d.snapshot.ap.hostname.clone(), current: block(radio, ch, width), width, clients: r.num_sta, available, legal, alt, demand: 1.0, width_auto, power, busy: 0.0, set_width: at, mesh, uplink: None })
         })
         .collect();
     // Our APs' BSSIDs, to separate own signal from neighbours. The rows read are this
     // band's, so a BSSID of ours heard there is its AP's radio on the band.
     let clients: Vec<Connected> = live.clients.values().filter(|v| v.last_seen >= since && v.sample.radio.as_deref() == Some(radio)).map(|v| (v.sample.mac, v.sample.ap_mac)).collect();
-    (with_demand(aps, &clients), own_bssid_map(live, used), clients)
+    let own = own_bssid_map(live, used);
+    let mut aps = aps;
+    for ap in aps.iter_mut().filter(|a| a.mesh) {
+        let bssid = ap.mac.parse::<Mac>().ok().and_then(|m| live.raw_informs.get(&m)).and_then(|p| p["uplink_bssid"].as_str()).map(str::to_ascii_lowercase);
+        ap.uplink = bssid.and_then(|b| own.iter().find(|(o, _)| o.eq_ignore_ascii_case(&b)).map(|(_, m)| m.clone())).filter(|m| *m != ap.mac);
+    }
+    (with_demand(aps, &clients), own, clients)
 }
 
 /// A client's signal on an AP in one hour, as the AP hears it: (AP, client, signal dBm).
@@ -1084,11 +1093,19 @@ fn plan_channels(
     let power: Vec<Option<(i64, String)>> = (0..n)
         .map(|i| {
             let p = aps[i].power.as_ref().filter(|_| !is_pinned[i])?;
-            // An AP one on a wireless uplink hears may be its uplink: never lowered (a mesh
-            // link weakened would cost every client behind it), nor lowered for an AP on
-            // one, as the official controller leaves both ends of a mesh link alone. Raised
-            // it may be: more power costs the link nothing.
-            let uplink_of_mesh = (0..n).any(|o| o != i && aps[o].mesh && hears[o][i].is_some());
+            // The uplink of an AP on a wireless one is never lowered (a mesh link weakened
+            // would cost every client behind it), nor is any AP lowered for one on a wireless
+            // uplink, as the official controller leaves both ends of a mesh link alone.
+            // Raised it may be: more power costs the link nothing. Where the uplink is not
+            // found, any AP that one hears, or that hears it, may be it.
+            let uplink_of_mesh = (0..n).any(|o| {
+                o != i
+                    && aps[o].mesh
+                    && match &aps[o].uplink {
+                        Some(up) => *up == aps[i].mac,
+                        None => hears[o][i].is_some() || hears[i][o].is_some(),
+                    }
+            });
             let loudest_busy = |busy: f64| {
                 (0..n)
                     .filter(|&o| o != i && !aps[o].mesh && overlap(&fin[i], fin[o].lo, fin[o].hi) && aps[i].busy >= busy && aps[o].busy >= busy)
@@ -1224,7 +1241,7 @@ mod tests {
 
     #[test]
     fn two_aps_that_hear_each_other_are_split() {
-        let ap = |mac: &str, ch: i64, clients: i64| PlanAp { mac: mac.into(), name: Some(format!("AP {mac}")), current: block("ng", ch, 20), width: 20, clients, available: None, legal: None, alt: vec![], demand: 1.0, width_auto: false, power: None, busy: 0.0, set_width: None, mesh: false };
+        let ap = |mac: &str, ch: i64, clients: i64| PlanAp { mac: mac.into(), name: Some(format!("AP {mac}")), current: block("ng", ch, 20), width: 20, clients, available: None, legal: None, alt: vec![], demand: 1.0, width_auto: false, power: None, busy: 0.0, set_width: None, mesh: false, uplink: None };
         let aps = vec![ap("a", 6, 5), ap("b", 6, 1)];
         let own = HashMap::from([("bss-a".to_string(), "a".to_string()), ("bss-b".to_string(), "b".to_string())]);
         // Each hears the other loudly, and "a" hears a neighbour on channel 1.
@@ -1248,7 +1265,7 @@ mod tests {
         let allowed = crate::settings::legal_channels(276, "na", 80, false);
         let ap = |mac: &str, clients: i64, available: Option<Vec<i64>>, outdoor: bool| PlanAp {
             mac: mac.into(), name: None, current: block("na", 36, 80), width: 80, clients, available,
-            legal: crate::settings::legal_channels(276, "na", 80, outdoor), alt: vec![], demand: 1.0, width_auto: false, power: None, busy: 0.0, set_width: None, mesh: false,
+            legal: crate::settings::legal_channels(276, "na", 80, outdoor), alt: vec![], demand: 1.0, width_auto: false, power: None, busy: 0.0, set_width: None, mesh: false, uplink: None,
         };
         // "in" hears a loud neighbour on 36-48 and lists only 36 and 116; without its list it would take 52.
         // "out" is outdoors, where 36-64 are not allowed, so it must leave 36.
@@ -1269,7 +1286,7 @@ mod tests {
     fn sharing_one_block_as(signal: f64, demand: [f64; 2], auto: [bool; 2]) -> Plan {
         let ap = |mac: &str, ch: i64, demand: f64, width_auto: bool| PlanAp {
             mac: mac.into(), name: None, current: block("na", ch, 80), width: 80, clients: 3, available: None, legal: None,
-            alt: vec![(20, None, None), (40, None, None)], demand, width_auto, power: None, busy: 0.0, set_width: None, mesh: false,
+            alt: vec![(20, None, None), (40, None, None)], demand, width_auto, power: None, busy: 0.0, set_width: None, mesh: false, uplink: None,
         };
         let own: HashMap<String, String> = [("bssid-a", "a"), ("bssid-b", "b")].map(|(b, m)| (b.to_string(), m.to_string())).into();
         // Each hears the other's network on its 80 MHz block (centre 5210).
@@ -1396,7 +1413,7 @@ mod tests {
     fn a_clients_signal_is_taken_as_the_ap_hears_it_and_only_a_regular_ones() {
         let ap = |mac: &str, now: i64| PlanAp {
             mac: mac.into(), name: None, current: block("na", 36, 80), width: 80, clients: 1, available: None, legal: None, alt: vec![], demand: 1.0, width_auto: false,
-            power: Some(pw(now, None)), busy: 0.0, set_width: None, mesh: false,
+            power: Some(pw(now, None)), busy: 0.0, set_width: None, mesh: false, uplink: None,
         };
         let aps = [ap("a", 17), ap("b", 20)];
         let hours = |ap: &str, client: &str, n: usize, signal: f64| -> Vec<ClientSample> { (0..n).map(|_| (ap.into(), client.into(), signal)).collect() };
@@ -1413,7 +1430,7 @@ mod tests {
         const B: &str = "02:00:00:00:00:0b";
         let ap = |mac: &str, ch: i64, auto: bool, busy: f64| PlanAp {
             mac: mac.into(), name: Some(if mac == A { "A" } else { "B" }.into()), current: block("na", ch, 80), width: 80, clients: 3, available: None, legal: None, alt: vec![], demand: 1.0, width_auto: false,
-            power: Some(Power { auto, ..pw(20, Some(-60.0)) }), busy, set_width: None, mesh: false,
+            power: Some(Power { auto, ..pw(20, Some(-60.0)) }), busy, set_width: None, mesh: false, uplink: None,
         };
         let own: HashMap<String, String> = [("bssid-a", A), ("bssid-b", B)].map(|(b, m)| (b.to_string(), m.to_string())).into();
         // B hears A at -70; only one block is allowed, so they share it.
@@ -1432,9 +1449,22 @@ mod tests {
         assert_eq!(power(&plan_busy(HashSet::new(), [10.0, 4.0])), [(Some(20), None, None), (Some(20), None, None)]);
         // An AP whose channel a plan keeps (excluded, on a wireless uplink) keeps its power too.
         assert_eq!(power(&plan(HashSet::from([A.parse().unwrap()]))), [(Some(20), None, None), (Some(20), None, Some(17))]);
-        // B on a wireless uplink (A may be its uplink): A is not lowered for it.
-        let mesh = plans_with_hints("na".into(), false, Some(vec![36, 40, 44, 48]), HashSet::new(), vec![ap(A, 36, true, 10.0), PlanAp { mesh: true, ..ap(B, 44, false, 6.0) }], own.clone(), heard.clone(), Measured::default());
-        assert_eq!(power(&mesh)[0], (Some(20), None, None));
+        // B on a wireless uplink: A, its uplink by the BSSID it reports, is not lowered; on
+        // another's, A is lowered as before; its uplink not found, an AP it hears, or one
+        // that hears it, may be it.
+        // With C, busy and wired, hearing A at -70 too (B on a wireless uplink counts for none).
+        const C: &str = "02:00:00:00:00:0c";
+        let row = |by: &str, of: &str| (by.to_string(), of.to_string(), Some("Home".to_string()), Some(5210.0), Some(80.0), Some(-70.0));
+        let own3: HashMap<String, String> = [("bssid-a", A), ("bssid-b", B), ("bssid-c", C)].map(|(b, m)| (b.to_string(), m.to_string())).into();
+        let mesh = |uplink: Option<&str>, heard: Vec<NeighborRow>| {
+            let b = PlanAp { mesh: true, uplink: uplink.map(str::to_string), ..ap(B, 44, false, 6.0) };
+            plans_with_hints("na".into(), false, Some(vec![36, 40, 44, 48]), HashSet::new(), vec![ap(A, 36, true, 10.0), b, ap(C, 40, false, 6.0)], own3.clone(), heard, Measured::default())
+        };
+        assert_eq!(power(&mesh(Some(A), vec![row(C, "bssid-a")]))[0], (Some(20), None, None), "A is B's uplink");
+        assert_eq!(power(&mesh(Some(C), vec![row(C, "bssid-a"), row(B, "bssid-a")]))[0], (Some(20), Some(17), None), "C is: B hearing A protects it not");
+        assert_eq!(power(&mesh(None, vec![row(C, "bssid-a"), row(B, "bssid-a")]))[0], (Some(20), None, None), "not found: B hears A");
+        assert_eq!(power(&mesh(None, vec![row(C, "bssid-a"), row(A, "bssid-b")]))[0], (Some(20), None, None), "not found: A hears B");
+        assert_eq!(power(&mesh(None, vec![row(C, "bssid-a")]))[0], (Some(20), Some(17), None), "not found, and neither hears the other");
     }
 
     #[test]
@@ -1449,7 +1479,7 @@ mod tests {
         assert!(sharing_one_block_as(-80.0, [1.0, 1.0], [false, false]).plan.iter().all(|p| p.width_hint.is_none()));
         // Widths not suggested: an AP whose width is auto has none other to have, so this plan
         // may not change it.
-        let ap = PlanAp { mac: "a".into(), name: None, current: block("na", 36, 80), width: 80, clients: 3, available: None, legal: None, alt: vec![], demand: 1.0, width_auto: true, power: None, busy: 0.0, set_width: Some(160), mesh: false };
+        let ap = PlanAp { mac: "a".into(), name: None, current: block("na", 36, 80), width: 80, clients: 3, available: None, legal: None, alt: vec![], demand: 1.0, width_auto: true, power: None, busy: 0.0, set_width: Some(160), mesh: false, uplink: None };
         let plan = plans_with_hints("na".into(), false, None, HashSet::new(), vec![ap], HashMap::new(), vec![], Measured::default());
         assert_eq!((plan.plan[0].width_auto, plan.plan[0].set_width), (false, 160));
     }
@@ -1458,7 +1488,7 @@ mod tests {
     fn widening_to_the_width_already_set_is_no_change_nor_a_hint() {
         // Set to 160, running at 80 on 36 (narrowed for radar, say): 160 on 36 is where it is.
         let plan = |width_auto: bool, set_width: i64| {
-            let ap = PlanAp { mac: "a".into(), name: None, current: block("na", 36, 80), width: 80, clients: 3, available: None, legal: None, alt: vec![(160, None, None)], demand: 1.0, width_auto, power: None, busy: 0.0, set_width: Some(set_width), mesh: false };
+            let ap = PlanAp { mac: "a".into(), name: None, current: block("na", 36, 80), width: 80, clients: 3, available: None, legal: None, alt: vec![(160, None, None)], demand: 1.0, width_auto, power: None, busy: 0.0, set_width: Some(set_width), mesh: false, uplink: None };
             plans_with_hints("na".into(), true, Some(vec![36, 40, 44, 48, 52, 56, 60, 64]), HashSet::new(), vec![ap], HashMap::new(), vec![], Measured::default())
         };
         // It stays as it is, and the plan is scored as that: no saving for a width it has set.
@@ -1467,14 +1497,14 @@ mod tests {
         assert_eq!(as_set.suggested_total, as_set.current_total);
         // Set to 80, running at 40 on 44, with 36-48 allowed: the 80 MHz block a plan names
         // by 36 holds 44, so it stays as it is too.
-        let ap = PlanAp { mac: "a".into(), name: None, current: block("na", 44, 40), width: 40, clients: 3, available: None, legal: None, alt: vec![(80, None, None)], demand: 1.0, width_auto: true, power: None, busy: 0.0, set_width: Some(80), mesh: false };
+        let ap = PlanAp { mac: "a".into(), name: None, current: block("na", 44, 40), width: 40, clients: 3, available: None, legal: None, alt: vec![(80, None, None)], demand: 1.0, width_auto: true, power: None, busy: 0.0, set_width: Some(80), mesh: false, uplink: None };
         let narrowed = plans_with_hints("na".into(), false, Some(vec![36, 40, 44, 48]), HashSet::new(), vec![ap], HashMap::new(), vec![], Measured::default());
         assert_eq!((narrowed.plan[0].suggested_channel, narrowed.plan[0].change, narrowed.suggested_total), (44, false, narrowed.current_total), "{narrowed:?}");
         assert!(plan(true, 80).plan[0].change, "set to 80, 160 is a change");
         assert_eq!(plan(false, 160).plan[0].width_hint, None);
         assert_eq!(plan(false, 80).plan[0].width_hint, Some(160));
         // No 160 MHz block to be had: the what-if leaves it at the 80 it reports, no hint.
-        let ap = PlanAp { mac: "a".into(), name: None, current: block("na", 36, 80), width: 80, clients: 3, available: None, legal: None, alt: vec![(160, None, None)], demand: 1.0, width_auto: false, power: None, busy: 0.0, set_width: Some(160), mesh: false };
+        let ap = PlanAp { mac: "a".into(), name: None, current: block("na", 36, 80), width: 80, clients: 3, available: None, legal: None, alt: vec![(160, None, None)], demand: 1.0, width_auto: false, power: None, busy: 0.0, set_width: Some(160), mesh: false, uplink: None };
         let kept = plans_with_hints("na".into(), true, Some(vec![36, 40, 44, 48]), HashSet::new(), vec![ap], HashMap::new(), vec![], Measured::default());
         assert_eq!(kept.plan[0].width_hint, None, "{kept:?}");
     }
@@ -1486,7 +1516,7 @@ mod tests {
 
     #[test]
     fn an_ap_alone_keeps_its_width() {
-        let ap = PlanAp { mac: "a".into(), name: None, current: block("na", 36, 80), width: 80, clients: 3, available: None, legal: None, alt: vec![(20, None, None), (40, None, None)], demand: 1.0, width_auto: true, power: None, busy: 0.0, set_width: None, mesh: false };
+        let ap = PlanAp { mac: "a".into(), name: None, current: block("na", 36, 80), width: 80, clients: 3, available: None, legal: None, alt: vec![(20, None, None), (40, None, None)], demand: 1.0, width_auto: true, power: None, busy: 0.0, set_width: None, mesh: false, uplink: None };
         let plan = plan_channels("na".into(), false, Some(vec![36, 40, 44, 48]), HashSet::new(), vec![ap], HashMap::new(), vec![], Measured::default());
         assert!(!accepted(&plan));
         assert_eq!(placed(&plan), [(36, 80)]);
@@ -1496,7 +1526,7 @@ mod tests {
     fn another_width_offers_only_the_channels_the_ap_lists_at_it() {
         // As below, but the AP lists 44 alone at 40 MHz: 36-40 is not to be had, so it stays.
         let neigh = vec![("a".to_string(), "n1".to_string(), Some("Next door".to_string()), Some(5230.0), Some(40.0), Some(-45.0))];
-        let ap = PlanAp { mac: "a".into(), name: None, current: block("na", 36, 80), width: 80, clients: 3, available: None, legal: None, alt: vec![(40, None, Some(vec![44]))], demand: 1.0, width_auto: true, power: None, busy: 0.0, set_width: None, mesh: false };
+        let ap = PlanAp { mac: "a".into(), name: None, current: block("na", 36, 80), width: 80, clients: 3, available: None, legal: None, alt: vec![(40, None, Some(vec![44]))], demand: 1.0, width_auto: true, power: None, busy: 0.0, set_width: None, mesh: false, uplink: None };
         let plan = plan_channels("na".into(), false, Some(vec![36, 40, 44, 48]), HashSet::new(), vec![ap], HashMap::new(), neigh, Measured::default());
         assert_eq!(placed(&plan), [(36, 80)]);
         // The AP's list is read width by width.
@@ -1520,13 +1550,23 @@ mod tests {
         // With widths weighed, the one set is among them though not ticked.
         let (aps, _, _) = plan_inputs(&live, "na", &[], 0, Some(&[20, 40, 80]), None);
         assert_eq!(aps[0].alt.iter().map(|(w, _, _)| *w).collect::<Vec<_>>(), [20, 40, 160]);
+        // Its uplink, by the BSSID it is connected to: another AP of ours.
+        let up: Mac = "02:00:00:00:00:02".parse().unwrap();
+        let p2 = serde_json::json!({ "mac": up.to_string(), "hostname": "AP2", "radio_table": [{ "name": "wifi1", "radio": "na" }],
+            "vap_table": [{ "name": "ath1", "radio": "na", "channel": 36, "bw": 80, "bssid": "02:00:00:00:02:01", "essid": "Home" }] });
+        live.devices.insert(up, crate::engine::DeviceView { snapshot: crate::model::parse(1000, &p2).unwrap(), online: true, last_seen: 1000, interval: 10, last_full_inform: 1000, last_config_push: None });
+        let mut inform = (*live.raw_informs[&mac]).clone();
+        inform["uplink_bssid"] = serde_json::json!("02:00:00:00:02:01");
+        live.raw_informs.insert(mac, std::sync::Arc::new(inform));
+        let (aps, _, _) = plan_inputs(&live, "na", &[], 0, None, None);
+        assert_eq!(aps.iter().find(|a| a.mac == mac.to_string()).and_then(|a| a.uplink.clone()), Some(up.to_string()));
     }
 
     #[test]
     fn a_width_with_no_channel_to_have_costs_nothing_nor_does_one_for_an_ap_kept_where_it_is() {
         // 160 MHz, but no 160 MHz block allowed: no cost, no reason.
         let plan = |alt: Vec<AltWidth>, pinned: HashSet<Mac>| {
-            let ap = PlanAp { mac: "02:00:00:00:00:01".into(), name: None, current: block("na", 36, 80), width: 80, clients: 3, available: None, legal: None, alt, demand: 1.0, width_auto: true, power: None, busy: 0.0, set_width: None, mesh: false };
+            let ap = PlanAp { mac: "02:00:00:00:00:01".into(), name: None, current: block("na", 36, 80), width: 80, clients: 3, available: None, legal: None, alt, demand: 1.0, width_auto: true, power: None, busy: 0.0, set_width: None, mesh: false, uplink: None };
             plan_channels("na".into(), false, Some(vec![36, 40, 44, 48]), pinned, vec![ap], HashMap::new(), vec![], Measured::default())
         };
         let alone = plan(vec![], HashSet::new());
@@ -1534,7 +1574,7 @@ mod tests {
         assert_eq!((wider.plan[0].current_score, &wider.plan[0].current_reasons), (alone.plan[0].current_score, &alone.plan[0].current_reasons));
         // Kept where it is: narrower widths it may not take cost it nothing either.
         let kept = plan(vec![(20, None, None), (40, None, None)], HashSet::from(["02:00:00:00:00:01".parse().unwrap()]));
-        let narrow = PlanAp { current: block("na", 36, 40), width: 40, ..PlanAp { mac: "02:00:00:00:00:01".into(), name: None, current: block("na", 36, 80), width: 80, clients: 3, available: None, legal: None, alt: vec![(80, None, None)], demand: 1.0, width_auto: true, power: None, busy: 0.0, set_width: None, mesh: false } };
+        let narrow = PlanAp { current: block("na", 36, 40), width: 40, ..PlanAp { mac: "02:00:00:00:00:01".into(), name: None, current: block("na", 36, 80), width: 80, clients: 3, available: None, legal: None, alt: vec![(80, None, None)], demand: 1.0, width_auto: true, power: None, busy: 0.0, set_width: None, mesh: false, uplink: None } };
         let kept_narrow = plan_channels("na".into(), false, Some(vec![36, 40, 44, 48]), HashSet::from(["02:00:00:00:00:01".parse().unwrap()]), vec![narrow], HashMap::new(), vec![], Measured::default());
         assert_eq!(kept.plan[0].current_score, alone.plan[0].current_score);
         assert!(kept_narrow.plan[0].current_reasons.iter().all(|r| !r.starts_with("only")), "{:?}", kept_narrow.plan[0].current_reasons);
@@ -1545,7 +1585,7 @@ mod tests {
         // A neighbouring network on 44-48 (40 MHz, centre 5230): the AP on 36-48 at 80 MHz
         // may take 36-40 at 40 MHz instead, clear of it, for half its width.
         let plan = |signal: f64| {
-            let ap = PlanAp { mac: "a".into(), name: None, current: block("na", 36, 80), width: 80, clients: 3, available: None, legal: None, alt: vec![(20, None, None), (40, None, None)], demand: 1.0, width_auto: true, power: None, busy: 0.0, set_width: None, mesh: false };
+            let ap = PlanAp { mac: "a".into(), name: None, current: block("na", 36, 80), width: 80, clients: 3, available: None, legal: None, alt: vec![(20, None, None), (40, None, None)], demand: 1.0, width_auto: true, power: None, busy: 0.0, set_width: None, mesh: false, uplink: None };
             let neigh = vec![("a".to_string(), "n1".to_string(), Some("Next door".to_string()), Some(5230.0), Some(40.0), Some(signal))];
             plan_channels("na".into(), false, Some(vec![36, 40, 44, 48]), HashSet::new(), vec![ap], HashMap::new(), neigh, Measured::default())
         };
@@ -1581,7 +1621,7 @@ mod tests {
     }
 
     fn ng_ap(mac: &str, ch: i64, clients: i64) -> PlanAp {
-        PlanAp { mac: mac.into(), name: None, current: block("ng", ch, 20), width: 20, clients, available: None, legal: None, alt: vec![], demand: 1.0, width_auto: false, power: None, busy: 0.0, set_width: None, mesh: false }
+        PlanAp { mac: mac.into(), name: None, current: block("ng", ch, 20), width: 20, clients, available: None, legal: None, alt: vec![], demand: 1.0, width_auto: false, power: None, busy: 0.0, set_width: None, mesh: false, uplink: None }
     }
 
     /// A network `by` hears on a 2.4 GHz channel.
@@ -1630,7 +1670,7 @@ mod tests {
         // Two APs on 36-64 hear each other there. Europe's channels known, or no rules known: there is no 160 MHz
         // block without DFS that Europe has, so neither is moved (149-177 holds 165-177, which it has not).
         for legal in [crate::settings::legal_channels(276, "na", 160, false), None] {
-            let ap = |mac: &str| PlanAp { mac: mac.into(), name: None, current: block("na", 36, 160), width: 160, clients: 1, available: None, legal: legal.clone(), alt: vec![], demand: 1.0, width_auto: false, power: None, busy: 0.0, set_width: None, mesh: false };
+            let ap = |mac: &str| PlanAp { mac: mac.into(), name: None, current: block("na", 36, 160), width: 160, clients: 1, available: None, legal: legal.clone(), alt: vec![], demand: 1.0, width_auto: false, power: None, busy: 0.0, set_width: None, mesh: false, uplink: None };
             let plan = plan_channels("na".into(), false, None, HashSet::new(), vec![ap("a"), ap("b")], HashMap::new(), vec![], Measured::default());
             assert!(!accepted(&plan) && plan.plan.iter().all(|p| p.suggested_channel == 36 && !p.not_allowed), "{legal:?}: {plan:?}");
         }
@@ -1642,7 +1682,7 @@ mod tests {
         // its 5 GHz blocks; nothing is better elsewhere, so neither moves.
         let plan = plan_channels("ng".into(), false, None, HashSet::new(), vec![ng_ap("a", 13, 1)], HashMap::new(), vec![], Measured::default());
         assert!(!accepted(&plan) && !plan.plan[0].change && !plan.plan[0].not_allowed, "{plan:?}");
-        let ap = PlanAp { mac: "b".into(), name: None, current: block("na", 165, 20), width: 20, clients: 1, available: None, legal: crate::settings::legal_channels(840, "na", 20, false), alt: vec![], demand: 1.0, width_auto: false, power: None, busy: 0.0, set_width: None, mesh: false };
+        let ap = PlanAp { mac: "b".into(), name: None, current: block("na", 165, 20), width: 20, clients: 1, available: None, legal: crate::settings::legal_channels(840, "na", 20, false), alt: vec![], demand: 1.0, width_auto: false, power: None, busy: 0.0, set_width: None, mesh: false, uplink: None };
         let plan = plan_channels("na".into(), false, None, HashSet::new(), vec![ap], HashMap::new(), vec![], Measured::default());
         assert!(!accepted(&plan) && !plan.plan[0].change, "{plan:?}");
         // Settings that leave 13 out move it.
@@ -1799,12 +1839,12 @@ mod tests {
         assert_eq!(score("ng", ng_ap("a", 6, 3), vec![1], scans, vec![]), 15.0);
         // At 40 MHz now, 36-48 served at 80 earlier (20% measured): its 20 MHz scans of 36 and 40
         // left out, 36-40 costs half of 20, not nothing.
-        let ap = PlanAp { mac: "b".into(), name: None, current: block("na", 100, 40), width: 40, clients: 1, available: None, legal: None, alt: vec![], demand: 1.0, width_auto: false, power: None, busy: 0.0, set_width: None, mesh: false };
+        let ap = PlanAp { mac: "b".into(), name: None, current: block("na", 100, 40), width: 40, clients: 1, available: None, legal: None, alt: vec![], demand: 1.0, width_auto: false, power: None, busy: 0.0, set_width: None, mesh: false, uplink: None };
         let scans: Vec<SpectrumRow> = [(36, None), (40, None), (44, Some(50.0)), (48, Some(50.0))].map(|(c, u)| ("b".to_string(), c, Some(20), None, u)).into();
         assert_eq!(score("na", ap, vec![36, 40], scans, vec![was("na", 36, 80, 20.0)]), 10.0);
         // The other way: on 100 at 80 now, 36 served at 20 earlier (40%), its scan left out, 40-48
         // at 5%: 36-48 costs half the mean of 40, 5, 5 and 5 (6.9), not of the three 5s alone.
-        let ap = PlanAp { mac: "c".into(), name: None, current: block("na", 100, 80), width: 80, clients: 1, available: None, legal: None, alt: vec![], demand: 1.0, width_auto: false, power: None, busy: 0.0, set_width: None, mesh: false };
+        let ap = PlanAp { mac: "c".into(), name: None, current: block("na", 100, 80), width: 80, clients: 1, available: None, legal: None, alt: vec![], demand: 1.0, width_auto: false, power: None, busy: 0.0, set_width: None, mesh: false, uplink: None };
         let scans: Vec<SpectrumRow> = [(36, None), (40, Some(5.0)), (44, Some(5.0)), (48, Some(5.0))].map(|(c, u)| ("c".to_string(), c, Some(20), None, u)).into();
         assert_eq!(score("na", ap, vec![36, 40, 44, 48], scans, vec![was("na", 36, 20, 40.0)]), 7.0);
     }
