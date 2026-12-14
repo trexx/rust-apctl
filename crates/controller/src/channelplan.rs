@@ -324,10 +324,11 @@ pub async fn compute_plan(s: &AppState, radio: String, dfs: bool, allowed: Optio
     let since = now - 7 * 86400;
     let r2 = radio.clone();
     let (neigh, spectrum) = read(&s.store, Db::Config, move |c| {
-        let mut stmt = c.prepare("SELECT ap_mac, bssid, essid, center_freq, bw, signal FROM neighbors WHERE radio = ?1 AND last_seen >= ?2")?;
+        let mut stmt = c.prepare("SELECT ap_mac, bssid, essid, center_freq, bw, signal, last_seen FROM neighbors WHERE radio = ?1 AND last_seen >= ?2")?;
         let n = stmt
             .query_map(rusqlite::params![r2, since], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<f64>>(3)?, r.get::<_, Option<f64>>(4)?, r.get::<_, Option<f64>>(5)?))
+                let row: NeighborRow = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?);
+                Ok((row, r.get::<_, i64>(6)?))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         // Scans as recent as the networks heard.
@@ -345,11 +346,14 @@ pub async fn compute_plan(s: &AppState, radio: String, dfs: bool, allowed: Optio
     };
     // What the plan needs from `live`, copied so the lock is not held while it is worked out.
     let (mut aps, own_bssids, clients) = plan_inputs(&s.live.read().unwrap(), &radio, &used, since, widths.as_deref(), power);
+    let (mut neigh, seen): (Vec<NeighborRow>, Vec<i64>) = neigh.into_iter().unzip();
     // Each client's signal by the hour this week, with the power its AP had then; and how
     // busy each AP was.
     if aps.iter().any(|a| a.power.is_some()) {
         let (r4, macs4): (String, Vec<String>) = (radio.clone(), aps.iter().map(|a| a.mac.clone()).collect());
-        let (samples, busy) = read(&s.store, Db::Metrics, move |c| {
+        // Each of our APs heard by another, with when: the power it had in that hour.
+        let heard_at: Vec<(String, Ts)> = neigh.iter().zip(&seen).filter_map(|(n, ts)| Some((own_bssids.get(&n.1)?.clone(), ts - ts.rem_euclid(3600)))).collect();
+        let (samples, busy, powers) = read(&s.store, Db::Metrics, move |c| {
             let mut stmt = c.prepare(
                 "SELECT c.ap_mac, c.mac, c.signal, r.tx_power FROM client_stats_1h c LEFT JOIN radio_stats_1h r ON r.mac = c.ap_mac AND r.radio = c.radio AND r.ts = c.ts \
                  WHERE c.radio = ?1 AND c.ts >= ?2 AND c.signal IS NOT NULL",
@@ -365,9 +369,17 @@ pub async fn compute_plan(s: &AppState, radio: String, dfs: bool, allowed: Optio
                     busy.insert(mac.clone(), b);
                 }
             }
-            Ok((samples, busy))
+            let mut stmt = c.prepare("SELECT tx_power FROM radio_stats_1h WHERE mac = ?1 AND radio = ?2 AND ts = ?3")?;
+            let mut powers: HashMap<(String, Ts), f64> = HashMap::new();
+            for (mac, hour) in heard_at {
+                if let Some(Some(p)) = rusqlite::OptionalExtension::optional(stmt.query_row(rusqlite::params![mac, r4, hour], |r| r.get::<_, Option<f64>>(0)))? {
+                    powers.insert((mac, hour), p);
+                }
+            }
+            Ok((samples, busy, powers))
         })
         .await?;
+        heard_at_power_now(&mut neigh, &seen, &own_bssids, &aps, &powers);
         let edges = client_edges(&samples, &aps);
         for ap in &mut aps {
             ap.busy = busy.get(&ap.mac).copied().unwrap_or(0.0);
@@ -625,10 +637,13 @@ fn plan_inputs(live: &Live, radio: &str, used: &[crate::threats::UsedBss], since
                 let reported = live.raw_informs.get(m).map_or(&serde_json::Value::Null, |p| &p["radio_table"]);
                 crate::settings::RadioCaps::of(r, reported).max_width
             });
-            let alt = widths
+            // With the widths weighed, the one its settings run it at too: a move does not
+            // narrow it to the one it reports (narrowed for radar, say) for want of another.
+            let mut alt: Vec<i64> = widths.into_iter().flatten().copied().chain(at.filter(|_| widths.is_some())).collect();
+            alt.sort_unstable();
+            alt.dedup();
+            let alt = alt
                 .into_iter()
-                .flatten()
-                .copied()
                 .filter(|w| radio == "na" && *w != width && (20..=widest).contains(w))
                 .map(|w| (w, legal_at(w), available_at(w)))
                 .collect();
@@ -664,6 +679,18 @@ type ClientSample = (String, String, f64, Option<f64>);
 /// Each AP's weakest regular client (on it [`REGULAR_HOURS`] or more this week): its
 /// mean signal, each hour's raised or lowered by how much the power the AP reports now
 /// is above or below what it reported then. By AP, for those with power known.
+/// Corrects how loud another of our APs heard each of ours (`neigh`, seen at `seen`) to the
+/// power ours has now: a reading kept from before its power changed (the AP hearing it has
+/// not scanned since) is as loud as it was. `powers`: each AP's power by the hour.
+fn heard_at_power_now(neigh: &mut [NeighborRow], seen: &[Ts], own_bssids: &HashMap<String, String>, aps: &[PlanAp], powers: &HashMap<(String, Ts), f64>) {
+    let now: HashMap<&str, f64> = aps.iter().filter_map(|a| Some((a.mac.as_str(), a.power.as_ref()?.reported as f64))).collect();
+    for (n, ts) in neigh.iter_mut().zip(seen) {
+        let Some(owner) = own_bssids.get(&n.1) else { continue };
+        let (Some(&p), Some(&then)) = (now.get(owner.as_str()), powers.get(&(owner.clone(), ts - ts.rem_euclid(3600)))) else { continue };
+        n.5 = n.5.map(|s| s + p - then);
+    }
+}
+
 fn client_edges(samples: &[ClientSample], aps: &[PlanAp]) -> HashMap<String, f64> {
     let now: HashMap<&str, f64> = aps.iter().filter_map(|a| Some((a.mac.as_str(), a.power.as_ref()?.reported as f64))).collect();
     let mut per: HashMap<(&str, &str), (f64, usize)> = HashMap::new();
@@ -769,8 +796,9 @@ fn plans_with_hints(
     if let Some((aps, own_bssids, neigh, measured)) = all {
         let what_if = plan_channels(radio, dfs, allowed, pinned, aps, own_bssids, neigh, measured);
         for (e, w) in plan.plan.iter_mut().zip(what_if.plan) {
-            // Against the width set: the one reported may differ (narrowed for radar, say).
-            if !e.width_auto && w.suggested_width != e.set_width {
+            // Only where the what-if changes its width (an AP it leaves alone has the one it
+            // reports), to another than the one set (the one reported may differ from it).
+            if !e.width_auto && !e.pinned && w.suggested_width != e.width && w.suggested_width != e.set_width {
                 e.width_hint = Some(w.suggested_width);
             }
         }
@@ -1199,6 +1227,19 @@ mod tests {
         sharing_one_block_as(signal, demand, [true, true])
     }
 
+    #[test]
+    fn one_of_our_aps_as_heard_is_taken_at_its_power_now() {
+        // B heard A at -74 when A had 23 dBm; A has 20 now: -77. A reading of an hour with no
+        // power known, and one of a network not ours, are as they were.
+        let ap = |mac: &str| PlanAp { power: Some(Power { reported: 20, ..pw(20, None) }), ..ng_ap(mac, 1, 1) };
+        let row = |bssid: &str, sig: f64| ("b".to_string(), bssid.to_string(), None, None, None, Some(sig));
+        let mut neigh = vec![row("a1", -74.0), row("a1", -74.0), row("n1", -60.0)];
+        let own = HashMap::from([("a1".to_string(), "a".to_string())]);
+        let powers = HashMap::from([(("a".to_string(), 7200), 23.0)]);
+        heard_at_power_now(&mut neigh, &[7200 + 100, 3600, 7200], &own, &[ap("a"), ap("b")], &powers);
+        assert_eq!(neigh.iter().map(|n| n.5).collect::<Vec<_>>(), [Some(-77.0), Some(-74.0), Some(-60.0)]);
+    }
+
     fn pw(now: i64, edge: Option<f64>) -> Power {
         Power { auto: true, now, reported: now, low: 12, high: 23, floor: DEFAULT_FLOOR, edge }
     }
@@ -1333,6 +1374,10 @@ mod tests {
         assert!(plan(true, 80).plan[0].change, "set to 80, 160 is a change");
         assert_eq!(plan(false, 160).plan[0].width_hint, None);
         assert_eq!(plan(false, 80).plan[0].width_hint, Some(160));
+        // No 160 MHz block to be had: the what-if leaves it at the 80 it reports, no hint.
+        let ap = PlanAp { mac: "a".into(), name: None, current: block("na", 36, 80), width: 80, clients: 3, available: None, legal: None, alt: vec![(160, None, None)], demand: 1.0, width_auto: false, power: None, busy: 0.0, set_width: Some(160) };
+        let kept = plans_with_hints("na".into(), true, Some(vec![36, 40, 44, 48]), HashSet::new(), vec![ap], HashMap::new(), vec![], Measured::default());
+        assert_eq!(kept.plan[0].width_hint, None, "{kept:?}");
     }
 
     /// Each AP's suggested (channel, width).
@@ -1372,6 +1417,9 @@ mod tests {
             { "radio": "na", "has_ht160": true, "ht": 160, "apctl_width_auto": true }] }], "setting": [] })));
         let (aps, _, _) = plan_inputs(&live, "na", &[], 0, None, None);
         assert_eq!((aps[0].width, aps[0].set_width, aps[0].width_auto), (80, Some(160), true));
+        // With widths weighed, the one set is among them though not ticked.
+        let (aps, _, _) = plan_inputs(&live, "na", &[], 0, Some(&[20, 40, 80]), None);
+        assert_eq!(aps[0].alt.iter().map(|(w, _, _)| *w).collect::<Vec<_>>(), [20, 40, 160]);
     }
 
     #[test]
