@@ -54,15 +54,18 @@ export function PlanActions({
       name: p.name,
       from: p.current_channel,
       to: p.suggested_channel,
-      // Only a width the plan changes (the one reported may differ from the one set).
-      width: p.suggested_width !== p.width ? p.suggested_width : null,
+      // Only for an AP whose width is auto, where the plan's is not the one set (the one
+      // reported may differ from it).
+      width:
+        p.width_auto && p.suggested_width !== p.set_width
+          ? p.suggested_width
+          : null,
       power: p.suggested_power,
-      newWidth: p.suggested_width !== p.width,
     }));
   const say = (c: (typeof changes)[number]) => {
     const parts = [
-      c.from !== c.to || c.newWidth ? `to channel ${c.to}` : "",
-      c.newWidth ? `at ${c.width} MHz` : "",
+      c.from !== c.to || c.width !== null ? `to channel ${c.to}` : "",
+      c.width !== null ? `at ${c.width} MHz` : "",
       c.power !== null ? `at ${c.power} dBm` : "",
     ];
     return `${c.name ?? c.mac} ${parts.filter(Boolean).join(" ")}`;
@@ -99,10 +102,7 @@ export function PlanActions({
               `Set ${changes.map(say).join(", ")}? Clients reconnect briefly.`,
             ) &&
             void run(async () => {
-              const { applied } = await applyChannelPlan(
-                band,
-                changes.map(({ newWidth: _, ...c }) => c),
-              );
+              const { applied } = await applyChannelPlan(band, changes);
               return applied === 1
                 ? "1 AP gets the new channel with its next report."
                 : `${applied} APs get the new channel with their next report.`;

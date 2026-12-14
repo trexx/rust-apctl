@@ -376,9 +376,9 @@ pub struct Change {
     pub from: Option<i64>,
     #[serde(alias = "channel")]
     pub to: i64,
-    /// The width (MHz) it runs at after the change, only when the plan changes it (for an
-    /// AP whose width is auto, see [`set_channels`]): the width an AP reports can differ
-    /// from the one set (a 2.4 GHz radio always reports 20 MHz), which is no change.
+    /// The width (MHz) it runs at after the change, only for an AP whose width is auto
+    /// (see [`set_channels`]) and where it is not the width set: the width an AP reports
+    /// can differ from that one (a 2.4 GHz radio always reports 20 MHz).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<i64>,
     /// The power (dBm) Channel AI sets: only for an AP whose power is auto.
@@ -437,7 +437,9 @@ fn plan_changes(plan: &crate::channelplan::Plan) -> Vec<Change> {
         .iter()
         .filter(|p| p.change || p.suggested_power.is_some())
         .filter_map(|p| {
-            let width = (p.suggested_width != p.width).then_some(p.suggested_width);
+            // Only for an AP whose width Channel AI may change, against the width set (which
+            // the one reported may differ from): no width is a width as set.
+            let width = (p.width_auto && p.suggested_width != p.set_width).then_some(p.suggested_width);
             Some(Change { mac: p.mac.parse().ok()?, name: p.name.clone(), from: Some(p.current_channel), to: p.suggested_channel, width, power: p.suggested_power })
         })
         .collect()
@@ -898,7 +900,7 @@ mod tests {
         s["devices"][0]["radio_table"][1]["ht"] = json!(40);
         let entry = |ch: i64, width: i64, to: i64, to_width: i64, power: Option<i64>| crate::channelplan::PlanEntry {
             mac: ap.to_string(), name: None, width, clients: 0, current_channel: ch, current_score: 0.0, current_reasons: vec![], suggested_channel: to,
-            suggested_width: to_width, width_auto: false, width_hint: None, suggested_score: 0.0, suggested_reasons: vec![], tx_power: None, power_auto: true,
+            suggested_width: to_width, width_auto: false, set_width: width, width_hint: None, suggested_score: 0.0, suggested_reasons: vec![], tx_power: None, power_auto: true,
             suggested_power: power, power_hint: None, power_reason: None, change: ch != to || width != to_width, pinned: false, not_allowed: false,
         };
         let plan = |e| crate::channelplan::Plan { allowed: None, plan: vec![e], current_total: 0.0, suggested_total: 0.0 };
@@ -911,8 +913,13 @@ mod tests {
         assert!(plan_changes(&plan(entry(6, 20, 6, 20, None))).is_empty());
         let changes = plan_changes(&plan(entry(6, 20, 6, 20, Some(12))));
         assert_eq!(changes.iter().map(|c| (c.width, c.power)).collect::<Vec<_>>(), [(None, Some(12))]);
-        // A width the plan changes is sent.
-        assert_eq!(plan_changes(&plan(entry(36, 80, 36, 40, None)))[0].width, Some(40));
+        // A width the plan changes is sent, for an AP whose width is auto, against the width
+        // set: one set to 80 and running at 40 that the plan keeps at 40 gets 40.
+        let auto = |e: crate::channelplan::PlanEntry, set_width: i64| crate::channelplan::PlanEntry { width_auto: true, set_width, ..e };
+        assert_eq!(plan_changes(&plan(entry(36, 80, 36, 40, None)))[0].width, None, "not auto");
+        assert_eq!(plan_changes(&plan(auto(entry(36, 80, 36, 40, None), 80)))[0].width, Some(40));
+        assert_eq!(plan_changes(&plan(auto(entry(36, 40, 44, 40, None), 80)))[0].width, Some(40));
+        assert_eq!(plan_changes(&plan(auto(entry(36, 40, 44, 80, None), 80)))[0].width, None, "as set");
     }
 
     #[test]

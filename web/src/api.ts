@@ -841,6 +841,8 @@ export interface PlanEntry {
   suggested_channel: number;
   /** The width (MHz) with the suggested channel: another than `width` only for an AP whose width is auto. */
   suggested_width: number;
+  /** The width its settings run it at, which the one it reports (`width`) may differ from. */
+  set_width: number;
   suggested_score: number;
   suggested_reasons: string[];
   change: boolean;
