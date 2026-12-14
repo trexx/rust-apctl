@@ -376,8 +376,9 @@ pub struct Change {
     pub from: Option<i64>,
     #[serde(alias = "channel")]
     pub to: i64,
-    /// The width (MHz) it runs at after the change: another than its own only for an AP
-    /// whose width is auto (see [`set_channels`]).
+    /// The width (MHz) it runs at after the change, only when the plan changes it (for an
+    /// AP whose width is auto, see [`set_channels`]): the width an AP reports can differ
+    /// from the one set (a 2.4 GHz radio always reports 20 MHz), which is no change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<i64>,
     /// The power (dBm) Channel AI sets: only for an AP whose power is auto.
@@ -415,12 +416,7 @@ async fn run(s: AppState, bands: Vec<String>, trigger: &'static str, _running: R
                 continue;
             }
         };
-        let changes: Vec<Change> = plan
-            .plan
-            .iter()
-            .filter(|p| p.change || p.suggested_power.is_some())
-            .filter_map(|p| Some(Change { mac: p.mac.parse().ok()?, name: p.name.clone(), from: Some(p.current_channel), to: p.suggested_channel, width: Some(p.suggested_width), power: p.suggested_power }))
-            .collect();
+        let changes = plan_changes(&plan);
         let mut data = json!({
             "band": band, "trigger": trigger, "scanned": scanned.len(), "changes": changes,
             "current_total": plan.current_total, "suggested_total": plan.suggested_total, "applied": false,
@@ -433,6 +429,18 @@ async fn run(s: AppState, bands: Vec<String>, trigger: &'static str, _running: R
         }
         s.note(Event::site(clock::now_ts(), EventKind::ChannelPlan, data)).await;
     }
+}
+
+/// What a plan changes, AP by AP: a channel (or width) it moves, a power it sets.
+fn plan_changes(plan: &crate::channelplan::Plan) -> Vec<Change> {
+    plan.plan
+        .iter()
+        .filter(|p| p.change || p.suggested_power.is_some())
+        .filter_map(|p| {
+            let width = (p.suggested_width != p.width).then_some(p.suggested_width);
+            Some(Change { mac: p.mac.parse().ok()?, name: p.name.clone(), from: Some(p.current_channel), to: p.suggested_channel, width, power: p.suggested_power })
+        })
+        .collect()
 }
 
 async fn apply(s: &AppState, band: &str, changes: &[Change], trigger: &str) -> Result<(), ApiError> {
@@ -880,6 +888,31 @@ mod tests {
         // A move with a power writes both.
         set_channels(&mut s, "na", &[Move { power: Some(14), from: Some(44), ..Move::to(ap, 40) }], &HashSet::new()).unwrap();
         assert_eq!((&na(&s)["channel"], &na(&s)["tx_power"]), (&json!(40), &json!(14)));
+    }
+
+    #[test]
+    fn a_plan_sends_a_width_only_where_it_changes_it() {
+        let mut s = state();
+        let ap: Mac = "02:00:00:00:00:01".parse().unwrap();
+        // A 2.4 GHz radio set to 40 MHz: the plan sees the 20 it reports.
+        s["devices"][0]["radio_table"][1]["ht"] = json!(40);
+        let entry = |ch: i64, width: i64, to: i64, to_width: i64, power: Option<i64>| crate::channelplan::PlanEntry {
+            mac: ap.to_string(), name: None, width, clients: 0, current_channel: ch, current_score: 0.0, current_reasons: vec![], suggested_channel: to,
+            suggested_width: to_width, width_auto: false, width_hint: None, suggested_score: 0.0, suggested_reasons: vec![], tx_power: None, power_auto: true,
+            suggested_power: power, power_hint: None, power_reason: None, change: ch != to || width != to_width, pinned: false, not_allowed: false,
+        };
+        let plan = |e| crate::channelplan::Plan { allowed: None, plan: vec![e], current_total: 0.0, suggested_total: 0.0 };
+        let moves = |changes: Vec<Change>| -> Vec<Move> { changes.iter().map(|c| Move { mac: c.mac, channel: c.to, from: c.from, width: c.width, power: c.power }).collect() };
+        let changes = plan_changes(&plan(entry(1, 20, 6, 20, None)));
+        assert_eq!(changes.iter().map(|c| c.width).collect::<Vec<_>>(), [None]);
+        set_channels(&mut s, "ng", &moves(changes), &HashSet::new()).unwrap();
+        assert_eq!((&s["devices"][0]["radio_table"][1]["channel"], &s["devices"][0]["radio_table"][1]["ht"]), (&json!(6), &json!(40)));
+        // A power alone: no change of channel or width either.
+        assert!(plan_changes(&plan(entry(6, 20, 6, 20, None))).is_empty());
+        let changes = plan_changes(&plan(entry(6, 20, 6, 20, Some(12))));
+        assert_eq!(changes.iter().map(|c| (c.width, c.power)).collect::<Vec<_>>(), [(None, Some(12))]);
+        // A width the plan changes is sent.
+        assert_eq!(plan_changes(&plan(entry(36, 80, 36, 40, None)))[0].width, Some(40));
     }
 
     #[test]

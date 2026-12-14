@@ -54,7 +54,8 @@ export function PlanActions({
       name: p.name,
       from: p.current_channel,
       to: p.suggested_channel,
-      width: p.suggested_width,
+      // Only a width the plan changes (the one reported may differ from the one set).
+      width: p.suggested_width !== p.width ? p.suggested_width : null,
       power: p.suggested_power,
       newWidth: p.suggested_width !== p.width,
     }));

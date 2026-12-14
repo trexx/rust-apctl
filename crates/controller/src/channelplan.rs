@@ -275,14 +275,18 @@ struct PlanAp {
 struct Power {
     /// Channel AI may set it ([`PlanEntry::power_auto`]).
     auto: bool,
-    /// dBm now, and the range a plan may set: up from the radio's least (but not under
-    /// the least the setting allows) to its most.
+    /// dBm now, as set (a custom power, Channel AI's included), else as the AP reports
+    /// it: what a plan changes; and the range a plan may set: up from the radio's least
+    /// (but not under the least the setting allows) to its most.
     now: i64,
+    /// dBm as the AP reports it, which what it and its clients measured goes with (it
+    /// may differ from the power set: the AP may cap it).
+    reported: i64,
     low: i64,
     high: i64,
     /// The weakest a client may be (dBm): the radio's minimum signal, else [`DEFAULT_FLOOR`].
     floor: f64,
-    /// Its weakest regular client this week, as it would be at `now` (see [`client_edges`]).
+    /// Its weakest regular client this week, as it would be at `reported` (see [`client_edges`]).
     edge: Option<f64>,
 }
 
@@ -619,7 +623,9 @@ fn plan_inputs(live: &Live, radio: &str, used: &[crate::threats::UsedBss], since
                 let floor = if apcfg::flag(dr, "min_rssi_enabled", false) { crate::settings::num(&dr["min_rssi"]).map_or(DEFAULT_FLOOR, |v| v as f64) } else { DEFAULT_FLOOR };
                 // Channel AI's power mode: a custom power it may change (firmware Auto is the AP's own).
                 let auto = mode.eq_ignore_ascii_case("custom") && dr["apctl_power_auto"].as_bool() == Some(true);
-                Some(Power { auto, now: r.tx_power?, low: caps.min_txpower.max(least), high: caps.max_txpower, floor, edge: None })
+                let reported = r.tx_power?;
+                let set = if mode.eq_ignore_ascii_case("custom") { crate::settings::num(&dr["tx_power"]) } else { None };
+                Some(Power { auto, now: set.unwrap_or(reported), reported, low: caps.min_txpower.max(least), high: caps.max_txpower, floor, edge: None })
             });
             Some(PlanAp { mac: m.to_string(), name: d.snapshot.ap.hostname.clone(), current: block(radio, ch, width), width, clients: r.num_sta, available, legal, alt, demand: 1.0, width_auto, power, busy: 0.0 })
         })
@@ -634,10 +640,10 @@ fn plan_inputs(live: &Live, radio: &str, used: &[crate::threats::UsedBss], since
 type ClientSample = (String, String, f64, Option<f64>);
 
 /// Each AP's weakest regular client (on it [`REGULAR_HOURS`] or more this week): its
-/// mean signal, each hour's raised or lowered by how much the AP's power is now above
-/// or below what it was then (as measured with it). By AP, for those with power known.
+/// mean signal, each hour's raised or lowered by how much the power the AP reports now
+/// is above or below what it reported then. By AP, for those with power known.
 fn client_edges(samples: &[ClientSample], aps: &[PlanAp]) -> HashMap<String, f64> {
-    let now: HashMap<&str, f64> = aps.iter().filter_map(|a| Some((a.mac.as_str(), a.power.as_ref()?.now as f64))).collect();
+    let now: HashMap<&str, f64> = aps.iter().filter_map(|a| Some((a.mac.as_str(), a.power.as_ref()?.reported as f64))).collect();
     let mut per: HashMap<(&str, &str), (f64, usize)> = HashMap::new();
     for (ap, client, signal, then) in samples {
         let Some(&p) = now.get(ap.as_str()) else { continue };
@@ -969,7 +975,7 @@ fn plan_channels(
     // little air to each other, while a lower power costs their clients signal). Where
     // only the other way round was heard, that signal, less the other's power and plus
     // this one's (the path is the same).
-    let power_of = |i: usize| aps[i].power.as_ref().map(|p| p.now as f64);
+    let power_of = |i: usize| aps[i].power.as_ref().map(|p| p.reported as f64);
     let names: Vec<String> = aps.iter().map(|a| format!("{} (busy {:.0}% of the time)", a.name.as_deref().unwrap_or(&a.mac), a.busy)).collect();
     let power: Vec<Option<(i64, String)>> = (0..n)
         .map(|i| {
@@ -977,7 +983,7 @@ fn plan_channels(
             let loudest = (0..n)
                 .filter(|&o| o != i && overlap(&fin[i], fin[o].lo, fin[o].hi) && aps[i].busy >= BUSY && aps[o].busy >= BUSY)
                 .filter_map(|o| {
-                    let sig = hears[o][i].or_else(|| hears[i][o].map(|s| s - power_of(o).unwrap_or(p.now as f64) + p.now as f64))?;
+                    let sig = hears[o][i].or_else(|| hears[i][o].map(|s| s - power_of(o).unwrap_or(p.reported as f64) + p.reported as f64))?;
                     Some((sig, names[o].as_str()))
                 })
                 .max_by(|a, b| a.0.total_cmp(&b.0));
@@ -1163,7 +1169,7 @@ mod tests {
     }
 
     fn pw(now: i64, edge: Option<f64>) -> Power {
-        Power { auto: true, now, low: 12, high: 23, floor: DEFAULT_FLOOR, edge }
+        Power { auto: true, now, reported: now, low: 12, high: 23, floor: DEFAULT_FLOOR, edge }
     }
 
     #[test]
@@ -1192,6 +1198,29 @@ mod tests {
         assert_eq!(new(pw(14, Some(-79.0)), Some(-82.5)), None, "a dB more and Hall would hear it at -82");
         assert_eq!(new(pw(14, Some(-70.0)), None), None, "its clients are fine");
         assert_eq!(new(pw(14, None), None), None, "no regular client: kept");
+    }
+
+    #[test]
+    fn power_is_planned_from_the_power_set_where_the_ap_reports_another() {
+        // Set to 23 dBm, reported at 20 (capped): a weak client asks for more, which is set already.
+        let capped = Power { now: 23, reported: 20, ..pw(23, Some(-77.0)) };
+        assert_eq!(power_for(&capped, None), None);
+        assert_eq!(power_for(&Power { edge: Some(-55.0), ..capped }, Some((-75.0, "Hall"))).map(|p| p.0), Some(20), "3 dB down from the power set");
+        // The power set is read for a custom power, Channel AI's included; else the one reported.
+        let mac: Mac = "02:00:00:00:00:01".parse().unwrap();
+        let with = |radio: serde_json::Value| {
+            let mut live = Live::default();
+            let p = serde_json::json!({ "mac": mac.to_string(), "hostname": "AP1", "radio_table": [{ "name": "wifi0", "radio": "ng" }],
+                "vap_table": [{ "name": "ath0", "radio": "ng", "channel": 6, "tx_power": 20, "bssid": "02:00:00:00:01:01", "essid": "Home" }] });
+            let snapshot = crate::model::parse(1000, &p).unwrap();
+            live.devices.insert(mac, crate::engine::DeviceView { snapshot, online: true, last_seen: 1000, interval: 10, last_full_inform: 1000, last_config_push: None });
+            live.state = Some(std::sync::Arc::new(serde_json::json!({ "devices": [{ "mac": mac.to_string(), "radio_table": [radio] }], "setting": [] })));
+            let (aps, _, _) = plan_inputs(&live, "ng", &[], 0, None, Some(12));
+            aps[0].power.as_ref().map(|p| (p.auto, p.now, p.reported))
+        };
+        assert_eq!(with(serde_json::json!({ "radio": "ng", "tx_power_mode": "custom", "tx_power": 23, "apctl_power_auto": true })), Some((true, 23, 20)));
+        assert_eq!(with(serde_json::json!({ "radio": "ng", "tx_power_mode": "custom", "tx_power": "23" })), Some((false, 23, 20)));
+        assert_eq!(with(serde_json::json!({ "radio": "ng", "tx_power_mode": "auto", "tx_power": 23 })), Some((false, 20, 20)));
     }
 
     #[test]
