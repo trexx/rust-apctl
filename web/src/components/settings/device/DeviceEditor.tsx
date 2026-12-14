@@ -13,7 +13,7 @@ import {
 import type { Fields } from "../form";
 import { EditorShell } from "../Review";
 import { AddressFields } from "./AddressFields";
-import { RadioFields, keepAllowed, radioForm } from "./RadioFields";
+import { RadioFields, hasPower, keepAllowed, radioForm } from "./RadioFields";
 
 type NonNull<T, K extends keyof T> = NonNullable<T[K]>;
 
@@ -101,7 +101,7 @@ export function DeviceEditor({
       const c = before && after ? changed(before, after) : {};
       // A value goes only while its control shows. As in the official UI,
       // the power only with custom power: the AP reads it in any mode.
-      if (after?.tx_power_mode !== "custom") delete c.tx_power;
+      if (!hasPower(after?.tx_power_mode)) delete c.tx_power;
       // The sensitivity level with it fixed, the client limit and the
       // minimum signal with their switches on.
       if (!after?.sens_level_enabled) delete c.sens_level;

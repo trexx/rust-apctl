@@ -39,8 +39,7 @@ export function radioForm(r: RadioSettings): RadioForm {
     radio: r.radio,
     channel: r.channel === "auto" ? "auto" : Number(r.channel),
     ht: r.width,
-    // A power Channel AI sets is shown as the auto it was: choosing a mode takes it back.
-    tx_power_mode: r.apctl_power_auto ? "auto" : r.tx_power_mode,
+    tx_power_mode: r.tx_power_mode,
     tx_power:
       r.tx_power === null || r.tx_power === "auto" ? null : Number(r.tx_power),
     min_rssi_enabled: r.min_rssi_enabled ?? false,
@@ -74,8 +73,13 @@ const POWER: Option<string>[] = [
   ["medium", "Medium"],
   ["low", "Low"],
   ["custom", "Custom"],
+  ["channel_ai", "Channel AI"],
   ["disabled", "Off (radio disabled)"],
 ];
+
+/** A mode with a power of its own: custom, and Channel AI's (the power it starts from). */
+export const hasPower = (mode: string | undefined) =>
+  mode === "custom" || mode === "channel_ai";
 
 export function RadioFields({
   r,
@@ -103,11 +107,18 @@ export function RadioFields({
   const hi = r.caps.max_txpower;
   // Custom power starts at the most the radio can do (what High gives), so
   // the power shown is the one sent; with none, the AP would stay on auto.
+  // Channel AI's starts at the power set, else 12 dBm (its usual least).
+  const start = Math.min(hi, Math.max(lo, 12));
   const setPowerMode = (m: string) =>
     onChange({
       ...form,
       tx_power_mode: m,
-      tx_power: m === "custom" ? (form.tx_power ?? hi) : form.tx_power,
+      tx_power:
+        m === "custom"
+          ? (form.tx_power ?? hi)
+          : m === "channel_ai"
+            ? (form.tx_power ?? start)
+            : form.tx_power,
     });
   // Likewise a fixed level or a client limit, turned on while unset, starts at
   // the value shown, so that one is sent rather than the render's default.
@@ -156,21 +167,22 @@ export function RadioFields({
           onChange={setPowerMode}
           options={POWER}
         />
-        {r.apctl_power_auto && form.tx_power_mode === "auto" && (
-          <span className="muted small">
-            Channel AI set it to {r.tx_power} dBm
-          </span>
-        )}
-        {form.tx_power_mode === "custom" && (
+        {hasPower(form.tx_power_mode) && (
           <label className="small">
             <NumberInput
               {...bind("tx_power")}
-              aria-label="Custom transmit power"
-              fallback={hi}
+              aria-label={
+                form.tx_power_mode === "custom"
+                  ? "Custom transmit power"
+                  : "Transmit power now"
+              }
+              fallback={form.tx_power_mode === "custom" ? hi : start}
               min={lo}
               max={hi}
             />{" "}
             dBm ({lo}–{hi})
+            {form.tx_power_mode === "channel_ai" &&
+              ", now: Channel AI changes it when power is suggested"}
           </label>
         )}
       </Row>

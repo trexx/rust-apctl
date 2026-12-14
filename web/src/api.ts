@@ -850,9 +850,9 @@ export interface PlanEntry {
   width_hint: number | null;
   /** Its transmit power now (dBm), when the plan weighs power. */
   tx_power: number | null;
-  /** Channel AI may set its power: it is auto, or Channel AI set it. */
+  /** Channel AI may set its power: its power mode is Channel AI. */
   power_auto: boolean;
-  /** For an AP whose power is auto: the power the plan sets, when another than now. */
+  /** For an AP whose power Channel AI sets: the power the plan sets, when another than now. */
   suggested_power: number | null;
   /** For any other AP: the power that would be better, when another than now. */
   power_hint: number | null;
@@ -2038,6 +2038,7 @@ export interface RadioSettings {
   ht: number;
   /** The width (MHz) it runs at: `ht`, capped by its band and by `caps.max_width`, so never wider than either. The server judges a fixed channel at it. */
   width: number;
+  /** As stored, but "channel_ai" for a radio whose power Channel AI sets (stored as a custom power). */
   tx_power_mode: string;
   tx_power: number | string | null;
   min_rssi_enabled: boolean | null;
@@ -2051,8 +2052,6 @@ export interface RadioSettings {
   maxsta: number | null;
   /** apctl's own: Channel AI may change the width (never sent to the AP). */
   apctl_width_auto: boolean | null;
-  /** apctl's own: Channel AI set the power (`tx_power`, in custom mode) of a radio set to auto. */
-  apctl_power_auto: boolean | null;
   has_blocker: boolean;
   /** What the radio can do, from the AP's record (the power range also from its inform, else 1 to 30 dBm): the ranges the server checks an edit against. */
   caps: { min_txpower: number; max_txpower: number; max_width: number };
@@ -2178,7 +2177,7 @@ export interface ChannelPlanResult {
 
 export interface ChannelAiStatus {
   /** `suggest_width`: plans weigh other 5 GHz widths (`widths`), applied to APs whose width is auto; `suggest_power` likewise power. */
-  settings: { enabled: boolean; hour: number; minute: number; radios: string[]; dfs: boolean; exclude_devices: Mac[]; suggest_width: boolean; widths: number[]; suggest_power: boolean };
+  settings: { enabled: boolean; hour: number; minute: number; radios: string[]; dfs: boolean; exclude_devices: Mac[]; suggest_width: boolean; widths: number[]; suggest_power: boolean; power_min: number };
   timezone: string | null;
   next_run: number | null;
   running: boolean;

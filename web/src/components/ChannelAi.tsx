@@ -123,6 +123,9 @@ export function PlanActions({
   );
 }
 
+/** The least power (dBm) Channel AI may set, to choose from (a radio's own least still holds). */
+const LEAST_POWER = Array.from({ length: 15 }, (_, i) => i + 6);
+
 /** The 5 GHz widths Channel AI may give an AP. */
 const WIDTHS = [20, 40, 80, 160];
 
@@ -180,11 +183,13 @@ export function ChannelAiPanel() {
         channels among the ones allowed below, when the plan as a whole is
         better by more than 10%. An AP keeps its width unless widths are
         suggested below and its width is set to auto in its radio settings.
-        With power suggested, an AP whose power is auto is turned down (3 dB a
-        night at most, not under 12 dBm) while another of your APs on its
-        channel hears it at −82 dBm or louder, as far as its weakest regular
-        client stays 9 dB over the radio's minimum signal (−80 dBm when unset);
-        and turned up while that client is within 6 dB of it. An AP on a channel no longer
+        With power suggested, a radio whose power mode is Channel AI (in its
+        radio settings) is turned down, 3 dB a night at most and not under the
+        least below, while it and another of your APs on its channel, both busy
+        5% of the time or more, hear each other at −82 dBm or louder; as far as
+        its weakest regular client stays 9 dB over the radio's minimum signal
+        (−80 dBm when unset). It is turned up while that client is within 6 dB
+        of it. An AP on a channel no longer
         allowed moves regardless. APs on a wireless uplink, excluded APs, APs
         being upgraded and, on 2.4 GHz, APs broadcasting an SSID locked to
         channel 6 keep their channel, even one no longer allowed.
@@ -254,20 +259,26 @@ export function ChannelAiPanel() {
         </Row>
         <Row
           label="Transmit power"
-          hint="set on APs whose power is auto; suggested for the rest"
+          hint="set on radios whose power mode is Channel AI; suggested for the rest"
         >
           <Toggle
             value={s.suggest_power}
             disabled={!can}
-            onChange={(suggest_power) =>
-              (suggest_power ||
-                window.confirm(
-                  "APs whose power Channel AI set go back to auto. Continue?",
-                )) &&
-              save({ suggest_power })
-            }
+            onChange={(suggest_power) => save({ suggest_power })}
             label="Suggest power"
           />
+          {s.suggest_power && (
+            <Select
+              aria-label="Least power"
+              value={s.power_min}
+              disabled={!can}
+              onChange={(power_min) => save({ power_min })}
+              stray={(p) => `not under ${p} dBm`}
+              options={LEAST_POWER.map(
+                (p) => [p, `not under ${p} dBm`] as const,
+              )}
+            />
+          )}
         </Row>
         <Row label="Excluded APs">
           {/* Once the APs are known: until then, every excluded AP would show as unknown. */}

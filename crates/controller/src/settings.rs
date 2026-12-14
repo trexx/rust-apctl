@@ -499,8 +499,11 @@ const RADIO_FIELDS: &[&str] = &[
 /// The [`RADIO_FIELDS`] the editor shows.
 const RADIO_VIEW_FIELDS: &[&str] = &[
     "radio", "channel", "ht", "tx_power_mode", "tx_power", "min_rssi_enabled", "min_rssi", "hard_noise_floor_enabled", "sens_level_enabled", "sens_level",
-    "antenna_gain", "antenna_id", "loadbalance_enabled", "maxsta", "apctl_width_auto", "apctl_power_auto",
+    "antenna_gain", "antenna_id", "loadbalance_enabled", "maxsta", "apctl_width_auto",
 ];
+
+/// The power mode the editor shows for, and sends to give, a radio whose power Channel AI sets.
+pub(crate) const CHANNEL_AI_POWER: &str = "channel_ai";
 
 /// Fields of an AP the editor shows and edits, besides its radios.
 const DEVICE_FIELDS: &[&str] = &[
@@ -573,6 +576,10 @@ fn radio_view(state: &Value, r: &Value, reported: &Value) -> Value {
     v["ht"] = json!(apcfg::configured_width(state, site_id(state).unwrap_or_default(), r));
     v["width"] = json!(radio_width(state, r));
     v["caps"] = json!(RadioCaps::of(r, reported));
+    // A power Channel AI sets shows as its own mode (stored as a custom power, see `radio_edit`).
+    if r["apctl_power_auto"].as_bool() == Some(true) {
+        v["tx_power_mode"] = json!(CHANNEL_AI_POWER);
+    }
     v["channels"] = channels(state, band, false);
     v["channels_outdoor"] = channels(state, band, true);
     // The "interference blocker" exists only on radios reporting this capability.
@@ -1899,17 +1906,24 @@ fn radio_edit(e: &DeviceEdit, rp: &Value, before: &Value, d: &mut Value, iot_loc
     if band == "ng" && iot_lock && !same_channel(&r["channel"], inform_radio(before, band).map_or(&Value::Null, |x| &x["channel"])) && !same_channel(&r["channel"], &json!(6)) {
         return Err("the 2.4 GHz channel is locked by an SSID's IoT setting: it can only go to 6".into());
     }
-    copy_fields(rp, r, &[("tx_power_mode", Enum(&["auto", "high", "medium", "low", "custom", "disabled"]))])?;
-    // A power mode chosen by hand: Channel AI no longer sets this radio's power (see `channelai::set_channels`).
-    if !rp["tx_power_mode"].is_null()
-        && let Some(r) = r.as_object_mut()
-    {
-        r.remove("apctl_power_auto");
-        r.remove("apctl_power_before");
-    }
+    copy_fields(rp, r, &[("tx_power_mode", Enum(&["auto", "high", "medium", "low", "custom", "disabled", CHANNEL_AI_POWER]))])?;
     let (lo, hi) = (caps.min_txpower, caps.max_txpower);
     if let Some(tx) = int_field(rp, "tx_power", lo, hi).map_err(|_| format!("{label}: power must be {lo} to {hi} dBm"))? {
         r["tx_power"] = json!(tx);
+    }
+    // Channel AI's power is a custom one that it may change (`apctl_power_auto`, see
+    // `channelai::set_channels`), from the power set: the AP keeps it until a plan
+    // changes it. Any other mode chosen takes the power back from Channel AI.
+    if r["tx_power_mode"].as_str() == Some(CHANNEL_AI_POWER) {
+        if num(&r["tx_power"]).is_none_or(|p| !(lo..=hi).contains(&p)) {
+            return Err(format!("{label}: Channel AI needs a power of {lo} to {hi} dBm to start from"));
+        }
+        r["tx_power_mode"] = json!("custom");
+        r["apctl_power_auto"] = json!(true);
+    } else if !rp["tx_power_mode"].is_null()
+        && let Some(r) = r.as_object_mut()
+    {
+        r.remove("apctl_power_auto");
     }
     copy_fields(rp, r, &[("min_rssi_enabled", Bool), ("min_rssi", Int(-90, -67))])?;
     // The render sends both only to a radio with the interference blocker.
@@ -2623,19 +2637,21 @@ mod tests {
     }
 
     #[test]
-    fn a_power_mode_chosen_by_hand_takes_the_power_back_from_channel_ai() {
+    fn channel_ais_power_mode_keeps_the_power_set_and_another_mode_takes_it_back() {
         let mut s = state();
-        let r = |s: &mut Value| s["devices"][0]["radio_table"][1].as_object_mut().unwrap().clone();
-        for (k, v) in [("tx_power_mode", json!("custom")), ("tx_power", json!(17)), ("apctl_power_auto", json!(true)), ("apctl_power_before", json!(null))] {
-            s["devices"][0]["radio_table"][1][k] = v;
-        }
-        assert_eq!(radio_view(&s, &s["devices"][0]["radio_table"][1], &Value::Null)["apctl_power_auto"], json!(true));
-        // Another field leaves it to Channel AI.
-        dev(&mut s, json!({ "radios": [{ "radio": "na", "min_rssi_enabled": true }] })).unwrap();
-        assert!(r(&mut s).contains_key("apctl_power_auto"));
-        dev(&mut s, json!({ "radios": [{ "radio": "na", "tx_power_mode": "custom", "tx_power": 15 }] })).unwrap();
-        let after = r(&mut s);
-        assert_eq!((after.get("tx_power"), after.contains_key("apctl_power_auto"), after.contains_key("apctl_power_before")), (Some(&json!(15)), false, false));
+        let r = |s: &Value| s["devices"][0]["radio_table"][1].clone();
+        let mode = |s: &Value| radio_view(s, &r(s), &Value::Null)["tx_power_mode"].clone();
+        // From auto it needs a power to start from; from a custom power it keeps it.
+        assert!(dev(&mut s, json!({ "radios": [{ "radio": "na", "tx_power_mode": "channel_ai" }] })).unwrap_err().contains("start from"));
+        dev(&mut s, json!({ "radios": [{ "radio": "na", "tx_power_mode": "custom", "tx_power": 9 }] })).unwrap();
+        let what = dev(&mut s, json!({ "radios": [{ "radio": "na", "tx_power_mode": "channel_ai" }] })).unwrap();
+        assert!(what.contains("apctl_power_auto"), "{what}");
+        assert_eq!((&r(&s)["tx_power_mode"], &r(&s)["tx_power"], &r(&s)["apctl_power_auto"], mode(&s)), (&json!("custom"), &json!(9), &json!(true), json!("channel_ai")));
+        // Another field, or the power to start from, leaves it to Channel AI.
+        dev(&mut s, json!({ "radios": [{ "radio": "na", "min_rssi_enabled": true, "tx_power": 11 }] })).unwrap();
+        assert_eq!((mode(&s), &r(&s)["tx_power"]), (json!("channel_ai"), &json!(11)));
+        dev(&mut s, json!({ "radios": [{ "radio": "na", "tx_power_mode": "auto" }] })).unwrap();
+        assert_eq!((mode(&s), r(&s).get("apctl_power_auto")), (json!("auto"), None));
     }
 
     #[test]

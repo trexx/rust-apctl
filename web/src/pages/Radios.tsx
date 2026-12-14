@@ -312,7 +312,7 @@ function ChannelPlan({
                         {p.power_hint !== null && (
                           <div
                             className="muted small"
-                            title="Set its power to auto in its radio settings for Channel AI to change it"
+                            title="Set its power mode to Channel AI in its radio settings for Channel AI to change it"
                           >
                             {p.power_hint} dBm would be better ({p.power_reason})
                           </div>
