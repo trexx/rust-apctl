@@ -1926,9 +1926,13 @@ fn radio_edit(e: &DeviceEdit, rp: &Value, before: &Value, d: &mut Value, iot_loc
         None => was_ai,
     };
     if ai {
-        let most = given.or(if was_ai { before_most } else { None }).or(before);
-        let Some(most) = most.filter(|p| (lo..=hi).contains(p)) else {
-            return Err(format!("{label}: Channel AI needs the most power it may set, {lo} to {hi} dBm"));
+        // An edit that leaves the power alone brings what is stored into the radio's range
+        // (which a firmware or country can narrow) rather than refuse.
+        let touched = given.is_some() || rp["tx_power_mode"].is_string();
+        let most = match (touched, given.or(if was_ai { before_most } else { None }).or(before)) {
+            (false, Some(m)) => m.clamp(lo, hi),
+            (_, Some(m)) if (lo..=hi).contains(&m) => m,
+            _ => return Err(format!("{label}: Channel AI needs the most power it may set, {lo} to {hi} dBm")),
         };
         let now = if was_ai { before.filter(|p| *p <= most && *p >= lo).unwrap_or(most) } else { most };
         r["tx_power_mode"] = json!("custom");
@@ -2689,6 +2693,13 @@ mod tests {
         assert_eq!(shown(&s), (json!("channel_ai"), json!(7), json!(7)));
         dev(&mut s, json!({ "radios": [{ "radio": "na", "tx_power_mode": "auto" }] })).unwrap();
         assert_eq!((shown(&s).0, r(&s).get("apctl_power_auto"), r(&s).get("apctl_power_max")), (json!("auto"), None, None));
+        // The radio's range narrowed under the most chosen (a firmware or country): an edit
+        // that leaves the power alone brings it into range.
+        dev(&mut s, json!({ "radios": [{ "radio": "na", "tx_power_mode": "channel_ai", "tx_power": 26 }] })).unwrap();
+        s["devices"][0]["radio_table"][1]["max_txpower"] = json!(23);
+        dev(&mut s, json!({ "radios": [{ "radio": "na", "min_rssi_enabled": true }] })).unwrap();
+        assert_eq!((shown(&s), &r(&s)["min_rssi_enabled"]), ((json!("channel_ai"), json!(23), json!(23)), &json!(true)));
+        s["devices"][0]["radio_table"][1]["max_txpower"] = json!(26);
         // To a custom power with none given (the editor's shown unchanged): the most chosen,
         // not the one Channel AI had lowered it to; one given is taken.
         dev(&mut s, json!({ "radios": [{ "radio": "na", "tx_power_mode": "channel_ai", "tx_power": 20 }] })).unwrap();

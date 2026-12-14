@@ -45,6 +45,10 @@ const POWER_STEP: i64 = 3;
 /// Two of our APs hearing each other contend only when both are busy: each in use (its
 /// own transmitting and receiving) this share (%) of the time this week or more.
 const BUSY: f64 = 5.0;
+/// An AP is raised only as far as it stays this far (dB) under [`CONTEND`] to any of our
+/// APs busy half [`BUSY`] or more: a gap between lowering and raising, so a scan's noise
+/// or a busy share about the line does not turn it down and up night after night.
+const RAISE_MARGIN: f64 = 3.0;
 /// Hours a client must have been on an AP this week to count as one of its regular clients.
 const REGULAR_HOURS: usize = 6;
 
@@ -353,8 +357,8 @@ pub async fn compute_plan(s: &AppState, radio: String, dfs: bool, allowed: Optio
     // Each client's signal by the hour this week, and how busy each AP was.
     if aps.iter().any(|a| a.power.is_some()) {
         let (r4, macs4): (String, Vec<String>) = (radio.clone(), aps.iter().map(|a| a.mac.clone()).collect());
-        // Each of our APs heard by another, with when: the power it had in that hour.
-        let heard_at: Vec<(String, Ts)> = neigh.iter().zip(&seen).filter_map(|(n, ts)| Some((own_bssids.get(&n.1)?.clone(), ts - ts.rem_euclid(3600)))).collect();
+        // Each of our APs heard by another, with when: the power it had then.
+        let heard_at: Vec<(String, Ts)> = neigh.iter().zip(&seen).filter_map(|(n, ts)| Some((own_bssids.get(&n.1)?.clone(), *ts))).collect();
         let (samples, busy, powers) = read(&s.store, Db::Metrics, move |c| {
             let mut stmt = c.prepare("SELECT ap_mac, mac, signal FROM client_stats_1h WHERE radio = ?1 AND ts >= ?2 AND signal IS NOT NULL AND ap_mac IS NOT NULL")?;
             let rows = stmt.query_map(rusqlite::params![r4, since], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
@@ -368,14 +372,7 @@ pub async fn compute_plan(s: &AppState, radio: String, dfs: bool, allowed: Optio
                     busy.insert(mac.clone(), b);
                 }
             }
-            let mut stmt = c.prepare("SELECT tx_power FROM radio_stats_1h WHERE mac = ?1 AND radio = ?2 AND ts = ?3")?;
-            let mut powers: HashMap<(String, Ts), f64> = HashMap::new();
-            for (mac, hour) in heard_at {
-                if let Some(Some(p)) = rusqlite::OptionalExtension::optional(stmt.query_row(rusqlite::params![mac, r4, hour], |r| r.get::<_, Option<f64>>(0)))? {
-                    powers.insert((mac, hour), p);
-                }
-            }
-            Ok((samples, busy, powers))
+            Ok((samples, busy, powers_at(c, &r4, heard_at)?))
         })
         .await?;
         heard_at_power_now(&mut neigh, &seen, &own_bssids, &aps, &powers);
@@ -677,14 +674,36 @@ fn plan_inputs(live: &Live, radio: &str, used: &[crate::threats::UsedBss], since
 /// A client's signal on an AP in one hour, as the AP hears it: (AP, client, signal dBm).
 type ClientSample = (String, String, f64);
 
+/// Each AP's power at each time (dBm), where known: the last it reported by then. Not a
+/// roll-up's hour, which keeps its last (a plan's change just after the night's scans
+/// would be): from the raw rows (two days of them), else the last 5-minute bucket ended
+/// by then.
+fn powers_at(c: &rusqlite::Connection, radio: &str, at: Vec<(String, Ts)>) -> rusqlite::Result<HashMap<(String, Ts), f64>> {
+    use rusqlite::OptionalExtension;
+    let mut raw = c.prepare("SELECT tx_power FROM radio_stats WHERE mac = ?1 AND radio = ?2 AND ts <= ?3 AND ts >= ?3 - 900 AND tx_power IS NOT NULL ORDER BY ts DESC LIMIT 1")?;
+    let mut five = c.prepare("SELECT tx_power FROM radio_stats_5m WHERE mac = ?1 AND radio = ?2 AND ts + 300 <= ?3 AND ts >= ?3 - 3600 AND tx_power IS NOT NULL ORDER BY ts DESC LIMIT 1")?;
+    let mut powers = HashMap::new();
+    for (mac, ts) in at {
+        let params = rusqlite::params![mac, radio, ts];
+        let p = match raw.query_row(params, |r| r.get::<_, f64>(0)).optional()? {
+            Some(p) => Some(p),
+            None => five.query_row(params, |r| r.get::<_, f64>(0)).optional()?,
+        };
+        if let Some(p) = p {
+            powers.insert((mac, ts), p);
+        }
+    }
+    Ok(powers)
+}
+
 /// Corrects how loud another of our APs heard each of ours (`neigh`, seen at `seen`) to the
 /// power ours has now: a reading kept from before its power changed (the AP hearing it has
-/// not scanned since) is as loud as it was. `powers`: each AP's power by the hour.
+/// not scanned since) is as loud as it was. `powers`: each AP's power at each reading.
 fn heard_at_power_now(neigh: &mut [NeighborRow], seen: &[Ts], own_bssids: &HashMap<String, String>, aps: &[PlanAp], powers: &HashMap<(String, Ts), f64>) {
     let now: HashMap<&str, f64> = aps.iter().filter_map(|a| Some((a.mac.as_str(), a.power.as_ref()?.reported as f64))).collect();
     for (n, ts) in neigh.iter_mut().zip(seen) {
         let Some(owner) = own_bssids.get(&n.1) else { continue };
-        let (Some(&p), Some(&then)) = (now.get(owner.as_str()), powers.get(&(owner.clone(), ts - ts.rem_euclid(3600)))) else { continue };
+        let (Some(&p), Some(&then)) = (now.get(owner.as_str()), powers.get(&(owner.clone(), *ts))) else { continue };
         n.5 = n.5.map(|s| s + p - then);
     }
 }
@@ -719,9 +738,12 @@ fn client_edges(samples: &[ClientSample], aps: &[PlanAp]) -> HashMap<String, f64
 /// Lowered (by up to [`POWER_STEP`], not under its `low`) while that AP hears it at
 /// [`CONTEND`] or louder, unless its weakest regular client is less than [`KEEP_ABOVE`]
 /// over the floor; else raised back towards its `ceiling` (by up to the step) as far as
-/// no such AP comes to hear it at `CONTEND`. Whole dB. Clients never raise it: what they
-/// hear of the AP is not known (see [`client_edges`]).
-fn power_for(p: &Power, loudest: Option<(f64, &str)>) -> Option<(i64, String)> {
+/// the loudest of our APs on an overlapping channel busy half as much (`near`, dBm)
+/// would still hear it [`RAISE_MARGIN`] under `CONTEND`. Whole dB, from the power it
+/// sends (which the AP may cap under the one set; then not raised: more would not
+/// reach the air). Clients never raise it: what they hear of the AP is not known (see
+/// [`client_edges`]).
+fn power_for(p: &Power, loudest: Option<(f64, &str)>, near: Option<f64>) -> Option<(i64, String)> {
     let whole = |x: f64| x.floor() as i64;
     // A power set over the radio's most (imported, say) counts as its most, so what a
     // plan sets is always one the radio takes.
@@ -730,17 +752,21 @@ fn power_for(p: &Power, loudest: Option<(f64, &str)>) -> Option<(i64, String)> {
     if now > ceiling {
         return Some((ceiling, format!("the most chosen for it is {ceiling} dBm")));
     }
+    let sent = now.min(p.reported);
     if let Some((heard, by)) = loudest.filter(|(h, _)| *h >= CONTEND) {
         if p.edge.is_some_and(|e| e < p.floor + KEEP_ABOVE) {
             return None;
         }
         let needed = whole(heard - CONTEND) + 1;
-        let d = POWER_STEP.min(needed).min(now - p.low);
-        return (d >= 1).then(|| (now - d, format!("{by} hears it at {heard:.0} dBm on its channel")));
+        let d = POWER_STEP.min(needed).min(sent - p.low);
+        return (d >= 1).then(|| (sent - d, format!("{by} hears it at {heard:.0} dBm on its channel")));
     }
-    let room = loudest.map_or(i64::MAX, |(heard, _)| (CONTEND - heard).ceil() as i64 - 1);
+    if sent < now {
+        return None;
+    }
+    let room = near.map_or(i64::MAX, |heard| whole(CONTEND - RAISE_MARGIN - heard));
     let d = POWER_STEP.min(ceiling - now).min(room);
-    (d >= 1).then(|| (now + d, format!("back towards the {ceiling} dBm chosen: no busy AP of yours would hear it at {CONTEND:.0} dBm or louder")))
+    (d >= 1).then(|| (now + d, format!("back towards the {ceiling} dBm chosen: no busy AP of yours would hear it at {:.0} dBm or louder", CONTEND - RAISE_MARGIN)))
 }
 
 /// Each AP's demand (see [`PlanAp::demand`]): the clients it served this week (as
@@ -987,7 +1013,7 @@ fn plan_channels(
     let at_set = |b: &Block, i: usize| b.width == aps[i].set_width.unwrap_or(aps[i].width) && (b.primary == current[i].primary || (radio == "na" && parts(b).any(|c| c == current[i].primary)));
     let settle = |mut plan: Vec<Block>| -> Vec<Block> {
         for i in 0..n {
-            if plan[i].width != current[i].width && at_set(&plan[i], i) {
+            if (plan[i].width != current[i].width || plan[i].primary != current[i].primary) && at_set(&plan[i], i) {
                 plan[i] = current[i];
             }
         }
@@ -1053,14 +1079,16 @@ fn plan_channels(
     let power: Vec<Option<(i64, String)>> = (0..n)
         .map(|i| {
             let p = aps[i].power.as_ref().filter(|_| !is_pinned[i])?;
-            let loudest = (0..n)
-                .filter(|&o| o != i && overlap(&fin[i], fin[o].lo, fin[o].hi) && aps[i].busy >= BUSY && aps[o].busy >= BUSY)
-                .filter_map(|o| {
-                    let sig = hears[o][i].or_else(|| hears[i][o].map(|s| s - power_of(o).unwrap_or(p.reported as f64) + p.reported as f64))?;
-                    Some((sig, names[o].as_str()))
-                })
-                .max_by(|a, b| a.0.total_cmp(&b.0));
-            power_for(p, loudest)
+            let loudest_busy = |busy: f64| {
+                (0..n)
+                    .filter(|&o| o != i && overlap(&fin[i], fin[o].lo, fin[o].hi) && aps[i].busy >= busy && aps[o].busy >= busy)
+                    .filter_map(|o| {
+                        let sig = hears[o][i].or_else(|| hears[i][o].map(|s| s - power_of(o).unwrap_or(p.reported as f64) + p.reported as f64))?;
+                        Some((sig, names[o].as_str()))
+                    })
+                    .max_by(|a, b| a.0.total_cmp(&b.0))
+            };
+            power_for(p, loudest_busy(BUSY), loudest_busy(BUSY / 2.0).map(|(s, _)| s))
         })
         .collect();
     let plan: Vec<PlanEntry> = aps
@@ -1253,9 +1281,31 @@ mod tests {
         let row = |bssid: &str, sig: f64| ("b".to_string(), bssid.to_string(), None, None, None, Some(sig));
         let mut neigh = vec![row("a1", -74.0), row("a1", -74.0), row("n1", -60.0)];
         let own = HashMap::from([("a1".to_string(), "a".to_string())]);
-        let powers = HashMap::from([(("a".to_string(), 7200), 23.0)]);
+        let powers = HashMap::from([(("a".to_string(), 7300), 23.0)]);
         heard_at_power_now(&mut neigh, &[7200 + 100, 3600, 7200], &own, &[ap("a"), ap("b")], &powers);
         assert_eq!(neigh.iter().map(|n| n.5).collect::<Vec<_>>(), [Some(-77.0), Some(-74.0), Some(-60.0)]);
+    }
+
+    #[test]
+    fn the_power_at_a_reading_is_the_last_reported_by_then_not_its_hours_last() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE radio_stats (mac TEXT, radio TEXT, ts INTEGER, tx_power REAL);
+             CREATE TABLE radio_stats_5m (mac TEXT, radio TEXT, ts INTEGER, tx_power REAL);
+             -- Raw: 23 dBm until 03:18, when a plan set 20; the 5-minute buckets as rolled up.
+             INSERT INTO radio_stats VALUES ('a', 'na', 11400, 23), ('a', 'na', 11880, 20);
+             INSERT INTO radio_stats_5m VALUES ('a', 'na', 11400, 23), ('a', 'na', 11700, 20), ('b', 'na', 10800, 17), ('b', 'na', 11100, 14);",
+        )
+        .unwrap();
+        // Read at 03:15: 23, not the 20 the hour ends on. Past the raw rows: the bucket ended
+        // by then (03:05-03:10 for a reading at 03:12).
+        let powers = powers_at(&c, "na", vec![("a".into(), 11700), ("b".into(), 11520), ("b".into(), 4000)]).unwrap();
+        assert_eq!(powers, HashMap::from([(("a".to_string(), 11700), 23.0), (("b".to_string(), 11520), 14.0)]));
+    }
+
+    /// [`power_for`] with the same AP heard loudest busy or half busy.
+    fn pf(p: &Power, loudest: Option<(f64, &str)>) -> Option<(i64, String)> {
+        power_for(p, loudest, loudest.map(|(h, _)| h))
     }
 
     fn pw(now: i64, edge: Option<f64>) -> Power {
@@ -1264,8 +1314,8 @@ mod tests {
 
     #[test]
     fn power_is_lowered_while_another_ap_on_its_channel_hears_it_loudly_and_its_clients_allow() {
-        let new = |p: Power, heard: f64| power_for(&p, Some((heard, "Hall"))).map(|(p, _)| p);
-        assert_eq!(power_for(&pw(20, None), Some((-75.0, "Hall"))), Some((17, "Hall hears it at -75 dBm on its channel".into())), "3 dB at most");
+        let new = |p: Power, heard: f64| pf(&p, Some((heard, "Hall"))).map(|(p, _)| p);
+        assert_eq!(pf(&pw(20, None), Some((-75.0, "Hall"))), Some((17, "Hall hears it at -75 dBm on its channel".into())), "3 dB at most");
         assert_eq!(new(pw(20, None), -81.5), Some(19), "only as far as below -82");
         assert_eq!(new(pw(20, None), -83.0), None, "not heard loudly enough");
         assert_eq!(new(pw(13, None), -70.0), Some(12), "not under 12 dBm");
@@ -1279,13 +1329,19 @@ mod tests {
 
     #[test]
     fn power_is_raised_back_towards_the_most_chosen_while_no_busy_ap_on_its_channel_would_hear_it_loudly() {
-        let new = |p: Power, heard: Option<f64>| power_for(&p, heard.map(|h| (h, "Hall"))).map(|(p, _)| p);
+        let new = |p: Power, heard: Option<f64>| pf(&p, heard.map(|h| (h, "Hall"))).map(|(p, _)| p);
         let upto = |now: i64, ceiling: i64| Power { ceiling, ..pw(now, None) };
-        assert_eq!(power_for(&upto(14, 20), None), Some((17, "back towards the 20 dBm chosen: no busy AP of yours would hear it at -82 dBm or louder".into())), "3 dB at most");
+        assert_eq!(pf(&upto(14, 20), None), Some((17, "back towards the 20 dBm chosen: no busy AP of yours would hear it at -85 dBm or louder".into())), "3 dB at most");
         assert_eq!(new(upto(19, 20), None), Some(20), "not over the most chosen");
         assert_eq!(new(upto(22, 30), None), Some(23), "nor the radio's most");
-        assert_eq!(new(upto(14, 20), Some(-84.0)), Some(15), "Hall would hear it at -83");
-        assert_eq!(new(upto(14, 20), Some(-82.5)), None, "a dB more and Hall would hear it at -82");
+        // Only as far as Hall would still hear it 3 dB under -82: a gap below the line it
+        // was lowered to, so a scan's noise does not turn it up and down by turns.
+        assert_eq!(new(upto(14, 20), Some(-86.5)), Some(15), "Hall would hear it at -85.5");
+        assert_eq!(new(upto(14, 20), Some(-84.0)), None, "just under -82, as lowering left it");
+        // Half as busy (not enough to lower it for) still holds it back.
+        assert_eq!(power_for(&upto(14, 20), None, Some(-84.0)), None);
+        // The AP sends less than set (it caps it): more would not reach the air.
+        assert_eq!(new(Power { reported: 20, ..upto(23, 26) }, None), None);
         assert_eq!(new(upto(20, 20), None), None, "at the most chosen");
         assert_eq!(new(upto(22, 18), None), Some(18), "over it (chosen lower since): down to it");
         // A weak client raises nothing: the AP's power does not change how it hears it.
@@ -1296,8 +1352,9 @@ mod tests {
     fn power_is_planned_from_the_power_set_where_the_ap_reports_another() {
         // Set to 23 dBm, reported at 20 (capped): at the most chosen already.
         let capped = Power { now: 23, reported: 20, ..pw(23, Some(-77.0)) };
-        assert_eq!(power_for(&capped, None), None);
-        assert_eq!(power_for(&Power { edge: Some(-55.0), ..capped }, Some((-75.0, "Hall"))).map(|p| p.0), Some(20), "3 dB down from the power set");
+        assert_eq!(pf(&capped, None), None);
+        // Lowered from what it sends, so the first step changes the air.
+        assert_eq!(pf(&Power { edge: Some(-55.0), ..capped }, Some((-75.0, "Hall"))).map(|p| p.0), Some(17), "3 dB down from the power sent");
         // The power set is read for a custom power, Channel AI's included; else the one reported.
         let mac: Mac = "02:00:00:00:00:01".parse().unwrap();
         let with = |radio: serde_json::Value| {
@@ -1321,8 +1378,8 @@ mod tests {
     fn a_power_set_over_the_radios_most_is_planned_from_its_most() {
         // 27 dBm stored on a radio that does 23 at most: a step down is from 23, and nothing above.
         let over = Power { now: 27, reported: 23, ..pw(27, Some(-55.0)) };
-        assert_eq!(power_for(&over, Some((-75.0, "Hall"))).map(|p| p.0), Some(20));
-        assert_eq!(power_for(&Power { edge: Some(-77.0), ..over }, None), None);
+        assert_eq!(pf(&over, Some((-75.0, "Hall"))).map(|p| p.0), Some(20));
+        assert_eq!(pf(&Power { edge: Some(-77.0), ..over }, None), None);
     }
 
     #[test]

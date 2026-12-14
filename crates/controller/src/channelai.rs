@@ -445,7 +445,9 @@ fn plan_changes(plan: &crate::channelplan::Plan) -> Vec<Change> {
             if p.suggested_channel == p.current_channel && width.is_none() && p.suggested_power.is_none() {
                 return None;
             }
-            Some(Change { mac: p.mac.parse().ok()?, name: p.name.clone(), from: Some(p.current_channel), to: p.suggested_channel, width, power: p.suggested_power })
+            // An AP the plan does not move keeps its channel, whichever a plan names its block by.
+            let to = if p.change { p.suggested_channel } else { p.current_channel };
+            Some(Change { mac: p.mac.parse().ok()?, name: p.name.clone(), from: Some(p.current_channel), to, width, power: p.suggested_power })
         })
         .collect()
 }
@@ -927,6 +929,10 @@ mod tests {
         assert_eq!(plan_changes(&plan(auto(entry(36, 40, 44, 80, None), 80)))[0].width, None, "as set");
         // A move to where it is, at the width set, is nothing to send.
         assert!(plan_changes(&plan(auto(crate::channelplan::PlanEntry { change: true, ..entry(36, 80, 36, 160, None) }, 160))).is_empty());
+        // A plan that leaves it where it is but names its block by another channel: a change
+        // of power keeps its channel.
+        let named = crate::channelplan::PlanEntry { change: false, ..entry(44, 80, 36, 80, Some(15)) };
+        assert_eq!(plan_changes(&plan(named)).iter().map(|c| (c.from, c.to, c.power)).collect::<Vec<_>>(), [(Some(44), 44, Some(15))]);
         // Set to 160, running at 80: a change of power alone leaves the width as it is.
         assert_eq!(plan_changes(&plan(auto(entry(36, 80, 36, 80, Some(12)), 160)))[0].width, None);
     }

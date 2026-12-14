@@ -53,7 +53,8 @@ export function PlanActions({
       mac: p.mac,
       name: p.name,
       from: p.current_channel,
-      to: p.suggested_channel,
+      // An AP the plan does not move keeps its channel, whichever a plan names its block by.
+      to: p.change ? p.suggested_channel : p.current_channel,
       // Only for an AP the plan moves and whose width it may change, where the plan's is
       // not the one set (the one reported may differ from it): power alone changes none.
       width:
