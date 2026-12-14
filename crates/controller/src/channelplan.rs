@@ -35,8 +35,10 @@ const WIDTH_GAIN: f64 = 30.0;
 /// Power (see [`power_for`]): another of our APs on an overlapping channel that hears an
 /// AP at this (dBm) or louder defers to it, so the AP is lowered towards it.
 const CONTEND: f64 = -82.0;
-/// An AP is not lowered while its weakest regular client, as the AP hears it, is less
-/// than this (dB) above the floor: one at the edge of its cover.
+/// An AP is lowered at most this far (dB) under the most chosen for it (see [`power_for`]).
+const MOST_BELOW: i64 = 6;
+/// ... nor further under it than its weakest regular client, as the AP hears it, is over
+/// this (dB) above the floor.
 const KEEP_ABOVE: f64 = 9.0;
 /// The floor when the radio has no minimum signal set (dBm).
 const DEFAULT_FLOOR: f64 = -80.0;
@@ -750,8 +752,11 @@ fn client_edges(samples: &[ClientSample], aps: &[PlanAp]) -> HashMap<String, f64
 /// The power an AP should have, with why, when another than it has: `loudest` is the
 /// loudest another of our APs on an overlapping channel hears it (dBm), and who.
 /// Lowered (by up to [`POWER_STEP`], not under its `low`) while that AP hears it at
-/// [`CONTEND`] or louder, unless its weakest regular client is less than [`KEEP_ABOVE`]
-/// over the floor; else raised back towards its `ceiling` (by up to the step) as far as
+/// [`CONTEND`] or louder, at most [`MOST_BELOW`] under its `ceiling` in all, and no
+/// further under it than its weakest regular client is over [`KEEP_ABOVE`] above the
+/// floor: every dB lowered is one less its clients hear of it, and how much they heard at
+/// the most chosen is taken to be about what the AP hears of them (which can only stop
+/// it sooner than the fixed bound); else raised back towards its `ceiling` (by up to the step) as far as
 /// the loudest of our APs on an overlapping channel busy half as much (`near`, dBm)
 /// would still hear it [`RAISE_MARGIN`] under `CONTEND`. Whole dB, from the power it
 /// sends (which the AP may cap under the one set; then not raised: more would not
@@ -768,11 +773,13 @@ fn power_for(p: &Power, loudest: Option<(f64, &str)>, near: Option<f64>) -> Opti
     }
     let sent = now.min(p.reported);
     if let Some((heard, by)) = loudest.filter(|(h, _)| *h >= CONTEND) {
-        if p.edge.is_some_and(|e| e < p.floor + KEEP_ABOVE) {
-            return None;
-        }
+        // How far under the most chosen it sends already: from what it sends at that most
+        // (an AP sending less than set caps it there).
+        let top = if p.reported < now { ceiling.min(p.reported) } else { ceiling };
+        let below = top - sent;
+        let margin = p.edge.map_or(i64::MAX, |e| whole(e - (p.floor + KEEP_ABOVE)));
         let needed = whole(heard - CONTEND) + 1;
-        let d = POWER_STEP.min(needed).min(sent - p.low);
+        let d = POWER_STEP.min(needed).min(sent - p.low).min(MOST_BELOW - below).min(margin - below);
         return (d >= 1).then(|| (sent - d, format!("{by} hears it at {heard:.0} dBm on its channel")));
     }
     if sent < now {
@@ -1347,9 +1354,19 @@ mod tests {
         assert_eq!(new(pw(20, None), -83.0), None, "not heard loudly enough");
         assert_eq!(new(pw(13, None), -70.0), Some(12), "not under 12 dBm");
         assert_eq!(new(pw(9, None), -70.0), None, "already under it (set by hand): kept");
-        // Not while its weakest client, as it hears it, is under 9 dB over the -80 floor.
-        assert_eq!(new(pw(20, Some(-71.0)), -70.0), Some(17));
-        assert_eq!(new(pw(20, Some(-72.0)), -70.0), None);
+        // At most 6 dB under the most chosen in all.
+        let upto = |now: i64, ceiling: i64| Power { ceiling, ..pw(now, None) };
+        assert_eq!(new(upto(20, 23), -70.0), Some(17));
+        assert_eq!(new(upto(18, 23), -70.0), Some(17), "a dB left");
+        assert_eq!(new(upto(17, 23), -70.0), None);
+        // No further under it than its weakest client is over 9 dB above the -80 floor: at
+        // -68, 3 dB; at -70, one; at -71 or under, none.
+        assert_eq!(new(pw(20, Some(-68.0)), -70.0), Some(17));
+        assert_eq!(new(pw(20, Some(-70.0)), -70.0), Some(19));
+        assert_eq!(new(Power { ceiling: 20, ..pw(19, Some(-70.0)) }, -70.0), None, "its dB taken");
+        assert_eq!(new(pw(20, Some(-71.0)), -70.0), None);
+        // Sending less than set (capped at 20 under a most of 26): counted from what it sends.
+        assert_eq!(new(Power { reported: 20, ..upto(26, 26) }, -70.0), Some(17));
         // A minimum signal set on the radio is the floor.
         assert_eq!(new(Power { floor: -70.0, ..pw(20, Some(-65.0)) }, -70.0), None);
     }
