@@ -1936,8 +1936,16 @@ fn radio_edit(e: &DeviceEdit, rp: &Value, before: &Value, d: &mut Value, iot_loc
         r["apctl_power_auto"] = json!(true);
         r["apctl_power_max"] = json!(most);
     } else {
-        if let Some(tx) = given {
-            r["tx_power"] = json!(tx);
+        // Leaving Channel AI with no power given: the most chosen, which the editor showed
+        // as its power, not the one Channel AI had lowered it to.
+        match given {
+            Some(tx) => r["tx_power"] = json!(tx),
+            None if was_ai && !rp["tx_power_mode"].is_null() => {
+                if let Some(most) = before_most {
+                    r["tx_power"] = json!(most);
+                }
+            }
+            None => {}
         }
         if !rp["tx_power_mode"].is_null()
             && let Some(r) = r.as_object_mut()
@@ -2681,6 +2689,16 @@ mod tests {
         assert_eq!(shown(&s), (json!("channel_ai"), json!(7), json!(7)));
         dev(&mut s, json!({ "radios": [{ "radio": "na", "tx_power_mode": "auto" }] })).unwrap();
         assert_eq!((shown(&s).0, r(&s).get("apctl_power_auto"), r(&s).get("apctl_power_max")), (json!("auto"), None, None));
+        // To a custom power with none given (the editor's shown unchanged): the most chosen,
+        // not the one Channel AI had lowered it to; one given is taken.
+        dev(&mut s, json!({ "radios": [{ "radio": "na", "tx_power_mode": "channel_ai", "tx_power": 20 }] })).unwrap();
+        s["devices"][0]["radio_table"][1]["tx_power"] = json!(8);
+        dev(&mut s, json!({ "radios": [{ "radio": "na", "tx_power_mode": "custom" }] })).unwrap();
+        assert_eq!((shown(&s).0, shown(&s).1), (json!("custom"), json!(20)));
+        dev(&mut s, json!({ "radios": [{ "radio": "na", "tx_power_mode": "channel_ai" }] })).unwrap();
+        s["devices"][0]["radio_table"][1]["tx_power"] = json!(8);
+        dev(&mut s, json!({ "radios": [{ "radio": "na", "tx_power_mode": "custom", "tx_power": 11 }] })).unwrap();
+        assert_eq!(shown(&s).1, json!(11));
     }
 
     #[test]

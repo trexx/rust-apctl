@@ -356,7 +356,7 @@ pub async fn compute_plan(s: &AppState, radio: String, dfs: bool, allowed: Optio
         // Each of our APs heard by another, with when: the power it had in that hour.
         let heard_at: Vec<(String, Ts)> = neigh.iter().zip(&seen).filter_map(|(n, ts)| Some((own_bssids.get(&n.1)?.clone(), ts - ts.rem_euclid(3600)))).collect();
         let (samples, busy, powers) = read(&s.store, Db::Metrics, move |c| {
-            let mut stmt = c.prepare("SELECT ap_mac, mac, signal FROM client_stats_1h WHERE radio = ?1 AND ts >= ?2 AND signal IS NOT NULL")?;
+            let mut stmt = c.prepare("SELECT ap_mac, mac, signal FROM client_stats_1h WHERE radio = ?1 AND ts >= ?2 AND signal IS NOT NULL AND ap_mac IS NOT NULL")?;
             let rows = stmt.query_map(rusqlite::params![r4, since], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             let samples = rows.collect::<rusqlite::Result<Vec<ClientSample>>>()?;
             // AP by AP, a seek on the primary key to its week (by band and time alone, the
@@ -980,11 +980,14 @@ fn plan_channels(
         })
         .collect();
     let moved = |plan: &[Block], i: usize| plan[i].primary != current[i].primary || plan[i].width != current[i].width;
-    // An AP left on its channel at the width already set (which the one it reports may
-    // differ from: narrowed for radar, say) stays as it is, in the plan and its totals.
+    // An AP left at the width already set (which the one it reports may differ from:
+    // narrowed for radar, say) in a block holding its channel stays as it is, in the plan
+    // and its totals: it goes back to that block by itself (on its own channel, which
+    // the block's first, as a plan names it, need not be).
+    let at_set = |b: &Block, i: usize| b.width == aps[i].set_width.unwrap_or(aps[i].width) && (b.primary == current[i].primary || (radio == "na" && parts(b).any(|c| c == current[i].primary)));
     let settle = |mut plan: Vec<Block>| -> Vec<Block> {
         for i in 0..n {
-            if plan[i].primary == current[i].primary && plan[i].width != current[i].width && Some(plan[i].width) == aps[i].set_width {
+            if plan[i].width != current[i].width && at_set(&plan[i], i) {
                 plan[i] = current[i];
             }
         }
@@ -1068,7 +1071,7 @@ fn plan_channels(
             // Staying on its channel at the width already set (which the one reported may
             // differ from) is nothing to change.
             let set_width = ap.set_width.unwrap_or(ap.width);
-            let change = evict[i].is_some() && !(fin[i].primary == ap.current.primary && fin[i].width == set_width);
+            let change = evict[i].is_some() && !at_set(&fin[i], i);
             // The reasons for a suggestion are only shown for an AP that moves.
             let (sug_score, sug_reasons) = if change { explain(i, &fin[i], &fin) } else { (cost(i, &fin[i], &fin), Vec::new()) };
             let auto = ap.power.as_ref().is_some_and(|p| p.auto);
@@ -1392,6 +1395,11 @@ mod tests {
         let as_set = plan(true, 160);
         assert_eq!((as_set.plan[0].suggested_channel, as_set.plan[0].suggested_width, as_set.plan[0].change), (36, 80, false), "{as_set:?}");
         assert_eq!(as_set.suggested_total, as_set.current_total);
+        // Set to 80, running at 40 on 44, with 36-48 allowed: the 80 MHz block a plan names
+        // by 36 holds 44, so it stays as it is too.
+        let ap = PlanAp { mac: "a".into(), name: None, current: block("na", 44, 40), width: 40, clients: 3, available: None, legal: None, alt: vec![(80, None, None)], demand: 1.0, width_auto: true, power: None, busy: 0.0, set_width: Some(80) };
+        let narrowed = plans_with_hints("na".into(), false, Some(vec![36, 40, 44, 48]), HashSet::new(), vec![ap], HashMap::new(), vec![], Measured::default());
+        assert_eq!((narrowed.plan[0].suggested_channel, narrowed.plan[0].change, narrowed.suggested_total), (44, false, narrowed.current_total), "{narrowed:?}");
         assert!(plan(true, 80).plan[0].change, "set to 80, 160 is a change");
         assert_eq!(plan(false, 160).plan[0].width_hint, None);
         assert_eq!(plan(false, 80).plan[0].width_hint, Some(160));
