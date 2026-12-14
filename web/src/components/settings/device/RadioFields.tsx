@@ -105,20 +105,14 @@ export function RadioFields({
   const legal = allowed(r, outdoor, form.ht);
   const lo = r.caps.min_txpower;
   const hi = r.caps.max_txpower;
-  // Custom power starts at the most the radio can do (what High gives), so
-  // the power shown is the one sent; with none, the AP would stay on auto.
-  // Channel AI's starts at the power set, else 12 dBm (its usual least).
-  const start = Math.min(hi, Math.max(lo, 12));
+  // Custom power, and the most Channel AI may set, start at the power set, else
+  // the most the radio can do (what High gives), so the power shown is the one
+  // sent; with none, the AP would stay on auto.
   const setPowerMode = (m: string) =>
     onChange({
       ...form,
       tx_power_mode: m,
-      tx_power:
-        m === "custom"
-          ? (form.tx_power ?? hi)
-          : m === "channel_ai"
-            ? (form.tx_power ?? start)
-            : form.tx_power,
+      tx_power: hasPower(m) ? (form.tx_power ?? hi) : form.tx_power,
     });
   // Likewise a fixed level or a client limit, turned on while unset, starts at
   // the value shown, so that one is sent rather than the render's default.
@@ -174,15 +168,19 @@ export function RadioFields({
               aria-label={
                 form.tx_power_mode === "custom"
                   ? "Custom transmit power"
-                  : "Transmit power now"
+                  : "Most transmit power"
               }
-              fallback={form.tx_power_mode === "custom" ? hi : start}
+              fallback={hi}
               min={lo}
               max={hi}
             />{" "}
             dBm ({lo}–{hi})
             {form.tx_power_mode === "channel_ai" &&
-              ", now: Channel AI changes it when power is suggested"}
+              `, the most: Channel AI turns it down from there where your APs contend, and back up${
+                r.tx_power_now != null && r.tx_power_mode === "channel_ai"
+                  ? ` (now ${r.tx_power_now} dBm)`
+                  : ""
+              }`}
           </label>
         )}
       </Row>

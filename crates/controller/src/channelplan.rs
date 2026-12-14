@@ -35,9 +35,8 @@ const WIDTH_GAIN: f64 = 30.0;
 /// Power (see [`power_for`]): another of our APs on an overlapping channel that hears an
 /// AP at this (dBm) or louder defers to it, so the AP is lowered towards it.
 const CONTEND: f64 = -82.0;
-/// An AP is raised while its weakest regular client is less than this (dB) above the
-/// floor, and lowered only while that client stays this far above it after.
-const RAISE_BELOW: f64 = 6.0;
+/// An AP is not lowered while its weakest regular client, as the AP hears it, is less
+/// than this (dB) above the floor: one at the edge of its cover.
 const KEEP_ABOVE: f64 = 9.0;
 /// The floor when the radio has no minimum signal set (dBm).
 const DEFAULT_FLOOR: f64 = -80.0;
@@ -290,14 +289,18 @@ struct Power {
     /// it: what a plan changes; and the range a plan may set: up from the radio's least
     /// (but not under the least the setting allows) to its most.
     now: i64,
-    /// dBm as the AP reports it, which what it and its clients measured goes with (it
-    /// may differ from the power set: the AP may cap it).
+    /// dBm as the AP reports it, which how loud other APs hear it goes with (it may
+    /// differ from the power set: the AP may cap it).
     reported: i64,
     low: i64,
     high: i64,
+    /// The most a plan raises it to: for Channel AI's power mode, the most chosen for it
+    /// (the radio's own most at the widest); for any other, the power it has (a plan
+    /// suggests only lower ones).
+    ceiling: i64,
     /// The weakest a client may be (dBm): the radio's minimum signal, else [`DEFAULT_FLOOR`].
     floor: f64,
-    /// Its weakest regular client this week, as it would be at `reported` (see [`client_edges`]).
+    /// Its weakest regular client this week, as the AP hears it (see [`client_edges`]).
     edge: Option<f64>,
 }
 
@@ -347,18 +350,14 @@ pub async fn compute_plan(s: &AppState, radio: String, dfs: bool, allowed: Optio
     // What the plan needs from `live`, copied so the lock is not held while it is worked out.
     let (mut aps, own_bssids, clients) = plan_inputs(&s.live.read().unwrap(), &radio, &used, since, widths.as_deref(), power);
     let (mut neigh, seen): (Vec<NeighborRow>, Vec<i64>) = neigh.into_iter().unzip();
-    // Each client's signal by the hour this week, with the power its AP had then; and how
-    // busy each AP was.
+    // Each client's signal by the hour this week, and how busy each AP was.
     if aps.iter().any(|a| a.power.is_some()) {
         let (r4, macs4): (String, Vec<String>) = (radio.clone(), aps.iter().map(|a| a.mac.clone()).collect());
         // Each of our APs heard by another, with when: the power it had in that hour.
         let heard_at: Vec<(String, Ts)> = neigh.iter().zip(&seen).filter_map(|(n, ts)| Some((own_bssids.get(&n.1)?.clone(), ts - ts.rem_euclid(3600)))).collect();
         let (samples, busy, powers) = read(&s.store, Db::Metrics, move |c| {
-            let mut stmt = c.prepare(
-                "SELECT c.ap_mac, c.mac, c.signal, r.tx_power FROM client_stats_1h c LEFT JOIN radio_stats_1h r ON r.mac = c.ap_mac AND r.radio = c.radio AND r.ts = c.ts \
-                 WHERE c.radio = ?1 AND c.ts >= ?2 AND c.signal IS NOT NULL",
-            )?;
-            let rows = stmt.query_map(rusqlite::params![r4, since], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            let mut stmt = c.prepare("SELECT ap_mac, mac, signal FROM client_stats_1h WHERE radio = ?1 AND ts >= ?2 AND signal IS NOT NULL")?;
+            let rows = stmt.query_map(rusqlite::params![r4, since], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             let samples = rows.collect::<rusqlite::Result<Vec<ClientSample>>>()?;
             // AP by AP, a seek on the primary key to its week (by band and time alone, the
             // grouping by AP would read the whole table).
@@ -662,7 +661,9 @@ fn plan_inputs(live: &Live, radio: &str, used: &[crate::threats::UsedBss], since
                 let auto = mode.eq_ignore_ascii_case("custom") && dr["apctl_power_auto"].as_bool() == Some(true);
                 let reported = r.tx_power?;
                 let set = if mode.eq_ignore_ascii_case("custom") { crate::settings::num(&dr["tx_power"]) } else { None };
-                Some(Power { auto, now: set.unwrap_or(reported), reported, low: caps.min_txpower.max(least), high: caps.max_txpower, floor, edge: None })
+                let now = set.unwrap_or(reported);
+                let ceiling = if auto { crate::settings::num(&dr["apctl_power_max"]).unwrap_or(now) } else { now };
+                Some(Power { auto, now, reported, low: caps.min_txpower.max(least), high: caps.max_txpower, ceiling, floor, edge: None })
             });
             Some(PlanAp { mac: m.to_string(), name: d.snapshot.ap.hostname.clone(), current: block(radio, ch, width), width, clients: r.num_sta, available, legal, alt, demand: 1.0, width_auto, power, busy: 0.0, set_width: at })
         })
@@ -673,12 +674,9 @@ fn plan_inputs(live: &Live, radio: &str, used: &[crate::threats::UsedBss], since
     (with_demand(aps, &clients), own_bssid_map(live, used), clients)
 }
 
-/// A client's signal on an AP in one hour: (AP, client, signal dBm, the AP's power then, dBm).
-type ClientSample = (String, String, f64, Option<f64>);
+/// A client's signal on an AP in one hour, as the AP hears it: (AP, client, signal dBm).
+type ClientSample = (String, String, f64);
 
-/// Each AP's weakest regular client (on it [`REGULAR_HOURS`] or more this week): its
-/// mean signal, each hour's raised or lowered by how much the power the AP reports now
-/// is above or below what it reported then. By AP, for those with power known.
 /// Corrects how loud another of our APs heard each of ours (`neigh`, seen at `seen`) to the
 /// power ours has now: a reading kept from before its power changed (the AP hearing it has
 /// not scanned since) is as loud as it was. `powers`: each AP's power by the hour.
@@ -691,13 +689,19 @@ fn heard_at_power_now(neigh: &mut [NeighborRow], seen: &[Ts], own_bssids: &HashM
     }
 }
 
+/// Each AP's weakest regular client (on it [`REGULAR_HOURS`] or more this week): its mean
+/// signal as the AP hears it, which the AP's own power does not change (what the client
+/// hears of it is not known: no measure of it steadies enough). By AP, for those with
+/// power known.
 fn client_edges(samples: &[ClientSample], aps: &[PlanAp]) -> HashMap<String, f64> {
-    let now: HashMap<&str, f64> = aps.iter().filter_map(|a| Some((a.mac.as_str(), a.power.as_ref()?.reported as f64))).collect();
+    let known: HashSet<&str> = aps.iter().filter(|a| a.power.is_some()).map(|a| a.mac.as_str()).collect();
     let mut per: HashMap<(&str, &str), (f64, usize)> = HashMap::new();
-    for (ap, client, signal, then) in samples {
-        let Some(&p) = now.get(ap.as_str()) else { continue };
+    for (ap, client, signal) in samples {
+        if !known.contains(ap.as_str()) {
+            continue;
+        }
         let e = per.entry((ap.as_str(), client.as_str())).or_insert((0.0, 0));
-        e.0 += signal + then.map_or(0.0, |t| p - t);
+        e.0 += signal;
         e.1 += 1;
     }
     let mut out: HashMap<String, f64> = HashMap::new();
@@ -713,29 +717,30 @@ fn client_edges(samples: &[ClientSample], aps: &[PlanAp]) -> HashMap<String, f64
 /// The power an AP should have, with why, when another than it has: `loudest` is the
 /// loudest another of our APs on an overlapping channel hears it (dBm), and who.
 /// Lowered (by up to [`POWER_STEP`], not under its `low`) while that AP hears it at
-/// [`CONTEND`] or louder, as far as its weakest regular client stays [`KEEP_ABOVE`] over
-/// the floor; else raised (by up to the step, not over its `high`) while that client is
-/// less than [`RAISE_BELOW`] over the floor, as far as no such AP comes to hear it at
-/// `CONTEND`. Whole dB; an AP with no regular client is only lowered.
+/// [`CONTEND`] or louder, unless its weakest regular client is less than [`KEEP_ABOVE`]
+/// over the floor; else raised back towards its `ceiling` (by up to the step) as far as
+/// no such AP comes to hear it at `CONTEND`. Whole dB. Clients never raise it: what they
+/// hear of the AP is not known (see [`client_edges`]).
 fn power_for(p: &Power, loudest: Option<(f64, &str)>) -> Option<(i64, String)> {
     let whole = |x: f64| x.floor() as i64;
     // A power set over the radio's most (imported, say) counts as its most, so what a
     // plan sets is always one the radio takes.
+    let ceiling = p.ceiling.min(p.high);
     let now = p.now.min(p.high);
+    if now > ceiling {
+        return Some((ceiling, format!("the most chosen for it is {ceiling} dBm")));
+    }
     if let Some((heard, by)) = loudest.filter(|(h, _)| *h >= CONTEND) {
+        if p.edge.is_some_and(|e| e < p.floor + KEEP_ABOVE) {
+            return None;
+        }
         let needed = whole(heard - CONTEND) + 1;
-        let room = p.edge.map_or(i64::MAX, |e| whole(e - (p.floor + KEEP_ABOVE)));
-        let d = POWER_STEP.min(needed).min(room).min(now - p.low);
+        let d = POWER_STEP.min(needed).min(now - p.low);
         return (d >= 1).then(|| (now - d, format!("{by} hears it at {heard:.0} dBm on its channel")));
     }
-    let edge = p.edge?;
-    if edge >= p.floor + RAISE_BELOW {
-        return None;
-    }
-    let needed = (p.floor + RAISE_BELOW - edge).ceil() as i64;
     let room = loudest.map_or(i64::MAX, |(heard, _)| (CONTEND - heard).ceil() as i64 - 1);
-    let d = POWER_STEP.min(needed).min(room).min(p.high - now);
-    (d >= 1).then(|| (now + d, format!("its weakest client at {edge:.0} dBm")))
+    let d = POWER_STEP.min(ceiling - now).min(room);
+    (d >= 1).then(|| (now + d, format!("back towards the {ceiling} dBm chosen: no busy AP of yours would hear it at {CONTEND:.0} dBm or louder")))
 }
 
 /// Each AP's demand (see [`PlanAp::demand`]): the clients it served this week (as
@@ -975,6 +980,16 @@ fn plan_channels(
         })
         .collect();
     let moved = |plan: &[Block], i: usize| plan[i].primary != current[i].primary || plan[i].width != current[i].width;
+    // An AP left on its channel at the width already set (which the one it reports may
+    // differ from: narrowed for radar, say) stays as it is, in the plan and its totals.
+    let settle = |mut plan: Vec<Block>| -> Vec<Block> {
+        for i in 0..n {
+            if plan[i].primary == current[i].primary && plan[i].width != current[i].width && Some(plan[i].width) == aps[i].set_width {
+                plan[i] = current[i];
+            }
+        }
+        plan
+    };
     // Every other AP moves only when clearly better off (by more than 20%,
     // and 5) with the others where the plan leaves them. A move given up can
     // spoil another (an AP taking a channel that one was to leave), so they
@@ -996,9 +1011,9 @@ fn plan_channels(
             })
             .collect::<Vec<Block>>()
     });
-    let mut fin = greedy(&order, current.clone());
+    let mut fin = settle(greedy(&order, current.clone()));
     for start in starts {
-        let plan = greedy(&order, start);
+        let plan = settle(greedy(&order, start));
         if total(&plan) < total(&fin) {
             fin = plan;
         }
@@ -1015,7 +1030,7 @@ fn plan_channels(
     // The other moves are made only when the plan is better overall by more
     // than 10% than making just the ones that must be made.
     let must_order: Vec<usize> = order.iter().copied().filter(|i| must[*i]).collect();
-    let forced = if must_order.is_empty() { current.clone() } else { greedy(&must_order, current.clone()) };
+    let forced = if must_order.is_empty() { current.clone() } else { settle(greedy(&must_order, current.clone())) };
     let current_total = total(&current);
     let optional = (0..n).any(|i| !must[i] && moved(&fin, i));
     if !(optional && total(&fin) * 1.1 < total(&forced)) {
@@ -1241,7 +1256,7 @@ mod tests {
     }
 
     fn pw(now: i64, edge: Option<f64>) -> Power {
-        Power { auto: true, now, reported: now, low: 12, high: 23, floor: DEFAULT_FLOOR, edge }
+        Power { auto: true, now, reported: now, low: 12, high: 23, ceiling: now, floor: DEFAULT_FLOOR, edge }
     }
 
     #[test]
@@ -1252,29 +1267,31 @@ mod tests {
         assert_eq!(new(pw(20, None), -83.0), None, "not heard loudly enough");
         assert_eq!(new(pw(13, None), -70.0), Some(12), "not under 12 dBm");
         assert_eq!(new(pw(9, None), -70.0), None, "already under it (set by hand): kept");
-        // Its weakest client at -68: 3 dB lower leaves it at -71, still 9 over the -80 floor; at -70 only 1 dB.
-        assert_eq!(new(pw(20, Some(-68.0)), -70.0), Some(17));
-        assert_eq!(new(pw(20, Some(-70.0)), -70.0), Some(19));
+        // Not while its weakest client, as it hears it, is under 9 dB over the -80 floor.
+        assert_eq!(new(pw(20, Some(-71.0)), -70.0), Some(17));
         assert_eq!(new(pw(20, Some(-72.0)), -70.0), None);
         // A minimum signal set on the radio is the floor.
         assert_eq!(new(Power { floor: -70.0, ..pw(20, Some(-65.0)) }, -70.0), None);
     }
 
     #[test]
-    fn power_is_raised_for_a_weak_client_while_no_ap_on_its_channel_would_hear_it_loudly() {
+    fn power_is_raised_back_towards_the_most_chosen_while_no_busy_ap_on_its_channel_would_hear_it_loudly() {
         let new = |p: Power, heard: Option<f64>| power_for(&p, heard.map(|h| (h, "Hall"))).map(|(p, _)| p);
-        assert_eq!(power_for(&pw(14, Some(-76.0)), None), Some((16, "its weakest client at -76 dBm".into())), "up to 6 dB over the -80 floor");
-        assert_eq!(new(pw(14, Some(-79.0)), None), Some(17), "3 dB at most");
-        assert_eq!(new(pw(22, Some(-79.0)), None), Some(23), "not over its most");
-        assert_eq!(new(pw(14, Some(-79.0)), Some(-84.0)), Some(15), "Hall would hear it at -83");
-        assert_eq!(new(pw(14, Some(-79.0)), Some(-82.5)), None, "a dB more and Hall would hear it at -82");
-        assert_eq!(new(pw(14, Some(-70.0)), None), None, "its clients are fine");
-        assert_eq!(new(pw(14, None), None), None, "no regular client: kept");
+        let upto = |now: i64, ceiling: i64| Power { ceiling, ..pw(now, None) };
+        assert_eq!(power_for(&upto(14, 20), None), Some((17, "back towards the 20 dBm chosen: no busy AP of yours would hear it at -82 dBm or louder".into())), "3 dB at most");
+        assert_eq!(new(upto(19, 20), None), Some(20), "not over the most chosen");
+        assert_eq!(new(upto(22, 30), None), Some(23), "nor the radio's most");
+        assert_eq!(new(upto(14, 20), Some(-84.0)), Some(15), "Hall would hear it at -83");
+        assert_eq!(new(upto(14, 20), Some(-82.5)), None, "a dB more and Hall would hear it at -82");
+        assert_eq!(new(upto(20, 20), None), None, "at the most chosen");
+        assert_eq!(new(upto(22, 18), None), Some(18), "over it (chosen lower since): down to it");
+        // A weak client raises nothing: the AP's power does not change how it hears it.
+        assert_eq!(new(pw(14, Some(-79.0)), None), None);
     }
 
     #[test]
     fn power_is_planned_from_the_power_set_where_the_ap_reports_another() {
-        // Set to 23 dBm, reported at 20 (capped): a weak client asks for more, which is set already.
+        // Set to 23 dBm, reported at 20 (capped): at the most chosen already.
         let capped = Power { now: 23, reported: 20, ..pw(23, Some(-77.0)) };
         assert_eq!(power_for(&capped, None), None);
         assert_eq!(power_for(&Power { edge: Some(-55.0), ..capped }, Some((-75.0, "Hall"))).map(|p| p.0), Some(20), "3 dB down from the power set");
@@ -1288,11 +1305,13 @@ mod tests {
             live.devices.insert(mac, crate::engine::DeviceView { snapshot, online: true, last_seen: 1000, interval: 10, last_full_inform: 1000, last_config_push: None });
             live.state = Some(std::sync::Arc::new(serde_json::json!({ "devices": [{ "mac": mac.to_string(), "radio_table": [radio] }], "setting": [] })));
             let (aps, _, _) = plan_inputs(&live, "ng", &[], 0, None, Some(12));
-            aps[0].power.as_ref().map(|p| (p.auto, p.now, p.reported))
+            aps[0].power.as_ref().map(|p| (p.auto, p.now, p.reported, p.ceiling))
         };
-        assert_eq!(with(serde_json::json!({ "radio": "ng", "tx_power_mode": "custom", "tx_power": 23, "apctl_power_auto": true })), Some((true, 23, 20)));
-        assert_eq!(with(serde_json::json!({ "radio": "ng", "tx_power_mode": "custom", "tx_power": "23" })), Some((false, 23, 20)));
-        assert_eq!(with(serde_json::json!({ "radio": "ng", "tx_power_mode": "auto", "tx_power": 23 })), Some((false, 20, 20)));
+        assert_eq!(with(serde_json::json!({ "radio": "ng", "tx_power_mode": "custom", "tx_power": 17, "apctl_power_auto": true, "apctl_power_max": 23 })), Some((true, 17, 20, 23)));
+        assert_eq!(with(serde_json::json!({ "radio": "ng", "tx_power_mode": "custom", "tx_power": 23, "apctl_power_auto": true })), Some((true, 23, 20, 23)));
+        // Any other: no higher than it has.
+        assert_eq!(with(serde_json::json!({ "radio": "ng", "tx_power_mode": "custom", "tx_power": "23", "apctl_power_max": 26 })), Some((false, 23, 20, 23)));
+        assert_eq!(with(serde_json::json!({ "radio": "ng", "tx_power_mode": "auto", "tx_power": 23 })), Some((false, 20, 20, 20)));
     }
 
     #[test]
@@ -1304,17 +1323,17 @@ mod tests {
     }
 
     #[test]
-    fn a_clients_signal_is_taken_at_the_aps_power_now_and_only_a_regular_ones() {
+    fn a_clients_signal_is_taken_as_the_ap_hears_it_and_only_a_regular_ones() {
         let ap = |mac: &str, now: i64| PlanAp {
             mac: mac.into(), name: None, current: block("na", 36, 80), width: 80, clients: 1, available: None, legal: None, alt: vec![], demand: 1.0, width_auto: false,
             power: Some(pw(now, None)), busy: 0.0, set_width: None,
         };
         let aps = [ap("a", 17), ap("b", 20)];
-        let hours = |ap: &str, client: &str, n: usize, signal: f64, then: Option<f64>| -> Vec<ClientSample> { (0..n).map(|_| (ap.into(), client.into(), signal, then)).collect() };
-        // On "a": one client at -70 measured at 20 dBm (so -73 at 17), one at -60, one only 5 hours.
-        let samples = [hours("a", "c1", 6, -70.0, Some(20.0)), hours("a", "c2", 8, -60.0, None), hours("a", "c3", 5, -90.0, Some(17.0)), hours("x", "c4", 9, -90.0, None)].concat();
+        let hours = |ap: &str, client: &str, n: usize, signal: f64| -> Vec<ClientSample> { (0..n).map(|_| (ap.into(), client.into(), signal)).collect() };
+        // On "a": one client at -70 (whatever the power then), one at -60, one only 5 hours.
+        let samples = [hours("a", "c1", 6, -70.0), hours("a", "c2", 8, -60.0), hours("a", "c3", 5, -90.0), hours("x", "c4", 9, -90.0)].concat();
         let edges = client_edges(&samples, &aps);
-        assert_eq!(edges.get("a"), Some(&-73.0));
+        assert_eq!(edges.get("a"), Some(&-70.0));
         assert_eq!((edges.get("b"), edges.len()), (None, 1));
     }
 
@@ -1369,8 +1388,10 @@ mod tests {
             let ap = PlanAp { mac: "a".into(), name: None, current: block("na", 36, 80), width: 80, clients: 3, available: None, legal: None, alt: vec![(160, None, None)], demand: 1.0, width_auto, power: None, busy: 0.0, set_width: Some(set_width) };
             plans_with_hints("na".into(), true, Some(vec![36, 40, 44, 48, 52, 56, 60, 64]), HashSet::new(), vec![ap], HashMap::new(), vec![], Measured::default())
         };
+        // It stays as it is, and the plan is scored as that: no saving for a width it has set.
         let as_set = plan(true, 160);
-        assert_eq!((as_set.plan[0].suggested_channel, as_set.plan[0].suggested_width, as_set.plan[0].change), (36, 160, false), "{as_set:?}");
+        assert_eq!((as_set.plan[0].suggested_channel, as_set.plan[0].suggested_width, as_set.plan[0].change), (36, 80, false), "{as_set:?}");
+        assert_eq!(as_set.suggested_total, as_set.current_total);
         assert!(plan(true, 80).plan[0].change, "set to 80, 160 is a change");
         assert_eq!(plan(false, 160).plan[0].width_hint, None);
         assert_eq!(plan(false, 80).plan[0].width_hint, Some(160));

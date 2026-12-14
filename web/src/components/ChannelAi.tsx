@@ -189,10 +189,10 @@ export function ChannelAiPanel() {
         With power suggested, a radio whose power mode is Channel AI (in its
         radio settings) is turned down, 3 dB a night at most and not under the
         least below, while it and another of your APs on its channel, both busy
-        5% of the time or more, hear each other at −82 dBm or louder; as far as
-        its weakest regular client stays 9 dB over the radio's minimum signal
-        (−80 dBm when unset). It is turned up while that client is within 6 dB
-        of it. An AP on a channel no longer
+        5% of the time or more, hear each other at −82 dBm or louder; not while
+        its weakest regular client is within 9 dB of the radio's minimum signal
+        (−80 dBm when unset). It is turned back up, towards the most set for
+        it, while no such AP would then hear it that loudly. An AP on a channel no longer
         allowed moves regardless. APs on a wireless uplink, excluded APs, APs
         being upgraded and, on 2.4 GHz, APs broadcasting an SSID locked to
         channel 6 keep their channel, even one no longer allowed.

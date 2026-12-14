@@ -2042,7 +2042,10 @@ export interface RadioSettings {
   width: number;
   /** As stored, but "channel_ai" for a radio whose power Channel AI sets (stored as a custom power). */
   tx_power_mode: string;
+  /** dBm; for Channel AI's power mode, the most it may set (the power it has is `tx_power_now`). */
   tx_power: number | string | null;
+  /** For Channel AI's power mode: the power the radio has now. */
+  tx_power_now?: number | null;
   min_rssi_enabled: boolean | null;
   min_rssi: number | null;
   hard_noise_floor_enabled: boolean | null;
