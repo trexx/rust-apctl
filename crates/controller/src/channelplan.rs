@@ -664,9 +664,9 @@ fn plan_inputs(live: &Live, radio: &str, used: &[crate::threats::UsedBss], since
             let most = if auto.is_some() { chosen.or(at).unwrap_or(widest) } else { widest };
             let widest = widest.min(most);
             let width_ok = auto.is_none() || at.is_none_or(|a| a == width) || (width <= most && (chosen == Some(width) || widths.is_some_and(|w| w.contains(&width))));
-            // The width chosen even with widths not weighed: a radio a plan narrowed while
-            // they were may go back to it.
-            let mut alt: Vec<i64> = widths.into_iter().flatten().copied().chain(at.into_iter().filter(|_| widths.is_some())).chain(chosen).collect();
+            // Widths off, none is weighed (a radio a plan narrowed stays so: Channel AI changes
+            // no width then).
+            let mut alt: Vec<i64> = widths.into_iter().flatten().copied().chain(at.into_iter().chain(chosen).filter(|_| widths.is_some())).collect();
             alt.sort_unstable();
             alt.dedup();
             let alt = alt
@@ -1619,9 +1619,9 @@ mod tests {
             { "radio": "na", "has_ht160": true, "ht": 40, "apctl_width_auto": true, "apctl_width_max": 160 }] }], "setting": [] })));
         let (aps, _, _) = plan_inputs(&live, "na", &[], 0, Some(&[20, 40, 80]), None);
         assert_eq!((aps[0].set_width, aps[0].alt.iter().map(|(w, _, _)| *w).collect::<Vec<_>>()), (Some(40), vec![20, 40, 160]));
-        // With widths not weighed, the 160 chosen still is: it may go back to it.
+        // With widths off, not even the 160 chosen is weighed: Channel AI changes no width.
         let (aps, _, _) = plan_inputs(&live, "na", &[], 0, None, None);
-        assert_eq!(aps[0].alt.iter().map(|(w, _, _)| *w).collect::<Vec<_>>(), [160]);
+        assert!(aps[0].alt.is_empty());
         // Never wider than the width chosen: 40 chosen, so 80 and 160 are not weighed, though
         // ticked or within the radio.
         live.state = Some(std::sync::Arc::new(serde_json::json!({ "devices": [{ "mac": mac.to_string(), "radio_table": [

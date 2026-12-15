@@ -333,7 +333,10 @@ pub fn set_channels(state: &mut Value, band: &str, changes: &[Move], held: &Hash
             if let Some(most) = chosen.filter(|most| width > *most) {
                 return Err(format!("{mac}: {width} MHz is wider than the {most} MHz chosen for it"));
             }
-            if chosen != Some(width) && !(cfg.suggest_width && cfg.widths.contains(&width)) {
+            if !cfg.suggest_width {
+                return Err(format!("{mac}: Channel AI's widths are off, so it keeps it at {own} MHz"));
+            }
+            if chosen != Some(width) && !cfg.widths.contains(&width) {
                 return Err(format!("{mac}: {width} MHz is not a width Channel AI may give it"));
             }
             // Every channel of the block, not just its first, among those Channel AI may use.
@@ -922,20 +925,28 @@ mod tests {
         assert!(set_channels(&mut s, "na", &[Move { width: Some(40), ..Move::to(ap, 44) }], &HashSet::new()).unwrap_err().contains("may not change its width"));
         assert_eq!(na(&s), before, "nothing written");
         s["devices"][0]["radio_table"][0]["apctl_width_auto"] = json!(true);
-        // Only a width the setting suggests (or the one chosen for it).
-        assert!(set_channels(&mut s, "na", &[Move { width: Some(40), ..Move::to(ap, 44) }], &HashSet::new()).unwrap_err().contains("may give it"));
+        // Only with widths on, and a width ticked (or the one chosen for it).
+        assert!(set_channels(&mut s, "na", &[Move { width: Some(40), ..Move::to(ap, 44) }], &HashSet::new()).unwrap_err().contains("widths are off"));
         setting_mut(&mut s, "radio_ai")["apctl_suggest_width"] = json!(true);
+        setting_mut(&mut s, "radio_ai")["apctl_widths_na"] = json!([20, 80]);
+        assert!(set_channels(&mut s, "na", &[Move { width: Some(40), ..Move::to(ap, 44) }], &HashSet::new()).unwrap_err().contains("may give it"));
+        setting_mut(&mut s, "radio_ai")["apctl_widths_na"] = json!([20, 40, 80]);
         set_channels(&mut s, "na", &[Move { width: Some(40), ..Move::to(ap, 44) }], &HashSet::new()).unwrap();
         assert_eq!(na(&s), (json!(44), json!(40)));
         // Judged at the new width: 140 is legal at 20 MHz, and the radio can do no 160.
         set_channels(&mut s, "na", &[Move { width: Some(20), ..Move::to(ap, 140) }], &HashSet::new()).unwrap();
         assert_eq!(na(&s), (json!(140), json!(20)));
         assert!(set_channels(&mut s, "na", &[Move { width: Some(160), ..Move::to(ap, 36) }], &HashSet::new()).unwrap_err().contains("not available"));
-        // Never wider than the width chosen for it; that one even with widths not suggested.
+        // Never wider than the width chosen for it; that one even if not ticked, but not
+        // with widths off: Channel AI changes no width then.
         s["devices"][0]["radio_table"][0]["apctl_width_max"] = json!(40);
         assert!(set_channels(&mut s, "na", &[Move { width: Some(80), ..Move::to(ap, 36) }], &HashSet::new()).unwrap_err().contains("wider than the 40"));
-        setting_mut(&mut s, "radio_ai")["apctl_suggest_width"] = json!(false);
+        setting_mut(&mut s, "radio_ai")["apctl_widths_na"] = json!([20, 80]);
         set_channels(&mut s, "na", &[Move { width: Some(40), ..Move::to(ap, 36) }], &HashSet::new()).unwrap();
+        setting_mut(&mut s, "radio_ai")["apctl_widths_na"] = json!([20, 40, 80]);
+        setting_mut(&mut s, "radio_ai")["apctl_suggest_width"] = json!(false);
+        assert!(set_channels(&mut s, "na", &[Move { width: Some(20), ..Move::to(ap, 36) }], &HashSet::new()).unwrap_err().contains("widths are off"));
+        setting_mut(&mut s, "radio_ai")["apctl_suggest_width"] = json!(true);
         // Every channel of the block among those allowed: 36-48 at 80 MHz, with 48 not.
         s["devices"][0]["radio_table"][0]["apctl_width_max"] = json!(80);
         setting_mut(&mut s, "radio_ai")["channels_na"] = json!(["36", "40", "44"]);

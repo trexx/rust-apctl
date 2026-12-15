@@ -31,8 +31,9 @@ company. An idle one gives it up more readily, since it has less to lose.
 
 The width you set is a ceiling, never a starting point to widen from. You may have chosen
 it for range, or for clients that cope badly with wide channels, and Channel AI can't
-tell. With widths not enabled in Channel AI, a radio it narrowed earlier can still go
-back to the width you set, but it isn't narrowed further.
+tell. With **5 GHz widths** off in Channel AI, it changes no widths at all: a radio it
+narrowed earlier stays so until widths are on again, or until you untick "Channel AI may
+change the width" on that radio, which puts your width back.
 
 Radar can make an AP on a [DFS channel](dfs.md) run narrower than it is set to. A plan doesn't move such an AP
 to another channel at that narrower width unless that width is one you allowed. It may

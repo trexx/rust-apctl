@@ -11,8 +11,8 @@ Why it changes what it does, and its limits, are in
 ## See what it would change
 
 1. On **Radios**, open the **Channels** tab.
-2. In **Channel AI**, tick **Enabled** in the **5 GHz widths** row and the widths it may
-   use, then **Enabled** in the **Transmit power** row and the least power it may go to.
+2. In **Channel AI**, tick **5 GHz widths** and the widths it may use, then tick
+   **Transmit power** and choose the least power it may go to.
 3. Press **Scan now** on a band's channel plan, and wait for the scans to finish (up to two
    minutes a band).
 
@@ -50,7 +50,8 @@ set.
 ## Apply a plan now
 
 - **Apply plan** on a band's channel plan applies what it shows.
-- **Run now** in **Channel AI** scans every band, then applies each plan that is clearly
-  better than what the APs have.
+- **Run now** in **Channel AI** scans the **Bands** ticked, then applies each plan that is
+  clearly better than what the APs have.
 
-Otherwise, with **Nightly** enabled, this runs at the hour set there.
+Otherwise, with **Schedule** ticked, this runs every night at the hour set there, on the
+**Bands** ticked.

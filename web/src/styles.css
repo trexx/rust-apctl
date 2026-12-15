@@ -1513,6 +1513,11 @@ input.search.num-input {
 }
 
 /* Settings editor. */
+/* A row's on/off beside its name (Row's `on`): the name keeps the label's colour. */
+.form-label-check {
+  color: inherit;
+}
+
 .settings-form {
   display: flex;
   flex-direction: column;

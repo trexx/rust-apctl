@@ -158,7 +158,7 @@ export function ChannelAiPanel() {
         <span className="muted small">
           {s.enabled
             ? `nightly at ${hhmm(s.hour * 60 + s.minute)} ${d.timezone ?? "UTC"}`
-            : "nightly optimisation off"}
+            : "schedule off"}
           {active && d.next_run ? ` · next ${clock(d.next_run, now)}` : ""}
         </span>
         <span className="spacer" />
@@ -194,20 +194,24 @@ export function ChannelAiPanel() {
         </a>
       </p>
       <div className="settings-form">
-        <Row label="Nightly">
-          <Toggle
-            value={s.enabled}
-            disabled={!can}
-            onChange={(enabled) => save({ enabled })}
-            label="Enabled"
-          />
+        <Row
+          label="Schedule"
+          hint="every night"
+          on={{
+            value: s.enabled,
+            disabled: !can,
+            onChange: (enabled) => save({ enabled }),
+          }}
+        >
           <Select
             aria-label="Hour"
             value={s.hour}
             options={hours(s.minute)}
-            disabled={!can}
+            disabled={!can || !s.enabled}
             onChange={(hour) => save({ hour })}
           />
+        </Row>
+        <Row label="Bands" hint="for the schedule and Run now">
           {(["ng", "na"] as const).map((b) => (
             <Toggle
               key={b}
@@ -238,14 +242,13 @@ export function ChannelAiPanel() {
         <Row
           label="5 GHz widths"
           hint="applied to radios whose width Channel AI may change; suggested for the rest"
+          on={{
+            value: s.suggest_width,
+            disabled: !can,
+            onChange: (suggest_width) => save({ suggest_width }),
+          }}
         >
-          <Toggle
-            value={s.suggest_width}
-            disabled={!can}
-            onChange={(suggest_width) => save({ suggest_width })}
-            label="Enabled"
-          />
-          {/* Shown while off too, as the rest of the row it turns on. */}
+          {/* Shown while off too, greyed out. */}
           {WIDTHS.map((w) => (
             <Toggle
               key={w}
@@ -264,13 +267,12 @@ export function ChannelAiPanel() {
         <Row
           label="Transmit power"
           hint="set on radios whose power mode is Channel AI; suggested for the rest"
+          on={{
+            value: s.suggest_power,
+            disabled: !can,
+            onChange: (suggest_power) => save({ suggest_power }),
+          }}
         >
-          <Toggle
-            value={s.suggest_power}
-            disabled={!can}
-            onChange={(suggest_power) => save({ suggest_power })}
-            label="Enabled"
-          />
           <Select
             aria-label="Least power"
             value={s.power_min}

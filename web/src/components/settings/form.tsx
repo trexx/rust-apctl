@@ -89,15 +89,18 @@ const useRowLabel = (own?: string) => {
  * A labelled form row. Its label names the group, and the `Select`,
  * `NumberInput`, `ListInput` and `TextInput` in it (screen readers announce
  * it); where a row holds several of them, each but one gets its own
- * `aria-label`.
+ * `aria-label`. With `on`, a tick box beside the label turns what the row
+ * sets on or off; the row's controls are for the caller to disable while off.
  */
 export function Row({
   label,
   hint,
+  on,
   children,
 }: {
   label: string;
   hint?: string;
+  on?: { value: boolean; onChange: (v: boolean) => void; disabled?: boolean };
   children: ReactNode;
 }) {
   const id = useId();
@@ -110,7 +113,19 @@ export function Row({
       aria-describedby={ids.hint}
     >
       <div className="form-label">
-        <span id={ids.label}>{label}</span>
+        {on ? (
+          <label className="check form-label-check">
+            <input
+              type="checkbox"
+              checked={on.value}
+              disabled={on.disabled}
+              onChange={(e) => on.onChange(e.target.checked)}
+            />
+            <span id={ids.label}>{label}</span>
+          </label>
+        ) : (
+          <span id={ids.label}>{label}</span>
+        )}
         {hint && (
           <div className="muted small" id={ids.hint}>
             {hint}
