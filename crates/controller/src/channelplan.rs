@@ -643,7 +643,10 @@ fn plan_inputs(live: &Live, radio: &str, used: &[crate::threats::UsedBss], since
             });
             // With the widths weighed, the one its settings run it at too: a move does not
             // narrow it to the one it reports (narrowed for radar, say) for want of another.
-            let mut alt: Vec<i64> = widths.into_iter().flatten().copied().chain(at.filter(|_| widths.is_some())).collect();
+            // And, for one whose width Channel AI may change, the width chosen for it, which a
+            // plan's narrowing does not overwrite: it may go back to it.
+            let chosen = doc.and_then(|doc| crate::settings::inform_radio(doc, radio)).filter(|r| r["apctl_width_auto"].as_bool() == Some(true)).and_then(|r| crate::settings::num(&r["apctl_width_max"]));
+            let mut alt: Vec<i64> = widths.into_iter().flatten().copied().chain(at.into_iter().chain(chosen).filter(|_| widths.is_some())).collect();
             alt.sort_unstable();
             alt.dedup();
             let alt = alt
@@ -669,7 +672,9 @@ fn plan_inputs(live: &Live, radio: &str, used: &[crate::threats::UsedBss], since
                 let reported = r.tx_power?;
                 let set = if mode.eq_ignore_ascii_case("custom") { crate::settings::num(&dr["tx_power"]) } else { None };
                 let now = set.unwrap_or(reported);
-                let ceiling = if auto { crate::settings::num(&dr["apctl_power_max"]).unwrap_or(now) } else { now };
+                // Not under the radio's least (which a firmware or country can raise): what
+                // a plan sets is one the radio takes.
+                let ceiling = if auto { crate::settings::num(&dr["apctl_power_max"]).unwrap_or(now).max(caps.min_txpower) } else { now };
                 Some(Power { auto, now, reported, low: caps.min_txpower.max(least), high: caps.max_txpower, ceiling, floor, edge: None })
             });
             Some(PlanAp { mac: m.to_string(), name: d.snapshot.ap.hostname.clone(), current: block(radio, ch, width), width, clients: r.num_sta, available, legal, alt, demand: 1.0, width_auto, power, busy: 0.0, set_width: at, mesh, uplink: None })
@@ -1413,6 +1418,8 @@ mod tests {
         };
         assert_eq!(with(serde_json::json!({ "radio": "ng", "tx_power_mode": "custom", "tx_power": 17, "apctl_power_auto": true, "apctl_power_max": 23 })), Some((true, 17, 20, 23)));
         assert_eq!(with(serde_json::json!({ "radio": "ng", "tx_power_mode": "custom", "tx_power": 23, "apctl_power_auto": true })), Some((true, 23, 20, 23)));
+        // A most chosen under the radio's least since raised: its least.
+        assert_eq!(with(serde_json::json!({ "radio": "ng", "tx_power_mode": "custom", "tx_power": 8, "apctl_power_auto": true, "apctl_power_max": 8, "min_txpower": 10, "max_txpower": 23 })).map(|p| p.3), Some(10));
         // Any other: no higher than it has.
         assert_eq!(with(serde_json::json!({ "radio": "ng", "tx_power_mode": "custom", "tx_power": "23", "apctl_power_max": 26 })), Some((false, 23, 20, 23)));
         assert_eq!(with(serde_json::json!({ "radio": "ng", "tx_power_mode": "auto", "tx_power": 23 })), Some((false, 20, 20, 20)));
@@ -1567,6 +1574,11 @@ mod tests {
         // With widths weighed, the one set is among them though not ticked.
         let (aps, _, _) = plan_inputs(&live, "na", &[], 0, Some(&[20, 40, 80]), None);
         assert_eq!(aps[0].alt.iter().map(|(w, _, _)| *w).collect::<Vec<_>>(), [20, 40, 160]);
+        // A plan narrowed it to 40 since: the 160 chosen is still weighed.
+        live.state = Some(std::sync::Arc::new(serde_json::json!({ "devices": [{ "mac": mac.to_string(), "radio_table": [
+            { "radio": "na", "has_ht160": true, "ht": 40, "apctl_width_auto": true, "apctl_width_max": 160 }] }], "setting": [] })));
+        let (aps, _, _) = plan_inputs(&live, "na", &[], 0, Some(&[20, 40, 80]), None);
+        assert_eq!((aps[0].set_width, aps[0].alt.iter().map(|(w, _, _)| *w).collect::<Vec<_>>()), (Some(40), vec![20, 40, 160]));
         // Its uplink, by the BSSID it is connected to: another AP of ours.
         let up: Mac = "02:00:00:00:00:02".parse().unwrap();
         let p2 = serde_json::json!({ "mac": up.to_string(), "hostname": "AP2", "radio_table": [{ "name": "wifi1", "radio": "na" }],

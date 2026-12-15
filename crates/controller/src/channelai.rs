@@ -339,6 +339,10 @@ pub fn set_channels(state: &mut Value, band: &str, changes: &[Move], held: &Hash
             r["ht"] = json!(width);
         }
         if let Some(p) = power {
+            // Not over the most chosen for it, which may have been lowered since the plan
+            // was made (one applied by hand from a page loaded before); nor under the radio's least.
+            let least = crate::settings::RadioCaps::of(r, &Value::Null).min_txpower;
+            let p = crate::settings::num(&r["apctl_power_max"]).map_or(p, |most| p.min(most)).max(least);
             r["tx_power_mode"] = json!("custom");
             r["tx_power"] = json!(p);
         }
@@ -894,6 +898,11 @@ mod tests {
         set_channels(&mut s, "na", &[power(12)], &HashSet::new()).unwrap();
         let r = na(&s);
         assert_eq!((&r["channel"], &r["tx_power_mode"], &r["tx_power"], &r["apctl_power_auto"]), (&json!("auto"), &json!("custom"), &json!(12), &json!(true)));
+        // Over the most chosen since (a plan applied by hand from a page loaded before): the most.
+        s["devices"][0]["radio_table"][0]["apctl_power_max"] = json!(10);
+        set_channels(&mut s, "na", &[power(15)], &HashSet::new()).unwrap();
+        assert_eq!(na(&s)["tx_power"], json!(10));
+        s["devices"][0]["radio_table"][0]["apctl_power_max"] = json!(23);
         // A move with a power writes both.
         set_channels(&mut s, "na", &[Move { power: Some(14), from: Some(44), ..Move::to(ap, 40) }], &HashSet::new()).unwrap();
         assert_eq!((&na(&s)["channel"], &na(&s)["tx_power"]), (&json!(40), &json!(14)));
