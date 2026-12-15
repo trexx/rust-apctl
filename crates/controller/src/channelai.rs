@@ -317,7 +317,9 @@ pub fn set_channels(state: &mut Value, band: &str, changes: &[Move], held: &Hash
             }
             // As a plan gives it (one sent as it is, or from a page loaded before, may not):
             // a width the setting suggests, or the one chosen for it, never wider than that.
-            let chosen = crate::settings::num(&r["apctl_width_max"]);
+            // None stored (turned on with no width given, where the radio had none set): the
+            // one it runs at now, kept as chosen when written below.
+            let chosen = crate::settings::num(&r["apctl_width_max"]).or(Some(own));
             if let Some(most) = chosen.filter(|most| width > *most) {
                 return Err(format!("{mac}: {width} MHz is wider than the {most} MHz chosen for it"));
             }
@@ -352,6 +354,9 @@ pub fn set_channels(state: &mut Value, band: &str, changes: &[Move], held: &Hash
             r["channel"] = json!(ch);
         }
         if new_width {
+            if r.get("apctl_width_max").is_none() {
+                r["apctl_width_max"] = json!(own);
+            }
             r["ht"] = json!(width);
         }
         if let Some(p) = power {
@@ -906,6 +911,17 @@ mod tests {
         s["devices"][0]["radio_table"][0]["apctl_width_max"] = json!(80);
         setting_mut(&mut s, "radio_ai")["channels_na"] = json!(["36", "40", "44"]);
         assert!(set_channels(&mut s, "na", &[Move { width: Some(80), ..Move::to(ap, 36) }], &HashSet::new()).unwrap_err().contains("channel 48"));
+        // None chosen stored (turned on where no width was set): the one it runs at, kept
+        // as chosen when a plan first writes another, and no wider given.
+        setting_mut(&mut s, "radio_ai")["channels_na"] = json!(["36", "40", "44", "48"]);
+        setting_mut(&mut s, "radio_ai")["apctl_suggest_width"] = json!(true);
+        let r = s["devices"][0]["radio_table"][0].as_object_mut().unwrap();
+        r.remove("ht");
+        r.remove("apctl_width_max");
+        let own = crate::settings::radio_width(&s, &s["devices"][0]["radio_table"][0]);
+        assert!(set_channels(&mut s, "na", &[Move { width: Some(own * 2), ..Move::to(ap, 36) }], &HashSet::new()).is_err());
+        set_channels(&mut s, "na", &[Move { width: Some(20), ..Move::to(ap, 36) }], &HashSet::new()).unwrap();
+        assert_eq!((&s["devices"][0]["radio_table"][0]["ht"], &s["devices"][0]["radio_table"][0]["apctl_width_max"]), (&json!(20), &json!(own)));
     }
 
     #[test]
