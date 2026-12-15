@@ -281,9 +281,13 @@ impl Move {
 /// checking each is legal at the width it runs at after and allowed, and that
 /// the AP is not one whose channel a plan must keep (`held`: see [`pinned`]).
 /// A width other than the radio's own is written only for a radio whose width
-/// is auto (`apctl_width_auto`), and one it can do. A power only for a radio
-/// whose power Channel AI sets (`apctl_power_auto`: a custom power), within its range.
-pub fn set_channels(state: &mut Value, band: &str, changes: &[Move], held: &HashSet<Mac>) -> Result<(), String> {
+/// is auto (`apctl_width_auto`), and one it can do. Channels and widths are all
+/// written or none (a plan's moves assume each other): one refused refuses them all.
+/// A power, the plan's least weighed part, is written where it still may be, and
+/// left out where not (power not suggested, the radio's power not Channel AI's, the AP
+/// held), within the least set and the most chosen. Returns the moves as written,
+/// those writing nothing left out.
+pub fn set_channels(state: &mut Value, band: &str, changes: &[Move], held: &HashSet<Mac>) -> Result<Vec<Move>, String> {
     if !state["devices"].is_array() {
         return Err("the settings have no APs".into());
     }
@@ -291,15 +295,8 @@ pub fn set_channels(state: &mut Value, band: &str, changes: &[Move], held: &Hash
     let locked = if band == "ng" { channel_locked_macs(state) } else { vec![] };
     let allowed_here = allowed(Some(state), band, true);
     let cfg = settings(Some(state));
+    let mut written = Vec::new();
     for &Move { mac, channel: ch, from, width: to_width, power } in changes {
-        // Held too, but told apart.
-        if locked.contains(&mac) {
-            return Err(format!("{mac}: the 2.4 GHz channel is locked by an SSID's IoT setting"));
-        }
-        // A plan made earlier, or sent as it is: the AP may have been excluded, or gone on a wireless uplink, since.
-        if held.contains(&mac) {
-            return Err(format!("{mac}: Channel AI keeps this AP's channel (excluded, on a wireless uplink or being upgraded)"));
-        }
         let d = device_doc(state, &mac).ok_or_else(|| format!("{mac} is not in the settings"))?;
         let outdoor = crate::settings::outdoor(state, d);
         let r = inform_radio(d, band).ok_or_else(|| format!("{mac} has no {band} radio"))?;
@@ -308,6 +305,19 @@ pub fn set_channels(state: &mut Value, band: &str, changes: &[Move], held: &Hash
         let width = to_width.unwrap_or(own);
         let new_width = width != own;
         let new_channel = from != Some(ch) || new_width;
+        // Held, or its 2.4 GHz channel locked (told apart): a plan made earlier, or sent as
+        // it is, and the AP excluded, gone on a wireless uplink or being upgraded since. Its
+        // move is refused; a change of its power alone is left out.
+        let locked = locked.contains(&mac);
+        if (locked || held.contains(&mac)) && !new_channel {
+            continue;
+        }
+        if locked {
+            return Err(format!("{mac}: the 2.4 GHz channel is locked by an SSID's IoT setting"));
+        }
+        if held.contains(&mac) {
+            return Err(format!("{mac}: Channel AI keeps this AP's channel (excluded, on a wireless uplink or being upgraded)"));
+        }
         if new_width {
             if r["apctl_width_auto"].as_bool() != Some(true) {
                 return Err(format!("{mac}: its width is not auto, so Channel AI keeps it at {own} MHz"));
@@ -339,14 +349,16 @@ pub fn set_channels(state: &mut Value, band: &str, changes: &[Move], held: &Hash
         if new_channel && allowed_here.as_ref().is_some_and(|a| !a.contains(&ch)) {
             return Err(format!("channel {ch} is not one of the channels Channel AI may use"));
         }
+        // Left out where power is no longer suggested or the radio's no longer Channel AI's.
+        let power = power.filter(|_| cfg.suggest_power && r["apctl_power_auto"].as_bool() == Some(true));
         if let Some(p) = power {
-            if r["apctl_power_auto"].as_bool() != Some(true) {
-                return Err(format!("{mac}: Channel AI does not set this radio's power"));
-            }
             let caps = crate::settings::RadioCaps::of(r, &Value::Null);
             if !(caps.min_txpower..=caps.max_txpower).contains(&p) {
                 return Err(format!("{mac}: {p} dBm is outside this radio's {} to {} dBm", caps.min_txpower, caps.max_txpower));
             }
+        }
+        if !new_channel && power.is_none() {
+            continue;
         }
         let d = device_doc_mut(state, &mac).expect("found above");
         let r = crate::settings::inform_radio_mut(d, band).expect("found above");
@@ -359,16 +371,19 @@ pub fn set_channels(state: &mut Value, band: &str, changes: &[Move], held: &Hash
             }
             r["ht"] = json!(width);
         }
-        if let Some(p) = power {
-            // Not over the most chosen for it, which may have been lowered since the plan
-            // was made (one applied by hand from a page loaded before); nor under the radio's least.
+        // Not under the least set nor over the most chosen for it, either of which may have
+        // changed since the plan was made (one applied by hand from a page loaded before);
+        // nor under the radio's least.
+        let power = power.map(|p| {
             let least = crate::settings::RadioCaps::of(r, &Value::Null).min_txpower;
-            let p = crate::settings::num(&r["apctl_power_max"]).map_or(p, |most| p.min(most)).max(least);
+            let p = crate::settings::num(&r["apctl_power_max"]).map_or(p.max(cfg.power_min), |most| p.max(cfg.power_min).min(most)).max(least);
             r["tx_power_mode"] = json!("custom");
             r["tx_power"] = json!(p);
-        }
+            p
+        });
+        written.push(Move { mac, channel: ch, from, width: to_width, power });
     }
-    Ok(())
+    Ok(written)
 }
 
 /// One Channel AI run already going (nightly or asked for).
@@ -484,10 +499,24 @@ async fn apply(s: &AppState, band: &str, changes: &[Change], trigger: &str) -> R
         let power = c.power.map_or_else(String::new, |p| format!(", {p} dBm"));
         format!("{} {} → {}{at}{power}", c.name.clone().unwrap_or_else(|| c.mac.to_string()), c.from.map_or_else(|| "auto".to_string(), |f| f.to_string()), c.to)
     };
-    let what = format!("channel AI ({trigger}): {}", changes.iter().map(show).collect::<Vec<_>>().join(", "));
     let held = pinned(&s.live.read().unwrap(), band);
     let band = band.to_string();
-    crate::actions::edit_settings(s, what, move |state| set_channels(state, &band, &list, &held)).await
+    let changes = changes.to_vec();
+    let trigger = trigger.to_string();
+    // Told as written: a power left out is not named, one brought within the least and the most is as set.
+    crate::actions::apply_edit(
+        s,
+        Box::new(move |state| {
+            let written = set_channels(state, &band, &list, &held)?;
+            let told: Vec<String> = written
+                .iter()
+                .filter_map(|m| changes.iter().find(|c| c.mac == m.mac).map(|c| show(&Change { width: m.width, power: m.power, ..c.clone() })))
+                .collect();
+            Ok(format!("channel AI ({trigger}): {}", if told.is_empty() { "nothing left to change".to_string() } else { told.join(", ") }))
+        }),
+    )
+    .await
+    .map(|_| ())
 }
 
 /// Runs Channel AI nightly at the setting's hour, in the site's time zone
@@ -932,24 +961,50 @@ mod tests {
         // A change of power alone leaves the channel setting as it is.
         let power = |p: i64| Move { from: Some(44), power: Some(p), ..Move::to(ap, 44) };
         s["devices"][0]["radio_table"][0]["channel"] = json!("auto");
+        let none = HashSet::new();
+        setting_mut(&mut s, "radio_ai")["apctl_suggest_power"] = json!(true);
+        // A power for a radio whose power is not Channel AI's: left out, nothing written.
         for mode in ["auto", "custom"] {
             s["devices"][0]["radio_table"][0]["tx_power_mode"] = json!(mode);
-            assert!(set_channels(&mut s, "na", &[power(17)], &HashSet::new()).unwrap_err().contains("does not set"), "{mode}");
+            let before = na(&s);
+            assert!(set_channels(&mut s, "na", &[power(17)], &none).unwrap().is_empty(), "{mode}");
+            assert_eq!(na(&s), before, "{mode}");
         }
         s["devices"][0]["radio_table"][0]["tx_power"] = json!(9);
         s["devices"][0]["radio_table"][0]["apctl_power_auto"] = json!(true);
-        assert!(set_channels(&mut s, "na", &[power(31)], &HashSet::new()).unwrap_err().contains("outside"));
-        set_channels(&mut s, "na", &[power(12)], &HashSet::new()).unwrap();
+        assert!(set_channels(&mut s, "na", &[power(31)], &none).unwrap_err().contains("outside"));
+        assert_eq!(set_channels(&mut s, "na", &[power(12)], &none).unwrap()[0].power, Some(12));
         let r = na(&s);
         assert_eq!((&r["channel"], &r["tx_power_mode"], &r["tx_power"], &r["apctl_power_auto"]), (&json!("auto"), &json!("custom"), &json!(12), &json!(true)));
-        // Over the most chosen since (a plan applied by hand from a page loaded before): the most.
+        // Over the most chosen since (a plan applied by hand from a page loaded before): the
+        // most; under the least set since: the least; and told so.
         s["devices"][0]["radio_table"][0]["apctl_power_max"] = json!(10);
-        set_channels(&mut s, "na", &[power(15)], &HashSet::new()).unwrap();
+        assert_eq!(set_channels(&mut s, "na", &[power(15)], &none).unwrap()[0].power, Some(10));
         assert_eq!(na(&s)["tx_power"], json!(10));
         s["devices"][0]["radio_table"][0]["apctl_power_max"] = json!(23);
+        setting_mut(&mut s, "radio_ai")["apctl_power_min"] = json!(13);
+        assert_eq!(set_channels(&mut s, "na", &[power(11)], &none).unwrap()[0].power, Some(13));
+        setting_mut(&mut s, "radio_ai")["apctl_power_min"] = json!(6);
         // A move with a power writes both.
-        set_channels(&mut s, "na", &[Move { power: Some(14), from: Some(44), ..Move::to(ap, 40) }], &HashSet::new()).unwrap();
+        set_channels(&mut s, "na", &[Move { power: Some(14), from: Some(44), ..Move::to(ap, 40) }], &none).unwrap();
         assert_eq!((&na(&s)["channel"], &na(&s)["tx_power"]), (&json!(40), &json!(14)));
+        // Power no longer suggested: a move goes on, its power left out.
+        setting_mut(&mut s, "radio_ai")["apctl_suggest_power"] = json!(false);
+        let w = set_channels(&mut s, "na", &[Move { power: Some(17), from: Some(40), ..Move::to(ap, 44) }], &none).unwrap();
+        assert_eq!((w[0].power, &na(&s)["channel"], &na(&s)["tx_power"]), (None, &json!(44), &json!(14)));
+        setting_mut(&mut s, "radio_ai")["apctl_suggest_power"] = json!(true);
+        // Held since the plan (being upgraded, say): a change of its power alone is left
+        // out, the rest written; a move of it refuses the lot.
+        let other: Mac = "02:00:00:00:00:02".parse().unwrap();
+        let mut b = s["devices"][0].clone();
+        b["mac"] = json!(other.to_string());
+        b["radio_table"][0]["channel"] = json!(36);
+        s["devices"].as_array_mut().unwrap().push(b);
+        let held = HashSet::from([ap]);
+        let w = set_channels(&mut s, "na", &[power(11), Move::to(other, 40)], &held).unwrap();
+        assert_eq!((w.len(), w[0].mac, &na(&s)["tx_power"], &s["devices"][1]["radio_table"][0]["channel"]), (1, other, &json!(14), &json!(40)));
+        assert!(set_channels(&mut s, "na", &[Move { power: Some(11), ..Move::to(ap, 36) }, Move::to(other, 44)], &held).unwrap_err().contains("keeps this AP's channel"));
+        assert_eq!(s["devices"][1]["radio_table"][0]["channel"], json!(40));
     }
 
     #[test]
