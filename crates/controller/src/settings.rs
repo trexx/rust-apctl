@@ -1793,10 +1793,27 @@ pub fn apply_device(state: &mut Value, e: &DeviceEdit) -> Result<String, String>
         radio_edit(e, rp, &before, &mut d, iot_lock)?;
     }
 
+    let c = country(state);
+    // Channel AI's width turned off puts the width chosen back (`radio_edit`), on which the
+    // fixed channel a plan set at a narrower width may not be legal (its block at that width
+    // not, so none of it): auto, as the next plan places it. A channel given anew in the
+    // same edit is checked as any.
+    for rp in radio_edits {
+        let band = rp["radio"].as_str().unwrap_or("");
+        let was = inform_radio(&before, band);
+        if rp["apctl_width_auto"].as_bool() != Some(false) || was.is_none_or(|r| r["apctl_width_auto"].as_bool() != Some(true)) || !(rp["channel"].is_null() || num(&rp["channel"]) == was.and_then(|r| num(&r["channel"]))) {
+            continue;
+        }
+        let Some(r) = inform_radio(&d, band) else { continue };
+        let width = radio_width(state, r);
+        if illegal_fixed_channel(c, r, width, o).is_some() {
+            inform_radio_mut(&mut d, band).expect("found above")["channel"] = json!("auto");
+        }
+    }
+
     // A fixed channel must be legal for its (possibly new) width, on the radios
     // edited, or on all of them when outdoor mode changed.
     let outdoor_changed = o != outdoor(state, &before);
-    let c = country(state);
     for r in d["radio_table"].as_array().into_iter().flatten() {
         let band = r["radio"].as_str().unwrap_or("");
         let edited = radio_edits.iter().any(|rp| rp["radio"].as_str() == Some(band));
@@ -2720,6 +2737,15 @@ mod tests {
         dev(&mut s, json!({ "radios": [{ "radio": "na", "apctl_width_auto": false }] })).unwrap();
         assert_eq!((r(&s).get("apctl_width_max"), &r(&s)["ht"]), (None, &json!(80)));
         assert_eq!(shown(&s).1, None);
+        // A fixed channel a plan set at the narrower width, not legal at the width put back:
+        // auto (one that is, kept); the edit is not refused.
+        for (ch, to) in [(48, json!(48)), (140, json!("auto"))] {
+            dev(&mut s, json!({ "radios": [{ "radio": "na", "apctl_width_auto": true }] })).unwrap();
+            s["devices"][0]["radio_table"][1]["ht"] = json!(20);
+            s["devices"][0]["radio_table"][1]["channel"] = json!(ch);
+            dev(&mut s, json!({ "radios": [{ "radio": "na", "apctl_width_auto": false, "channel": ch }] })).unwrap();
+            assert_eq!((&r(&s)["ht"], &r(&s)["channel"]), (&json!(80), &to), "{ch}");
+        }
     }
 
     #[test]
