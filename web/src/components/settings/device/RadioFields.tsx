@@ -57,13 +57,21 @@ export function radioForm(r: RadioSettings): RadioForm {
 const allowed = (r: RadioSettings, outdoor: boolean, ht: number) =>
   (outdoor ? r.channels_outdoor : r.channels)[String(ht)] ?? [];
 
-/** A fixed channel that isn't allowed (at this width, indoors or out) falls back to auto. */
+/**
+ * The width the radio runs at once saved: while Channel AI may change it, the
+ * narrower of the one a plan set (`ht_now`) and the one shown (the most it may
+ * set), as the server keeps it; else the one shown.
+ */
+const runsAt = (r: RadioSettings, f: RadioForm) =>
+  f.apctl_width_auto && r.ht_now != null ? Math.min(r.ht_now, f.ht) : f.ht;
+
+/** A fixed channel that isn't allowed (at the width it runs at, indoors or out) falls back to auto. */
 export const keepAllowed = (
   r: RadioSettings,
   f: RadioForm,
   outdoor: boolean,
 ): RadioForm =>
-  f.channel !== "auto" && !allowed(r, outdoor, f.ht).includes(f.channel)
+  f.channel !== "auto" && !allowed(r, outdoor, runsAt(r, f)).includes(f.channel)
     ? { ...f, channel: "auto" }
     : f;
 
@@ -102,7 +110,7 @@ export function RadioFields({
   const widths = Object.keys(r.channels)
     .map(Number)
     .filter((w) => w <= r.caps.max_width);
-  const legal = allowed(r, outdoor, form.ht);
+  const legal = allowed(r, outdoor, runsAt(r, form));
   const lo = r.caps.min_txpower;
   const hi = r.caps.max_txpower;
   // Custom power, and the most Channel AI may set, start at the power set, else
