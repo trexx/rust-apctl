@@ -183,7 +183,8 @@ export function ChannelAiPanel() {
         )}
       </div>
       <p className="muted small">
-        Nightly channel moves, plus width and power on radios you allow.{" "}
+        {active === false &&
+          "Your current controller runs this until the cutover. "}
         <a
           href="https://github.com/trexx/rust-apctl/blob/main/docs/channel-ai-explained.md"
           target="_blank"
@@ -191,9 +192,6 @@ export function ChannelAiPanel() {
         >
           How it decides
         </a>
-        .
-        {active === false &&
-          " In shadow mode your current controller does this; apctl takes over after the cutover."}
       </p>
       <div className="settings-form">
         <Row label="Nightly">
