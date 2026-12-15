@@ -183,9 +183,7 @@ export function ChannelAiPanel() {
         )}
       </div>
       <p className="muted small">
-        Each night your APs scan and move to clearly better channels. It can
-        also narrow widths and lower power where your APs crowd each other, on
-        radios you let it change.{" "}
+        Nightly channel moves, plus width and power on radios you allow.{" "}
         <a
           href="https://github.com/trexx/rust-apctl/blob/main/docs/channel-ai-explained.md"
           target="_blank"
