@@ -245,7 +245,7 @@ export function ChannelAiPanel() {
         </Row>
         <Row
           label="5 GHz widths"
-          hint="applied to APs whose width is auto; suggested for the rest"
+          hint="applied to radios whose width Channel AI may change; suggested for the rest"
         >
           <Toggle
             value={s.suggest_width}

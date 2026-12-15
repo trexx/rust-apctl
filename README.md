@@ -17,7 +17,8 @@ so the APs need no changes.
   round trips
 - Events, browser alerts, a connection log with per-stage timings, and roaming analysis
 - AP syslog with full-text search
-- Neighbouring networks, channel planning and nightly auto-channel
+- Neighbouring networks, channel planning, and Channel AI: nightly channel moves that can
+  also narrow 5 GHz widths and turn power down where your own APs crowd each other
 - SSID, AP and site settings editors with per-AP previews, plus schedules, speed limits
   and SNMP
 - Adoption, firmware upgrades, device and client actions, a browser terminal on the APs

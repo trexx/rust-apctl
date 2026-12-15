@@ -320,7 +320,7 @@ function ChannelPlan({
                         {p.width_hint !== null && (
                           <div
                             className="muted small"
-                            title="Set its width to auto in its radio settings for Channel AI to change it"
+                            title="Tick “Channel AI may change the width” in its radio settings for Channel AI to change it"
                           >
                             {p.width_hint} MHz would be better
                           </div>

@@ -320,7 +320,7 @@ pub fn set_channels(state: &mut Value, band: &str, changes: &[Move], held: &Hash
         }
         if new_width {
             if r["apctl_width_auto"].as_bool() != Some(true) {
-                return Err(format!("{mac}: its width is not auto, so Channel AI keeps it at {own} MHz"));
+                return Err(format!("{mac}: Channel AI may not change its width, so it keeps it at {own} MHz"));
             }
             if !crate::settings::band_widths(band).contains(&width) || width > crate::settings::RadioCaps::of(r, &Value::Null).max_width {
                 return Err(format!("{mac}: {width} MHz is not available on this radio"));
@@ -919,7 +919,7 @@ mod tests {
         let ap: Mac = "02:00:00:00:00:01".parse().unwrap();
         let na = |s: &Value| (s["devices"][0]["radio_table"][0]["channel"].clone(), s["devices"][0]["radio_table"][0]["ht"].clone());
         let before = na(&s);
-        assert!(set_channels(&mut s, "na", &[Move { width: Some(40), ..Move::to(ap, 44) }], &HashSet::new()).unwrap_err().contains("not auto"));
+        assert!(set_channels(&mut s, "na", &[Move { width: Some(40), ..Move::to(ap, 44) }], &HashSet::new()).unwrap_err().contains("may not change its width"));
         assert_eq!(na(&s), before, "nothing written");
         s["devices"][0]["radio_table"][0]["apctl_width_auto"] = json!(true);
         // Only a width the setting suggests (or the one chosen for it).
