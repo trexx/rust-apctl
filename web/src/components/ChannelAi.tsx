@@ -183,24 +183,25 @@ export function ChannelAiPanel() {
         )}
       </div>
       <p className="muted small">
-        Each night every AP scans its bands, then APs move to clearly better
-        channels among the ones allowed below, when the plan as a whole is
-        better by more than 10%. An AP keeps its width unless widths are
-        suggested below and Channel AI may change its width (in its radio
-        settings): then never wider than the width set there. With widths not
-        suggested, one it narrowed goes back to that width when it can.
-        With power suggested, a radio whose power mode is Channel AI (in its
-        radio settings) is turned down, 3 dB a night at most and not under the
-        least below, while it and another of your APs on its channel, both busy
-        5% of the time or more, hear each other at −82 dBm or louder: at most
-        6 dB under the most set for it, and no further under it than its
-        weakest regular client is over 9 dB above the radio's minimum signal
-        (−80 dBm when unset), as every dB lowered is one less its clients hear.
-        It is turned back up, towards that most, while no such AP would then
-        hear it within 3 dB of that. An AP on a channel no longer
-        allowed moves regardless. APs on a wireless uplink, excluded APs, APs
-        being upgraded and, on 2.4 GHz, APs broadcasting an SSID locked to
-        channel 6 keep their channel, even one no longer allowed.
+        Each night every AP scans its bands, and APs move to clearly better
+        channels among those allowed below when the plan as a whole is better
+        by more than 10%. With widths suggested, it may narrow a 5 GHz radio
+        and widen it again, never past the width set for it. With power
+        suggested, it turns down radios where two of your busy APs hear each
+        other, a little at a time and within limits that keep their clients
+        connected. Both apply only to radios you let it change in their radio
+        settings; for the rest, the plan suggests. APs on a wireless uplink,
+        excluded APs, APs being upgraded and, on 2.4 GHz, APs with an SSID
+        locked to channel 6 keep their channel; any other AP on a channel no
+        longer allowed moves.{" "}
+        <a
+          href="https://github.com/trexx/rust-apctl/blob/main/docs/channel-ai-explained.md"
+          target="_blank"
+          rel="noreferrer"
+        >
+          How it decides
+        </a>
+        .
         {active === false &&
           " In shadow mode your current controller does this; apctl takes over after the cutover."}
       </p>
