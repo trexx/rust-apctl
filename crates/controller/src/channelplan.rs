@@ -778,10 +778,10 @@ fn power_for(p: &Power, loudest: Option<(f64, &str)>, near: Option<f64>) -> Opti
     }
     let sent = now.min(p.reported);
     if let Some((heard, by)) = loudest.filter(|(h, _)| *h >= CONTEND) {
-        // How far under the most chosen it sends already: from what it sends at that most
-        // (an AP sending less than set caps it there).
-        let top = if p.reported < now { ceiling.min(p.reported) } else { ceiling };
-        let below = top - sent;
+        // How far under the most chosen it sends already, counted from that most each night
+        // alike: an AP that sends less than set (a cap, which a lower power set hides
+        // again) is lowered that much less, erring on its clients' side.
+        let below = ceiling - sent;
         let margin = p.edge.map_or(i64::MAX, |e| whole(e - (p.floor + KEEP_ABOVE)));
         let needed = whole(heard - CONTEND) + 1;
         let d = POWER_STEP.min(needed).min(sent - p.low).min(MOST_BELOW - below).min(margin - below);
@@ -1370,8 +1370,11 @@ mod tests {
         assert_eq!(new(pw(20, Some(-70.0)), -70.0), Some(19));
         assert_eq!(new(Power { ceiling: 20, ..pw(19, Some(-70.0)) }, -70.0), None, "its dB taken");
         assert_eq!(new(pw(20, Some(-71.0)), -70.0), None);
-        // Sending less than set (capped at 20 under a most of 26): counted from what it sends.
-        assert_eq!(new(Power { reported: 20, ..upto(26, 26) }, -70.0), Some(17));
+        // Sending less than set (capped at 20 under a most of 23): counted from the most, the
+        // same each night, so 3 dB in all: 17, then no further once set and sent agree.
+        assert_eq!(new(Power { reported: 20, ..upto(23, 23) }, -70.0), Some(17));
+        assert_eq!(new(upto(17, 23), -70.0), None);
+        assert_eq!(new(Power { reported: 17, ..upto(23, 23) }, -70.0), None, "sending 6 dB under the most already");
         // A minimum signal set on the radio is the floor.
         assert_eq!(new(Power { floor: -70.0, ..pw(20, Some(-65.0)) }, -70.0), None);
     }
