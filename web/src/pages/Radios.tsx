@@ -28,6 +28,8 @@ import type { Radio } from "../components/insights/shared";
 import { ThreatList } from "../components/ThreatList";
 import { RoamingView } from "../components/RoamingView";
 import {
+  DFS_INFO,
+  InfoLink,
   Meter,
   QueryState,
   Segmented,
@@ -235,11 +237,14 @@ function ChannelPlan({
         <b>Channel plan, {bandName(band)}</b>
         <span className="spacer" />
         {band === "na" && (
-          <Toggle
-            value={dfs}
-            onChange={setDfs}
-            label="Consider DFS channels"
-          />
+          <span className="with-info">
+            <Toggle
+              value={dfs}
+              onChange={setDfs}
+              label="Consider DFS channels"
+            />
+            <InfoLink href={DFS_INFO} label="What DFS channels are" />
+          </span>
         )}
       </div>
       <p className="muted small">

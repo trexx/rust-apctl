@@ -13,6 +13,8 @@ import {
 import type { ChannelPlanResult } from "../api";
 import { band as bandName, clock, hhmm, useNow } from "../format";
 import {
+  DFS_INFO,
+  InfoLink,
   Outcome,
   QueryNote,
   SHADOW_NOTE,
@@ -223,12 +225,15 @@ export function ChannelAiPanel() {
           <span className="small">
             5 GHz: {d.allowed.na?.join(", ") ?? "any"}
           </span>
-          <Toggle
-            value={s.dfs}
-            disabled={!can}
-            onChange={(dfs) => save({ dfs })}
-            label="DFS channels (radar can force an AP off them)"
-          />
+          <span className="with-info">
+            <Toggle
+              value={s.dfs}
+              disabled={!can}
+              onChange={(dfs) => save({ dfs })}
+              label="DFS channels"
+            />
+            <InfoLink href={DFS_INFO} label="What DFS channels are" />
+          </span>
         </Row>
         <Row
           label="5 GHz widths"

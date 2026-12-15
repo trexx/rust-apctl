@@ -7,7 +7,7 @@ import {
 } from "../../../api";
 import { band } from "../../../format";
 import { lazyNamed } from "../../../lazy";
-import { Loading, QueryNote } from "../../common";
+import { Loading, QueryNote, SHADOW_NOTE } from "../../common";
 import { ListPanel } from "../ListPanel";
 import { BAND_RADIO } from "./form";
 
@@ -35,8 +35,7 @@ export function WlanSettingsPanel() {
           ? "no settings imported: import them on the Settings page to add SSIDs"
           : active
             ? "changes are reviewed, then sent to the APs"
-            : active === false &&
-              "shadow mode: you can try changes and see what they would send"
+            : active === false && SHADOW_NOTE
       }
       add={imported ? "Add SSID" : undefined}
       kind="wlan"

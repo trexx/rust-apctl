@@ -18,7 +18,7 @@ import type {
   FirmwareSkip,
 } from "../api";
 import { ago, bytes, clock, useNow } from "../format";
-import { Outcome, QueryNote, THead, useRunner } from "./common";
+import { Outcome, QueryNote, SHADOW_NOTE, THead, useRunner } from "./common";
 import { TextInput } from "./settings/form";
 
 const STATUS: Record<FirmwareInfo["aps"][number]["status"], [string, string]> =
@@ -121,11 +121,7 @@ export function FirmwarePanel() {
           <div className="small error">The last check failed: {d.error}</div>
         )}
         {active === false && (
-          <p className="small muted">
-            apctl is in shadow mode, so it never talks to the APs: it shows what
-            is available, and follows updates your current controller performs.
-            Updating from apctl works after the cutover.
-          </p>
+          <p className="small muted">{SHADOW_NOTE}</p>
         )}
         <Outcome msg={msg} />
         <div className="table-wrap">

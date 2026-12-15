@@ -4,7 +4,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { changeSettings, keys, useActive } from "../../api";
 import type { SettingsPreview, SettingsTarget } from "../../api";
 import { ChangeGroups, summarise } from "../ConfigDiff";
-import { Loading } from "../common";
+import { Loading, SHADOW_NOTE } from "../common";
 import type { Fields } from "./form";
 
 /**
@@ -95,10 +95,7 @@ export function Review({
           Save and send to the APs
         </button>
         {active === false && (
-          <span className="muted small">
-            Saving works after the cutover: in shadow mode the settings belong
-            to your current controller.
-          </span>
+          <span className="muted small">{SHADOW_NOTE}</span>
         )}
       </div>
     </div>

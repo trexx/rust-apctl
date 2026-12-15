@@ -17,7 +17,7 @@ import {
   useUserGroups,
 } from "../api";
 import type { Mac, Names } from "../api";
-import { Outcome, errorText, useRunner } from "./common";
+import { Outcome, SHADOW_NOTE, errorText, useRunner } from "./common";
 import { lazyNamed } from "../lazy";
 import { Select } from "./settings/form";
 import {
@@ -34,10 +34,7 @@ function useCanAct(): { can: boolean; why: string | null } {
   const canEdit = useCanEdit();
   if (!canEdit) return { can: false, why: null };
   if (active === false)
-    return {
-      can: false,
-      why: "Actions work after the cutover: in shadow mode apctl never talks to the APs.",
-    };
+    return { can: false, why: SHADOW_NOTE };
   return { can: active === true, why: null };
 }
 

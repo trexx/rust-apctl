@@ -85,6 +85,21 @@ a {
 a:hover {
   text-decoration: underline;
 }
+/* An "i" icon linking to an explanation (InfoLink). */
+.info-link {
+  display: inline-flex;
+  vertical-align: middle;
+  margin-left: 4px;
+  color: var(--text-muted);
+}
+.info-link:hover {
+  color: var(--accent);
+}
+/* A control with its InfoLink beside it. */
+.with-info {
+  display: inline-flex;
+  align-items: center;
+}
 
 h1 {
   font-size: 20px;
