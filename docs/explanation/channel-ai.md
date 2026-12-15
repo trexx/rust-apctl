@@ -1,9 +1,9 @@
-# About Channel AI's widths and power
+# About Channel AI
 
 Channel AI started as nightly auto-channel: each AP scans, and APs move to channels where
 they hear less. Widths and power are the same problem seen from two other sides. This
 page explains how a plan weighs them and why it holds back where it does. To turn them on,
-see [How to let Channel AI change widths and power](channel-ai.md).
+see [How to let Channel AI change widths and power](../how-to/channel-ai.md).
 
 ## A plan is judged as a whole
 

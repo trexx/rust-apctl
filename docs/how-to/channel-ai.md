@@ -6,7 +6,7 @@ until you turn them on twice: for the site, and then radio by radio. This guide 
 them on, checking the plan first.
 
 Why it changes what it does, and its limits, are in
-[About Channel AI's widths and power](channel-ai-explained.md).
+[About Channel AI](../explanation/channel-ai.md).
 
 ## See what it would change
 

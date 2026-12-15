@@ -18,8 +18,8 @@ site, so you need no APs and nothing you do there reaches a real network.
 
 Directions for getting apctl running and keeping it running: installing it with Docker or
 on Kubernetes, moving a site over from the UniFi Network Application or starting a new
-one, checking apctl against your site before you switch, and backups, logins and
-recovery.
+one, checking apctl against your site before you switch, letting Channel AI tune widths and
+power, and backups, logins and recovery.
 
 ## [Reference](reference/README.md)
 
@@ -30,8 +30,8 @@ images, and what apctl supports.
 ## [Explanation](explanation/README.md)
 
 Background to read away from the keyboard: how apctl takes the place of the other
-controller, why shadow mode exists, why apctl ends itself to be restarted, and where its
-secrets live.
+controller, why shadow mode exists, how Channel AI decides, why apctl ends itself to be
+restarted, and where its secrets live.
 
 ## [Development](development/README.md)
 

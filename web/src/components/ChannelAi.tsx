@@ -186,7 +186,7 @@ export function ChannelAiPanel() {
         where allowed.{" "}
         {active === false && `${SHADOW_NOTE} `}
         <a
-          href="https://github.com/trexx/rust-apctl/blob/main/docs/channel-ai-explained.md"
+          href="https://github.com/trexx/rust-apctl/wiki/About-Channel-AI"
           target="_blank"
           rel="noreferrer"
         >
