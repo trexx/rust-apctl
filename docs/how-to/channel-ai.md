@@ -11,8 +11,8 @@ Why it changes what it does, and its limits, are in
 ## See what it would change
 
 1. On **Radios**, open the **Channels** tab.
-2. In **Channel AI**, turn on **Suggest widths** and tick the widths it may use, then turn
-   on **Suggest power** and set the **Least power** it may go to.
+2. In **Channel AI**, tick **Enabled** in the **5 GHz widths** row and the widths it may
+   use, then **Enabled** in the **Transmit power** row and the least power it may go to.
 3. Press **Scan now** on a band's channel plan, and wait for the scans to finish (up to two
    minutes a band).
 

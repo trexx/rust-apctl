@@ -243,19 +243,23 @@ export function ChannelAiPanel() {
             value={s.suggest_width}
             disabled={!can}
             onChange={(suggest_width) => save({ suggest_width })}
-            label="Suggest widths"
+            label="Enabled"
           />
-          {s.suggest_width &&
-            WIDTHS.map((w) => (
-              <Toggle
-                key={w}
-                value={s.widths.includes(w)}
-                // At least one stays.
-                disabled={!can || (s.widths.length === 1 && s.widths[0] === w)}
-                onChange={(on) => save({ widths: toggled(s.widths, w, on) })}
-                label={`${w} MHz`}
-              />
-            ))}
+          {/* Shown while off too, as the rest of the row it turns on. */}
+          {WIDTHS.map((w) => (
+            <Toggle
+              key={w}
+              value={s.widths.includes(w)}
+              // At least one stays.
+              disabled={
+                !can ||
+                !s.suggest_width ||
+                (s.widths.length === 1 && s.widths[0] === w)
+              }
+              onChange={(on) => save({ widths: toggled(s.widths, w, on) })}
+              label={`${w} MHz`}
+            />
+          ))}
         </Row>
         <Row
           label="Transmit power"
@@ -265,20 +269,18 @@ export function ChannelAiPanel() {
             value={s.suggest_power}
             disabled={!can}
             onChange={(suggest_power) => save({ suggest_power })}
-            label="Suggest power"
+            label="Enabled"
           />
-          {s.suggest_power && (
-            <Select
-              aria-label="Least power"
-              value={s.power_min}
-              disabled={!can}
-              onChange={(power_min) => save({ power_min })}
-              stray={(p) => `not under ${p} dBm`}
-              options={LEAST_POWER.map(
-                (p) => [p, `not under ${p} dBm`] as const,
-              )}
-            />
-          )}
+          <Select
+            aria-label="Least power"
+            value={s.power_min}
+            disabled={!can || !s.suggest_power}
+            onChange={(power_min) => save({ power_min })}
+            stray={(p) => `not under ${p} dBm`}
+            options={LEAST_POWER.map(
+              (p) => [p, `not under ${p} dBm`] as const,
+            )}
+          />
         </Row>
         <Row label="Excluded APs">
           {/* Once the APs are known: until then, every excluded AP would show as unknown. */}
