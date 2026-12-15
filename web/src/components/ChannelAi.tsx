@@ -183,6 +183,8 @@ export function ChannelAiPanel() {
         )}
       </div>
       <p className="muted small">
+        Moves APs to clearer channels each night, and tunes width and power
+        where allowed.{" "}
         {active === false &&
           "Your current controller runs this until the cutover. "}
         <a
