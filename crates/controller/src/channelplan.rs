@@ -155,6 +155,14 @@ fn candidates(radio: &str, width: i64, dfs: bool, available: Option<&[i64]>, leg
 }
 
 /// The 20 MHz channels a 5 GHz block is made of, lowest first.
+/// The 20 MHz channels of the block of `width` (MHz) on `radio` holding `primary`.
+pub(crate) fn block_channels(radio: &str, primary: i64, width: i64) -> Vec<i64> {
+    if radio == "ng" {
+        return vec![primary];
+    }
+    parts(&block(radio, primary, width)).collect()
+}
+
 fn parts(b: &Block) -> impl Iterator<Item = i64> {
     let first = ((b.lo + 10.0 - 5000.0) / 5.0).round() as i64;
     (0..(b.width / 20).max(1)).map(move |i| first + 4 * i)
@@ -645,7 +653,11 @@ fn plan_inputs(live: &Live, radio: &str, used: &[crate::threats::UsedBss], since
             // narrow it to the one it reports (narrowed for radar, say) for want of another.
             // And, for one whose width Channel AI may change, the width chosen for it, which a
             // plan's narrowing does not overwrite: it may go back to it.
-            let chosen = doc.and_then(|doc| crate::settings::inform_radio(doc, radio)).filter(|r| r["apctl_width_auto"].as_bool() == Some(true)).and_then(|r| crate::settings::num(&r["apctl_width_max"]));
+            let auto = doc.and_then(|doc| crate::settings::inform_radio(doc, radio)).filter(|r| r["apctl_width_auto"].as_bool() == Some(true));
+            let chosen = auto.and_then(|r| crate::settings::num(&r["apctl_width_max"]));
+            // Never wider than the width chosen (else the one set) for one Channel AI changes.
+            let most = if auto.is_some() { chosen.or(at).unwrap_or(widest) } else { widest };
+            let widest = widest.min(most);
             let mut alt: Vec<i64> = widths.into_iter().flatten().copied().chain(at.into_iter().chain(chosen).filter(|_| widths.is_some())).collect();
             alt.sort_unstable();
             alt.dedup();
@@ -1582,6 +1594,12 @@ mod tests {
             { "radio": "na", "has_ht160": true, "ht": 40, "apctl_width_auto": true, "apctl_width_max": 160 }] }], "setting": [] })));
         let (aps, _, _) = plan_inputs(&live, "na", &[], 0, Some(&[20, 40, 80]), None);
         assert_eq!((aps[0].set_width, aps[0].alt.iter().map(|(w, _, _)| *w).collect::<Vec<_>>()), (Some(40), vec![20, 40, 160]));
+        // Never wider than the width chosen: 40 chosen, so 80 and 160 are not weighed, though
+        // ticked or within the radio.
+        live.state = Some(std::sync::Arc::new(serde_json::json!({ "devices": [{ "mac": mac.to_string(), "radio_table": [
+            { "radio": "na", "has_ht160": true, "ht": 40, "apctl_width_auto": true, "apctl_width_max": 40 }] }], "setting": [] })));
+        let (aps, _, _) = plan_inputs(&live, "na", &[], 0, Some(&[20, 40, 80, 160]), None);
+        assert_eq!(aps[0].alt.iter().map(|(w, _, _)| *w).collect::<Vec<_>>(), [20, 40]);
         // Its uplink, by the BSSID it is connected to: another AP of ours.
         let up: Mac = "02:00:00:00:00:02".parse().unwrap();
         let p2 = serde_json::json!({ "mac": up.to_string(), "hostname": "AP2", "radio_table": [{ "name": "wifi1", "radio": "na" }],

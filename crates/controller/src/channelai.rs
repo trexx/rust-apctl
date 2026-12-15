@@ -290,6 +290,7 @@ pub fn set_channels(state: &mut Value, band: &str, changes: &[Move], held: &Hash
     let c = country(state);
     let locked = if band == "ng" { channel_locked_macs(state) } else { vec![] };
     let allowed_here = allowed(Some(state), band, true);
+    let cfg = settings(Some(state));
     for &Move { mac, channel: ch, from, width: to_width, power } in changes {
         // Held too, but told apart.
         if locked.contains(&mac) {
@@ -313,6 +314,21 @@ pub fn set_channels(state: &mut Value, band: &str, changes: &[Move], held: &Hash
             }
             if !crate::settings::band_widths(band).contains(&width) || width > crate::settings::RadioCaps::of(r, &Value::Null).max_width {
                 return Err(format!("{mac}: {width} MHz is not available on this radio"));
+            }
+            // As a plan gives it (one sent as it is, or from a page loaded before, may not):
+            // a width the setting suggests, or the one chosen for it, never wider than that.
+            let chosen = crate::settings::num(&r["apctl_width_max"]);
+            if let Some(most) = chosen.filter(|most| width > *most) {
+                return Err(format!("{mac}: {width} MHz is wider than the {most} MHz chosen for it"));
+            }
+            if chosen != Some(width) && !(cfg.suggest_width && cfg.widths.contains(&width)) {
+                return Err(format!("{mac}: {width} MHz is not a width Channel AI may give it"));
+            }
+            // Every channel of the block, not just its first, among those Channel AI may use.
+            if let Some(a) = &allowed_here
+                && let Some(out) = crate::channelplan::block_channels(band, ch, width).into_iter().find(|c| !a.contains(c))
+            {
+                return Err(format!("{mac}: channel {out} of its {width} MHz block is not one Channel AI may use"));
             }
         }
         if new_channel && !fixed_channel_ok(c, band, width, outdoor, ch) {
@@ -872,12 +888,24 @@ mod tests {
         assert!(set_channels(&mut s, "na", &[Move { width: Some(40), ..Move::to(ap, 44) }], &HashSet::new()).unwrap_err().contains("not auto"));
         assert_eq!(na(&s), before, "nothing written");
         s["devices"][0]["radio_table"][0]["apctl_width_auto"] = json!(true);
+        // Only a width the setting suggests (or the one chosen for it).
+        assert!(set_channels(&mut s, "na", &[Move { width: Some(40), ..Move::to(ap, 44) }], &HashSet::new()).unwrap_err().contains("may give it"));
+        setting_mut(&mut s, "radio_ai")["apctl_suggest_width"] = json!(true);
         set_channels(&mut s, "na", &[Move { width: Some(40), ..Move::to(ap, 44) }], &HashSet::new()).unwrap();
         assert_eq!(na(&s), (json!(44), json!(40)));
         // Judged at the new width: 140 is legal at 20 MHz, and the radio can do no 160.
         set_channels(&mut s, "na", &[Move { width: Some(20), ..Move::to(ap, 140) }], &HashSet::new()).unwrap();
         assert_eq!(na(&s), (json!(140), json!(20)));
         assert!(set_channels(&mut s, "na", &[Move { width: Some(160), ..Move::to(ap, 36) }], &HashSet::new()).unwrap_err().contains("not available"));
+        // Never wider than the width chosen for it; that one even with widths not suggested.
+        s["devices"][0]["radio_table"][0]["apctl_width_max"] = json!(40);
+        assert!(set_channels(&mut s, "na", &[Move { width: Some(80), ..Move::to(ap, 36) }], &HashSet::new()).unwrap_err().contains("wider than the 40"));
+        setting_mut(&mut s, "radio_ai")["apctl_suggest_width"] = json!(false);
+        set_channels(&mut s, "na", &[Move { width: Some(40), ..Move::to(ap, 36) }], &HashSet::new()).unwrap();
+        // Every channel of the block among those allowed: 36-48 at 80 MHz, with 48 not.
+        s["devices"][0]["radio_table"][0]["apctl_width_max"] = json!(80);
+        setting_mut(&mut s, "radio_ai")["channels_na"] = json!(["36", "40", "44"]);
+        assert!(set_channels(&mut s, "na", &[Move { width: Some(80), ..Move::to(ap, 36) }], &HashSet::new()).unwrap_err().contains("channel 48"));
     }
 
     #[test]

@@ -151,7 +151,11 @@ export function RadioFields({
         {r.radio === "na" && (
           <Toggle
             {...bind("apctl_width_auto")}
-            label="Channel AI may change the width"
+            label={`Channel AI may change the width, up to the one set${
+              form.apctl_width_auto && r.ht_now != null && r.ht_now !== r.ht
+                ? ` (now ${r.ht_now} MHz)`
+                : ""
+            }`}
           />
         )}
       </Row>

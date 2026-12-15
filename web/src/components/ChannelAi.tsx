@@ -186,7 +186,8 @@ export function ChannelAiPanel() {
         Each night every AP scans its bands, then APs move to clearly better
         channels among the ones allowed below, when the plan as a whole is
         better by more than 10%. An AP keeps its width unless widths are
-        suggested below and its width is set to auto in its radio settings.
+        suggested below and Channel AI may change its width (in its radio
+        settings): then never wider than the width set there.
         With power suggested, a radio whose power mode is Channel AI (in its
         radio settings) is turned down, 3 dB a night at most and not under the
         least below, while it and another of your APs on its channel, both busy

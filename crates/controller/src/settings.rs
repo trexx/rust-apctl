@@ -576,6 +576,13 @@ fn radio_view(state: &Value, r: &Value, reported: &Value) -> Value {
     // The width set (`ht`, else Channel AI's or the band's default), and the one the radio runs at.
     v["ht"] = json!(apcfg::configured_width(state, site_id(state).unwrap_or_default(), r));
     v["width"] = json!(radio_width(state, r));
+    // A width Channel AI may change shows the width chosen, with the one set now apart.
+    if r["apctl_width_auto"].as_bool() == Some(true)
+        && let Some(most) = num(&r["apctl_width_max"])
+    {
+        v["ht_now"] = v["ht"].clone();
+        v["ht"] = json!(most);
+    }
     v["caps"] = json!(RadioCaps::of(r, reported));
     // A power Channel AI sets shows as its own mode (stored as a custom power, see
     // `radio_edit`), with the most it may have as its power and the one it has now apart.
@@ -1884,25 +1891,38 @@ fn radio_edit(e: &DeviceEdit, rp: &Value, before: &Value, d: &mut Value, iot_loc
     let label = band_name(band);
     let r = inform_radio_mut(d, band).ok_or_else(|| format!("this AP has no {label} radio"))?;
     let caps = RadioCaps::of(r, &e.reported);
-    if let Some(ht) = int_field(rp, "ht", 20, 320)? {
-        if !band_widths(band).contains(&ht) || ht > caps.max_width {
+    let available = |w: i64| band_widths(band).contains(&w) && w <= caps.max_width;
+    let was_auto = r["apctl_width_auto"].as_bool() == Some(true);
+    let (ht_before, most_before) = (num(&r["ht"]), num(&r["apctl_width_max"]));
+    let given_ht = int_field(rp, "ht", 20, 320)?;
+    if let Some(ht) = given_ht {
+        if !available(ht) {
             return Err(format!("{label}: {ht} MHz is not available on this radio"));
         }
         r["ht"] = json!(ht);
     }
     // apctl's own: Channel AI may change this radio's width (see `channelai::set_channels`),
-    // and the width chosen for it (`apctl_width_max`), which a plan always weighs: the one
-    // set when that is turned on or the width is set by hand (a plan's narrowing writes
-    // `ht`, not this). The render reads neither, so the AP's config is as before.
+    // up to the width chosen for it (`apctl_width_max`; the editor shows it as the width):
+    // the one set when that is turned on, or one given while it is (a plan's narrowing
+    // writes `ht`, not this, and is kept while no wider than it). Turned off, the radio
+    // goes back to the width chosen. The render reads neither, so the AP's config is as before.
     copy_fields(rp, r, &[("apctl_width_auto", Bool)])?;
     if r["apctl_width_auto"].as_bool() == Some(true) {
-        if (!rp["ht"].is_null() || rp["apctl_width_auto"].as_bool() == Some(true))
-            && let Some(ht) = num(&r["ht"])
-        {
-            r["apctl_width_max"] = json!(ht);
+        if let Some(most) = given_ht.or(if was_auto { most_before } else { None }).or(ht_before) {
+            r["apctl_width_max"] = json!(most);
+            let now = ht_before.filter(|w| was_auto && *w <= most).unwrap_or(most);
+            r["ht"] = json!(now);
         }
-    } else if let Some(r) = r.as_object_mut() {
-        r.remove("apctl_width_max");
+    } else {
+        if was_auto
+            && given_ht.is_none()
+            && let Some(most) = most_before.filter(|w| available(*w))
+        {
+            r["ht"] = json!(most);
+        }
+        if let Some(r) = r.as_object_mut() {
+            r.remove("apctl_width_max");
+        }
     }
     match &rp["channel"] {
         Value::Null => {}
@@ -2681,17 +2701,25 @@ mod tests {
         assert_eq!((&r["radio"], &r["apctl_width_auto"]), (&json!("na"), &json!(true)));
         assert_eq!(radio_view(&s, r, &Value::Null)["apctl_width_auto"], json!(true));
         assert!(dev(&mut s, json!({ "radios": [{ "radio": "na", "apctl_width_auto": "yes" }] })).is_err());
-        // The width chosen is kept apart (a plan's narrowing writes `ht`, not it): set when
-        // turned on, or when the width is set by hand; gone when turned off.
-        let most = |s: &Value| s["devices"][0]["radio_table"][1].get("apctl_width_max").cloned();
-        assert_eq!(most(&s), Some(json!(80)));
+        // The width chosen is kept apart (a plan's narrowing writes `ht`, not it), and the
+        // editor shows it, with the width set now beside it: set when turned on, or when a
+        // width is given while it is; a plan's narrower one is kept while no wider.
+        let r = |s: &Value| s["devices"][0]["radio_table"][1].clone();
+        let shown = |s: &Value| { let v = radio_view(s, &r(s), &Value::Null); (v["ht"].clone(), v.get("ht_now").cloned(), r(s)["ht"].clone()) };
+        assert_eq!(r(&s)["apctl_width_max"], json!(80));
         s["devices"][0]["radio_table"][1]["ht"] = json!(40);
         dev(&mut s, json!({ "radios": [{ "radio": "na", "min_rssi_enabled": true }] })).unwrap();
-        assert_eq!(most(&s), Some(json!(80)), "a plan's 40 is not the width chosen");
+        assert_eq!(shown(&s), (json!(80), Some(json!(40)), json!(40)), "a plan's 40 is not the width chosen");
+        dev(&mut s, json!({ "radios": [{ "radio": "na", "ht": 80 }] })).unwrap();
+        assert_eq!(shown(&s), (json!(80), Some(json!(40)), json!(40)), "the plan's 40 kept: no wider than 80");
         dev(&mut s, json!({ "radios": [{ "radio": "na", "ht": 20 }] })).unwrap();
-        assert_eq!(most(&s), Some(json!(20)));
+        assert_eq!(shown(&s), (json!(20), Some(json!(20)), json!(20)), "a width chosen under it brings it down");
+        // Turned off: back to the width chosen, which goes.
+        dev(&mut s, json!({ "radios": [{ "radio": "na", "ht": 80 }] })).unwrap();
+        s["devices"][0]["radio_table"][1]["ht"] = json!(40);
         dev(&mut s, json!({ "radios": [{ "radio": "na", "apctl_width_auto": false }] })).unwrap();
-        assert_eq!(most(&s), None);
+        assert_eq!((r(&s).get("apctl_width_max"), &r(&s)["ht"]), (None, &json!(80)));
+        assert_eq!(shown(&s).1, None);
     }
 
     #[test]

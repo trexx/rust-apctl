@@ -2040,6 +2040,8 @@ export interface RadioSettings {
   ht: number;
   /** The width (MHz) it runs at: `ht`, capped by its band and by `caps.max_width`, so never wider than either. The server judges a fixed channel at it. */
   width: number;
+  /** For a width Channel AI may change: the width set now, which a plan may have narrowed (`ht` is then the width chosen, the most it may set). */
+  ht_now?: number;
   /** As stored, but "channel_ai" for a radio whose power Channel AI sets (stored as a custom power). */
   tx_power_mode: string;
   /** dBm; for Channel AI's power mode, the most it may set (the power it has is `tx_power_now`). */
