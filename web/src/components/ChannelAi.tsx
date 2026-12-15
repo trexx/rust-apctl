@@ -15,6 +15,7 @@ import { band as bandName, clock, hhmm, useNow } from "../format";
 import {
   Outcome,
   QueryNote,
+  SHADOW_NOTE,
   QueryState,
   Toggle,
   eventText,
@@ -117,11 +118,7 @@ export function PlanActions({
       </div>
       <Outcome
         msg={msg}
-        why={
-          active === false
-            ? "Scanning and applying work after the cutover."
-            : null
-        }
+        why={active === false ? SHADOW_NOTE : null}
       />
     </div>
   );
@@ -185,8 +182,7 @@ export function ChannelAiPanel() {
       <p className="muted small">
         Moves APs to clearer channels each night, and tunes width and power
         where allowed.{" "}
-        {active === false &&
-          "Your current controller runs this until the cutover. "}
+        {active === false && `${SHADOW_NOTE} `}
         <a
           href="https://github.com/trexx/rust-apctl/blob/main/docs/channel-ai-explained.md"
           target="_blank"

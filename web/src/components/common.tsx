@@ -238,6 +238,9 @@ export function useRunner(refresh: QueryKey[] = [], delay = 0) {
   return { busy, msg, setMsg, run };
 }
 
+/** Said of a control in shadow mode, where apctl never talks to the APs. */
+export const SHADOW_NOTE = "No effect in shadow mode.";
+
 /** An action's outcome line, or `why` actions are unavailable. */
 export function Outcome({
   msg,
