@@ -14,6 +14,10 @@ when it is more than 10% better than the APs as they are. A small gain isn't wor
 disconnecting clients for, and a plan that moves APs back and forth each night would cost
 more than it saves.
 
+Some APs keep their channel whatever the plan: those on a wireless uplink, those you
+exclude, those being upgraded, and on 2.4 GHz those with an SSID locked to channel 6. Any
+other AP on a channel that is no longer allowed moves, however small the gain.
+
 ## Width: wider is faster only when the channel is clear
 
 A 5 GHz AP at 80 MHz moves more data than one at 20 MHz, but it spans four 20 MHz channels,

@@ -183,17 +183,9 @@ export function ChannelAiPanel() {
         )}
       </div>
       <p className="muted small">
-        Each night every AP scans its bands, and APs move to clearly better
-        channels among those allowed below when the plan as a whole is better
-        by more than 10%. With widths suggested, it may narrow a 5 GHz radio
-        and widen it again, never past the width set for it. With power
-        suggested, it turns down radios where two of your busy APs hear each
-        other, a little at a time and within limits that keep their clients
-        connected. Both apply only to radios you let it change in their radio
-        settings; for the rest, the plan suggests. APs on a wireless uplink,
-        excluded APs, APs being upgraded and, on 2.4 GHz, APs with an SSID
-        locked to channel 6 keep their channel; any other AP on a channel no
-        longer allowed moves.{" "}
+        Each night your APs scan and move to clearly better channels. It can
+        also narrow widths and lower power where your APs crowd each other, on
+        radios you let it change.{" "}
         <a
           href="https://github.com/trexx/rust-apctl/blob/main/docs/channel-ai-explained.md"
           target="_blank"
