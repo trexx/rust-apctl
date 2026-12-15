@@ -30,8 +30,8 @@ images, and what apctl supports.
 ## [Explanation](explanation/README.md)
 
 Background to read away from the keyboard: how apctl takes the place of the other
-controller, why shadow mode exists, how Channel AI decides, why apctl ends itself to be
-restarted, and where its secrets live.
+controller, why shadow mode exists, how Channel AI decides, what DFS channels ask of an
+AP, why apctl ends itself to be restarted, and where its secrets live.
 
 ## [Development](development/README.md)
 

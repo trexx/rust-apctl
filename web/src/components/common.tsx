@@ -263,8 +263,8 @@ export function InfoLink({ href, label }: { href: string; label: string }) {
   );
 }
 
-/** What DFS is (radar can force an AP off these channels). */
-export const DFS_INFO = "https://en.wikipedia.org/wiki/Dynamic_frequency_selection";
+/** What DFS channels are, and how apctl treats them (the wiki's About DFS channels). */
+export const DFS_INFO = "https://github.com/trexx/rust-apctl/wiki/About-DFS-channels";
 
 /** Said of a control in shadow mode, where apctl never talks to the APs. */
 export const SHADOW_NOTE = "No effect in shadow mode.";

@@ -34,7 +34,7 @@ it for range, or for clients that cope badly with wide channels, and Channel AI 
 tell. With **Suggest widths** off, a radio Channel AI narrowed earlier can still go back to
 the width you set, but it isn't narrowed further.
 
-Radar (DFS) can make an AP run narrower than it is set to. A plan doesn't move such an AP
+Radar can make an AP on a [DFS channel](dfs.md) run narrower than it is set to. A plan doesn't move such an AP
 to another channel at that narrower width unless that width is one you allowed. It may
 stay where it is, or move at a width it may have.
 
