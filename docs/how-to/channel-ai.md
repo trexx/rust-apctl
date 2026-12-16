@@ -13,8 +13,14 @@ Why it changes what it does, and its limits, are in
 1. On **Radios**, open the **Channels** tab.
 2. In **Channel AI**, tick **5 GHz widths** and the widths it may use, then tick
    **Transmit power** and choose the least power it may go to.
-3. Press **Scan now** on a band's channel plan, and wait for the scans to finish (up to two
+3. Press **Quick scan** on a band's channel plan, and wait for the scans to finish (up to two
    minutes a band).
+
+To see every width, not only the one Channel AI scans at, press **Full scan** in the
+**Channel scan** panel below the plans. Each AP measures both bands at every width,
+160 MHz included, in about a minute, and clients stay connected. While an AP's label says
+"scanning all widths…", it takes no settings you change (it takes them once the scan
+ends). If it says "full scan stuck: restart the AP", restart that AP from its page.
 
 Each AP's row in the plan now says where a different width or power would be better, for
 example "40 MHz would be better" or "14 dBm would be better", with the reason. Nothing

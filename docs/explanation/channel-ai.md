@@ -84,6 +84,25 @@ An AP on a wireless uplink keeps its channel and its power. The AP it links to i
 turned down, since a weaker link would cost every client behind it, though it may be
 turned back up. And no AP is turned down because an AP on a wireless uplink hears it.
 
+## What the scans measure
+
+An AP measures each channel at one width per scan. Channel AI's scans, and **Quick
+scan**, measure 2.4 GHz at 20 MHz and 5 GHz at 80 MHz, which is what a plan weighs. The
+AP keeps listing what it measured at other widths before, so the **Channel scan** panel
+shows those rows dimmed, with their own age.
+
+A **Full scan** measures every width on both bands at once, 160 MHz included (a plan
+ignores 160 MHz). On a U6-Mesh it takes about a minute and clients stay connected: the
+firmware scans on the radios' own networks, as a quick scan does. The official
+controller warns that its scan disconnects clients for five minutes and more; that is
+older firmware's, which ran the scan on networks of its own. apctl allows a full scan
+only on models where this was checked, and not on an AP on a wireless uplink.
+
+While an AP marks a full scan as running, it applies no settings sent to it. apctl keeps
+sending them, and the AP takes them once the scan ends. If an AP still marks a scan as
+running two minutes after its results came, or ten minutes after it began, apctl says the
+scan is stuck: a restart of the AP ends it. Channel AI leaves an AP alone while it scans.
+
 ## How this compares with the official controller
 
 The official controller's Radio AI can also set power, if you turn it on. It estimates

@@ -1,4 +1,4 @@
-import { keys, startScan, useActive, useCanEdit, useSpectrum } from "../../api";
+import { keys, startFullScan, startScan, useActive, useCanEdit, useSpectrum } from "../../api";
 import type { ChannelScan as ApScan, Neighbor, SpectrumView } from "../../api";
 import { ago, band as bandName, useNow } from "../../format";
 import { Outcome, QueryState, useRunner } from "../common";
@@ -78,19 +78,38 @@ function rowCells(cells: Cell[], width: number, columns: number[], band: string)
   return out;
 }
 
+/** A width row measured this long before the AP's latest scan reads as of that scan; an older one is dimmed with its own age. */
+const SAME_SCAN = 3600;
+
+/** What a full scan does to the AP's settings, and what ends a stuck one. */
+const fullScanHint =
+  "While it shows the scan running, the AP applies no settings sent to it (it takes them after). A restart of the AP ends a scan that is stuck.";
+
+/** A full scan not over: no other may start, and the AP applies no config meanwhile. */
+const fullScanBusy = (ap: ApScan) => ["asked", "scanning", "stuck"].includes(ap.full_scan?.state ?? "");
+
+/** What the AP's label says of its scans, with a tone for one that needs a look. */
+function scanStatus(ap: ApScan, now: number): { text: string; tone?: "warn" } {
+  const f = ap.full_scan;
+  if (f?.state === "stuck") return { text: "full scan stuck: restart the AP", tone: "warn" };
+  if (f?.state === "asked" || f?.state === "scanning") return { text: "scanning all widths…" };
+  if (ap.scanning) return { text: "scanning…" };
+  // Said until the AP's next scan, for an hour.
+  if (f?.state === "not_started" && f.ended !== null && now - f.ended < 3600 && (ap.scanned_at ?? 0) < f.ended)
+    return { text: "full scan didn't start", tone: "warn" };
+  return { text: ap.scanned_at === null ? "not scanned yet" : `scanned ${ago(ap.scanned_at, now)}` };
+}
+
 /** One AP's scan as rows of the grid: one per width it scanned at, each a run of cells spanning their channels. */
 function ScanRows({ ap, view, now }: { ap: ApScan; view: SpectrumView; now: number }) {
   const columns = view.channels.map((c) => c.channel);
   const widths = [...new Set(ap.cells.map((c) => c.width ?? 20))].sort((a, b) => a - b);
+  const status = scanStatus(ap, now);
   const label = (
     <th scope="row" className="scan-ap">
       {ap.name ?? ap.mac}
-      <div className="muted small">
-        {ap.scanning
-          ? "scanning…"
-          : ap.scanned_at === null
-            ? "not scanned yet"
-            : `scanned ${ago(ap.scanned_at, now)}`}
+      <div className={`small ${status.tone ? `tone-${status.tone}` : "muted"}`} title={ap.full_scan?.state === "stuck" ? fullScanHint : undefined}>
+        {status.text}
       </div>
     </th>
   );
@@ -125,11 +144,17 @@ function ScanRows({ ap, view, now }: { ap: ApScan; view: SpectrumView; now: numb
             </td>
           );
         });
+        // When this width was last measured: a scan measures one width (a quick scan) or all (a full scan), and the AP
+        // keeps listing the others as they were.
+        const at = Math.max(...ap.cells.filter((c) => (c.width ?? 20) === w).map((c) => c.ts));
+        const older = ap.scanned_at !== null && ap.scanned_at - at > SAME_SCAN;
         return (
-          <tr key={w}>
+          <tr key={w} className={older ? "scan-older" : undefined}>
             {i === 0 ? label : <th scope="row" />}
             {tds}
-            <td className="muted small nowrap">{w} MHz</td>
+            <td className="muted small nowrap" title={older ? `Measured ${ago(at, now)}, before the AP's latest scan` : undefined}>
+              {w} MHz{older && ` · ${ago(at, now)}`}
+            </td>
           </tr>
         );
       })}
@@ -137,23 +162,45 @@ function ScanRows({ ap, view, now }: { ap: ApScan; view: SpectrumView; now: numb
   );
 }
 
-function ScanButton({ band, view }: { band: string; view: SpectrumView }) {
+/** Quick scan: this band at one width. Full scan: both bands at every width, on every AP that can. */
+function ScanButtons({ band, view }: { band: string; view: SpectrumView }) {
   const canEdit = useCanEdit();
   const active = useActive();
   const { busy, msg, run } = useRunner([keys.channelAi(), keys.rfSpectrum()]);
   if (!canEdit) return null;
   const scanning = view.aps.some((a) => a.scanning);
+  const full = view.aps.some(fullScanBusy);
+  // Why no AP may run a full scan, when none may (each AP's reason, "offline" and so on).
+  const none = view.aps.length > 0 && view.aps.every((a) => a.full_scan_refusal !== null) && !full;
+  const why = none ? view.aps.map((a) => `${a.name ?? a.mac}: ${a.full_scan_refusal}`).join("\n") : null;
   return (
     <>
       <button
         className="btn small"
-        disabled={!active || busy || scanning}
-        title="Each AP briefly listens on the band's channels; clients stay connected"
+        disabled={!active || busy || scanning || full}
+        title={`Each AP measures this band's channels at ${band === "ng" ? 20 : 80} MHz, a few seconds a channel; clients stay connected`}
         onClick={() =>
           void run(async () => `${(await startScan(band)).scanning.length} APs scanning; the grid updates when they finish.`)
         }
       >
-        {scanning ? "Scanning…" : "Scan now"}
+        {scanning ? "Scanning…" : "Quick scan"}
+      </button>
+      <button
+        className="btn small"
+        disabled={!active || busy || scanning || full || none}
+        title={
+          why ??
+          `Each AP measures both bands' channels at every width, about a minute; clients stay connected. ${fullScanHint}`
+        }
+        onClick={() =>
+          void run(async () => {
+            const r = await startFullScan();
+            const left = r.refused.map((x) => `${x.name ?? x.mac} (${x.why})`);
+            return `${r.scanning.length} APs scanning all widths; the grid updates when they finish.${left.length ? ` Not scanning: ${left.join(", ")}.` : ""}`;
+          })
+        }
+      >
+        {full ? "Full scan running…" : "Full scan"}
       </button>
       <Outcome msg={msg} inline why={active === false ? "Scanning works in active mode." : null} />
     </>
@@ -171,7 +218,7 @@ export function ChannelScan({ band, neighbors }: { band: string; neighbors: Neig
         <b>Channel scan</b>
         <span className="muted small">how busy each channel was when each AP last scanned it</span>
         <span className="spacer" />
-        {q.data && <ScanButton band={band} view={q.data} />}
+        {q.data && <ScanButtons band={band} view={q.data} />}
       </div>
       <QueryState q={q}>
         {(view) => {
@@ -248,9 +295,11 @@ export function ChannelScan({ band, neighbors }: { band: string; neighbors: Neig
                 )}
               </div>
               <p className="muted small">
-                Each AP measures the channels when it scans (in the background now and then, or with Scan now) at the width it
-                scans at: on 5 GHz an AP may scan whole 40 or 80 MHz blocks. Interference is the level of other signals it heard
-                (dBm: lower is quieter). On its own channel the AP's own traffic counts as busy. Networks heard come from the
+                Each AP measures the channels when it scans (in the background now and then, with a quick scan or with Channel AI)
+                at the width it scans at: on 5 GHz whole 40 or 80 MHz blocks. A quick scan measures one width (20 MHz on 2.4 GHz,
+                80 on 5 GHz); a full scan measures every width on both bands, 160 MHz included, in about a minute. A width a later
+                scan did not measure keeps its older figures, dimmed with their age. Interference is the level of other signals it
+                heard (dBm: lower is quieter). On its own channel the AP's own traffic counts as busy. Networks heard come from the
                 APs' scans of neighbouring networks, counted on each channel they span, with the strongest signal (dBm).
               </p>
             </>

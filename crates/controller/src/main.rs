@@ -19,6 +19,7 @@ mod connections;
 mod dryrun;
 mod engine;
 mod firmware;
+mod fullscan;
 mod insights;
 mod logevents;
 mod model;

@@ -1464,8 +1464,12 @@ struct ScanRow {
     /// When its scan ran (the newest row's time), and its channels as it measured them.
     scanned_at: Option<Ts>,
     cells: Vec<ScanCell>,
-    /// A Scan now of this band is under way.
+    /// A quick scan of this band is under way.
     scanning: bool,
+    /// Its latest full scan, if apctl knows of one (see `fullscan`).
+    full_scan: Option<crate::fullscan::FullScan>,
+    /// Why it cannot run a full scan now, if it cannot.
+    full_scan_refusal: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -1475,6 +1479,9 @@ struct ScanCell {
     /// Percent of the time the channel was busy, and its interference level (dBm).
     utilization: Option<i64>,
     interference: Option<i64>,
+    /// When the scan that measured it ran: a width a scan did not measure keeps an
+    /// earlier scan's figures and time (see `Engine::write_metrics`).
+    ts: Ts,
 }
 
 /// GET /api/rf/spectrum?band=ng|na: each AP's latest channel scan of the band
@@ -1497,7 +1504,7 @@ pub async fn spectrum(State(s): State<AppState>, Query(q): Query<SpectrumQuery>)
     .await?;
     let live = s.live.read().unwrap();
     let mut aps: BTreeMap<String, ScanRow> = BTreeMap::new();
-    let row = |mac: &str| ScanRow { mac: mac.to_string(), name: None, channel: None, bw: None, scanned_at: None, cells: Vec::new(), scanning: false };
+    let row = |mac: &str| ScanRow { mac: mac.to_string(), name: None, channel: None, bw: None, scanned_at: None, cells: Vec::new(), scanning: false, full_scan: None, full_scan_refusal: None };
     for (mac, d) in &live.devices {
         if let Some(r) = d.snapshot.radios.iter().find(|r| r.radio == band) {
             let a = aps.entry(mac.to_string()).or_insert_with(|| row(&mac.to_string()));
@@ -1507,12 +1514,14 @@ pub async fn spectrum(State(s): State<AppState>, Query(q): Query<SpectrumQuery>)
     for (mac, channel, width, utilization, interference, ts) in rows {
         let a = aps.entry(mac.clone()).or_insert_with(|| row(&mac));
         a.scanned_at = a.scanned_at.max(Some(ts));
-        a.cells.push(ScanCell { channel, width, utilization, interference });
+        a.cells.push(ScanCell { channel, width, utilization, interference, ts });
     }
     for a in aps.values_mut() {
         let mac = a.mac.parse::<inform::Mac>().ok();
         a.name = mac.and_then(|m| ap_name_of(&live, &m));
         a.scanning = mac.is_some_and(|m| live.scans.get(&m).is_some_and(|sc| sc.band == band));
+        a.full_scan = mac.and_then(|m| live.full_scans.get(&m).cloned());
+        a.full_scan_refusal = mac.and_then(|m| crate::fullscan::refusal(&live, &m));
     }
     let (country, outdoor) = live.state.as_deref().map_or((None, false), |st| (Some(crate::settings::country(st)), crate::settings::mgmt_flag(st, "outdoor_mode_enabled")));
     drop(live);

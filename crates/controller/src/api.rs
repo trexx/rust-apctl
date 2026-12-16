@@ -186,6 +186,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/rf/channel-ai", get(crate::channelai::status).put(crate::channelai::put_settings))
         .route("/api/rf/channel-ai/run", axum::routing::post(crate::channelai::run_now))
         .route("/api/rf/scan", axum::routing::post(crate::channelai::scan))
+        .route("/api/rf/full-scan", axum::routing::post(crate::channelai::full_scan))
         .route("/api/rf/threats", get(crate::threats::list))
         .route("/api/rf/threats/ack", axum::routing::put(crate::threats::ack))
         .route("/api/series/{table}", get(series))
@@ -1468,8 +1469,11 @@ pub(crate) mod tests {
         // By name: Attic, which has no scan, then Hall.
         assert_eq!((aps[0]["name"].as_str(), aps[0]["channel"].as_i64(), aps[0]["cells"].as_array().map(Vec::len), &aps[0]["scanned_at"]), (Some("Attic"), Some(100), Some(0), &Value::Null));
         assert_eq!((aps[1]["name"].as_str(), aps[1]["channel"].as_i64(), aps[1]["bw"].as_i64()), (Some("Hall"), Some(36), Some(80)));
-        assert_eq!(aps[1]["cells"][0], json!({ "channel": 36, "width": 80, "utilization": 12, "interference": -95 }));
-        assert!(aps[1]["scanned_at"].as_i64().is_some_and(|t| t < clock::now_ts()), "when it ran, not when it was reported");
+        let ran = aps[1]["scanned_at"].as_i64().unwrap();
+        assert!(ran < clock::now_ts(), "when it ran, not when it was reported");
+        assert_eq!(aps[1]["cells"][0], json!({ "channel": 36, "width": 80, "utilization": 12, "interference": -95, "ts": ran }));
+        // No full scan known; this one may not run one (not a model checked, no config sent).
+        assert_eq!((&aps[1]["full_scan"], &aps[1]["full_scan_refusal"]), (&Value::Null, &json!("not checked on this model")));
         // The band's 20 MHz channels; radar detection from 52 to 144.
         let channels = got["channels"].as_array().unwrap();
         let ch = |n: i64| channels.iter().find(|c| c["channel"] == n).unwrap();

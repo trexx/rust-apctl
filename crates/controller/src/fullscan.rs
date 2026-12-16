@@ -1,0 +1,338 @@
+//! Full scans: each AP measures every channel of both bands at every width it can
+//! (the official controller's "Airtime Scan", its `spectrum-scan` command).
+//!
+//! Fire and forget: apctl sends the one command and the AP does the rest. The
+//! official controller's warning (clients dropped, the AP offline for five minutes
+//! and more) is the older firmware's: the command carries a config to run during the
+//! scan (one hidden open network per radio) that firmware applied. On a U6-Mesh
+//! (8.8.13 and 8.8.16 checked) `mcad` writes that config to /tmp and the scan script
+//! deletes it unapplied, then runs `ubntquickscan -a` (all widths) on each radio's
+//! own network, as a quick scan does at one width: clients stay connected (a test on
+//! one, 2026-12-16: about 35 s on 5 GHz, no loss). apctl sends the AP's own current
+//! config there, not the official one: a firmware that does apply it changes nothing.
+//! Other models are refused until checked.
+//!
+//! While the AP marks the scan as running (`spectrum_scanning` in its informs) it
+//! applies no config sent to it (`mcad` skips `setparam`; apctl keeps sending, and the
+//! AP takes it after). So a scan that never ends is followed: it counts as stuck two
+//! minutes after every radio's results came in, or ten minutes after it began, and an
+//! event says so (a restart of the AP clears it; apctl does not restart it itself).
+//! Channel AI leaves a scanning AP alone.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use inform::Mac;
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use crate::engine::{Event, EventKind, Live};
+use crate::model::Ts;
+use crate::settings::uplink;
+
+/// `wifi_caps` bit: the AP can run a full scan (as the official controller reads it).
+const CAP_FULL_SCAN: u64 = 16;
+/// Models whose firmware's full scan was checked to leave the AP's networks up.
+const CHECKED_MODELS: &[&str] = &["U6M"];
+/// A scan whose every radio has its results, still marked running this long after: stuck.
+pub const STUCK_AFTER_RESULTS: Ts = 120;
+/// A scan still running this long after it began: stuck (one takes about a minute).
+pub const STUCK_AFTER: Ts = 600;
+/// A scan asked for and neither seen running nor with results this long after: it did not start.
+pub const NOT_STARTED_AFTER: Ts = 120;
+/// A radio's results, dated from the age the AP gives (to the second, a second or two off
+/// from one inform to the next), count as this scan's from this long before it began.
+const SLACK: Ts = 30;
+
+/// Where a full scan of one AP is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    /// Sent (or waiting to be), not seen running yet.
+    Asked,
+    Scanning,
+    /// Still marked running past the limits above.
+    Stuck,
+    Done,
+    /// Neither seen running nor with results in time.
+    NotStarted,
+}
+
+/// A full scan of one AP: the latest, kept after it ends (its times date its results).
+#[derive(Clone, Debug, Serialize)]
+pub struct FullScan {
+    /// When apctl asked for it; none for one found running (asked before a restart of
+    /// apctl, or by another controller).
+    pub asked: Option<Ts>,
+    /// The first inform marking it running.
+    pub started: Option<Ts>,
+    /// The first inform with every radio's results from it.
+    pub results: Option<Ts>,
+    /// The first inform with it over (or when it was given up as not started).
+    pub ended: Option<Ts>,
+    pub state: State,
+}
+
+impl FullScan {
+    /// Not over: no other scan may start on the AP, and Channel AI leaves it alone.
+    pub fn busy(&self) -> bool {
+        matches!(self.state, State::Asked | State::Scanning | State::Stuck)
+    }
+
+    /// When it began, as far as apctl knows.
+    fn from(&self) -> Option<Ts> {
+        self.asked.or(self.started)
+    }
+
+    /// Whether a radio's results dated `at` are this scan's: it ran (it was seen running,
+    /// or its results came), and `at` falls between its start and its end.
+    pub fn covers(&self, at: Ts) -> bool {
+        let ran = self.started.is_some() || self.results.is_some();
+        ran && self.from().is_some_and(|f| at >= f - SLACK) && self.ended.is_none_or(|e| at <= e + SLACK)
+    }
+}
+
+/// Whether the AP is running a full scan: as apctl follows it, or as its last full inform says.
+pub fn scanning(live: &Live, mac: &Mac) -> bool {
+    live.full_scans.get(mac).is_some_and(FullScan::busy) || live.raw_informs.get(mac).is_some_and(|p| reports_scanning(p))
+}
+
+fn reports_scanning(inform: &Value) -> bool {
+    inform["spectrum_scanning"].as_bool() == Some(true)
+}
+
+/// Why an AP cannot run a full scan now, if it cannot.
+pub fn refusal(live: &Live, mac: &Mac) -> Option<&'static str> {
+    if !live.devices.get(mac).is_some_and(|d| d.online) {
+        return Some("offline");
+    }
+    let Some(p) = live.raw_informs.get(mac) else { return Some("no report from it yet") };
+    if !CHECKED_MODELS.contains(&p["model"].as_str().unwrap_or("")) {
+        return Some("not checked on this model");
+    }
+    if p["wifi_caps"].as_u64().unwrap_or(0) & CAP_FULL_SCAN == 0 {
+        return Some("its firmware cannot run one");
+    }
+    // As the official controller: the scan would take its uplink's radio off the air.
+    if uplink(p).is_wireless() {
+        return Some("on a wireless uplink");
+    }
+    if scanning(live, mac) || live.scans.contains_key(mac) {
+        return Some("scanning already");
+    }
+    None
+}
+
+/// APs with why each cannot run a full scan.
+pub type Refused = Vec<(Mac, &'static str)>;
+
+/// The APs that can run a full scan now, each with its last full inform (its config is
+/// made from it, see [`ask`]); and those that cannot, with why.
+pub fn candidates(live: &Live) -> (Vec<(Mac, Arc<Value>)>, Refused) {
+    let mut ok = Vec::new();
+    let mut refused = Vec::new();
+    for mac in live.devices.keys() {
+        match (refusal(live, mac), live.raw_informs.get(mac)) {
+            (None, Some(p)) => ok.push((*mac, p.clone())),
+            (why, _) => refused.push((*mac, why.unwrap_or("no report from it yet"))),
+        }
+    }
+    (ok, refused)
+}
+
+/// Asks the AP for a full scan, its own config (`system_cfg`, as apctl renders it now)
+/// as the one to run during it (see above); refused, with why, if it can no longer run
+/// one (it started another scan meanwhile, say).
+pub fn ask(live: &mut Live, mac: Mac, system_cfg: String, now: Ts) -> Result<(), &'static str> {
+    if let Some(why) = refusal(live, &mac) {
+        return Err(why);
+    }
+    crate::actions::queue(live, mac, json!({ "_type": "cmd", "cmd": "spectrum-scan", "spectrum-cfg": system_cfg }));
+    live.full_scans.insert(mac, FullScan { asked: Some(now), started: None, results: None, ended: None, state: State::Asked });
+    Ok(())
+}
+
+/// Whether every radio the inform lists has results newer than `since` (less the slack).
+fn results_since(inform: &Value, ts: Ts, since: Ts) -> bool {
+    let radios = inform["radio_table"].as_array().map_or(&[][..], Vec::as_slice);
+    !radios.is_empty() && radios.iter().all(|r| r["spectrum_table_time"].as_i64().is_some_and(|age| ts - age >= since - SLACK))
+}
+
+/// Follows the AP's full scan from one of its full informs (`ts` its time): returns the
+/// events of what changed (over, stuck, or not started).
+pub fn observe(scans: &mut HashMap<Mac, FullScan>, mac: Mac, ts: Ts, inform: &Value) -> Vec<Event> {
+    let running = reports_scanning(inform);
+    let event = |kind: EventKind, s: &FullScan| {
+        let mut data = json!({ "asked": s.asked.is_some() });
+        if let Some(f) = s.from() {
+            data["seconds"] = json!(ts - f);
+        }
+        Event::device(ts, kind, mac, data)
+    };
+    let Some(s) = scans.get_mut(&mac).filter(|s| s.busy()) else {
+        // One apctl did not ask for, or asked before it restarted: followed from now.
+        if running {
+            scans.insert(mac, FullScan { asked: None, started: Some(ts), results: None, ended: None, state: State::Scanning });
+        }
+        return vec![];
+    };
+    let since = s.from().unwrap_or(ts);
+    let done = results_since(inform, ts, since);
+    if running {
+        if s.started.is_none() {
+            s.started = Some(ts);
+            s.state = State::Scanning;
+        }
+        if s.results.is_none() && done {
+            s.results = Some(ts);
+        }
+        let stuck = s.results.is_some_and(|r| ts - r >= STUCK_AFTER_RESULTS) || s.started.is_some_and(|b| ts - b >= STUCK_AFTER);
+        if stuck && s.state != State::Stuck {
+            s.state = State::Stuck;
+            return vec![event(EventKind::ApFullScanStuck, s)];
+        }
+        return vec![];
+    }
+    // Not running: over if it was seen running or its results came (a scan can end
+    // between two informs); else, given time, it never started.
+    if s.started.is_some() || done {
+        if done && s.results.is_none() {
+            s.results = Some(ts);
+        }
+        s.ended = Some(ts);
+        s.state = State::Done;
+        return vec![event(EventKind::ApFullScanDone, s)];
+    }
+    if s.asked.is_some_and(|a| ts - a >= NOT_STARTED_AFTER) {
+        s.ended = Some(ts);
+        s.state = State::NotStarted;
+        return vec![event(EventKind::ApFullScanFailed, s)];
+    }
+    vec![]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const AP: &str = "02:00:00:00:00:01";
+
+    fn mac() -> Mac {
+        AP.parse().unwrap()
+    }
+
+    /// A full inform at `ts`: marked scanning or not, each radio's results `ages` seconds old.
+    fn inform(running: bool, ts: Ts, at: &[Ts]) -> Value {
+        let radios: Vec<Value> = at.iter().map(|a| json!({ "spectrum_table_time": ts - a })).collect();
+        json!({ "spectrum_scanning": running, "radio_table": radios })
+    }
+
+    fn asked(at: Ts) -> HashMap<Mac, FullScan> {
+        HashMap::from([(mac(), FullScan { asked: Some(at), started: None, results: None, ended: None, state: State::Asked })])
+    }
+
+    fn kinds(ev: Vec<Event>) -> Vec<EventKind> {
+        ev.into_iter().map(|e| e.kind).collect()
+    }
+
+    #[test]
+    fn only_a_checked_ap_on_a_wire_and_not_scanning_is_asked() {
+        let mut live = Live::default();
+        let report = |model: &str, caps: u64, uplink: &str, scanning: bool| {
+            Arc::new(json!({ "mac": AP, "model": model, "wifi_caps": caps, "uplink": uplink, "spectrum_scanning": scanning, "vap_table": [], "radio_table": [] }))
+        };
+        let heard = |live: &mut Live, online: bool, p: Arc<Value>| {
+            let snapshot = crate::model::parse(1000, &p).unwrap();
+            let d = crate::engine::DeviceView { snapshot, online, last_seen: 1000, interval: 10, last_full_inform: 1000, last_config_push: None };
+            live.devices.insert(mac(), d);
+            live.raw_informs.insert(mac(), p);
+        };
+        assert_eq!(refusal(&live, &mac()), Some("offline"));
+        heard(&mut live, true, report("U7PG2", 16, "eth0", false));
+        assert_eq!(refusal(&live, &mac()), Some("not checked on this model"));
+        heard(&mut live, true, report("U6M", 0, "eth0", false));
+        assert_eq!(refusal(&live, &mac()), Some("its firmware cannot run one"));
+        heard(&mut live, true, report("U6M", 16, "ath2", false));
+        assert_eq!(refusal(&live, &mac()), Some("on a wireless uplink"));
+        heard(&mut live, true, report("U6M", 16 | 4, "eth0", true));
+        assert_eq!(refusal(&live, &mac()), Some("scanning already"), "one it was not asked for");
+        heard(&mut live, false, report("U6M", 16, "eth0", false));
+        assert_eq!(refusal(&live, &mac()), Some("offline"));
+        heard(&mut live, true, report("U6M", 16, "eth0", false));
+        assert_eq!(candidates(&live).0.len(), 1);
+        assert_eq!(ask(&mut live, mac(), "cfg".into(), 1000), Ok(()));
+        let cmd = crate::actions::next(&mut live, &mac()).unwrap();
+        assert_eq!((&cmd["cmd"], &cmd["spectrum-cfg"]), (&json!("spectrum-scan"), &json!("cfg")));
+        assert!(scanning(&live, &mac()));
+        assert_eq!(ask(&mut live, mac(), "cfg".into(), 1001), Err("scanning already"), "once");
+        assert_eq!(candidates(&live).1, [(mac(), "scanning already")]);
+    }
+
+    #[test]
+    fn a_scan_seen_running_ends_with_one_event() {
+        let mut s = asked(1000);
+        assert!(observe(&mut s, mac(), 1010, &inform(false, 1010, &[500, 500])).is_empty(), "not started yet: waiting");
+        assert!(observe(&mut s, mac(), 1020, &inform(true, 1020, &[500, 500])).is_empty());
+        assert_eq!(s[&mac()].state, State::Scanning);
+        assert!(observe(&mut s, mac(), 1050, &inform(true, 1050, &[1045, 500])).is_empty(), "one radio done");
+        assert_eq!(s[&mac()].results, None);
+        let ev = observe(&mut s, mac(), 1060, &inform(false, 1060, &[1045, 1055]));
+        assert_eq!(ev[0].data["seconds"], 60);
+        assert_eq!(kinds(ev), [EventKind::ApFullScanDone]);
+        let f = &s[&mac()];
+        assert_eq!((f.state, f.results, f.ended), (State::Done, Some(1060), Some(1060)));
+        assert!(f.covers(1045) && f.covers(1055) && !f.covers(2000), "its results, not a later scan's");
+        assert!(observe(&mut s, mac(), 1070, &inform(false, 1070, &[1045, 1055])).is_empty(), "over: no more events");
+    }
+
+    #[test]
+    fn a_scan_over_between_two_informs_is_done_by_its_results() {
+        let mut s = asked(1000);
+        assert_eq!(kinds(observe(&mut s, mac(), 1080, &inform(false, 1080, &[1040, 1060]))), [EventKind::ApFullScanDone]);
+        assert!(s[&mac()].covers(1040));
+    }
+
+    #[test]
+    fn a_scan_never_seen_nor_with_results_did_not_start() {
+        let mut s = asked(1000);
+        assert!(observe(&mut s, mac(), 1000 + NOT_STARTED_AFTER - 1, &inform(false, 1119, &[500, 500])).is_empty());
+        assert_eq!(kinds(observe(&mut s, mac(), 1000 + NOT_STARTED_AFTER, &inform(false, 1120, &[500, 500]))), [EventKind::ApFullScanFailed]);
+        assert_eq!(s[&mac()].state, State::NotStarted);
+        assert!(!s[&mac()].covers(1100), "it never ran: no results are its");
+    }
+
+    #[test]
+    fn a_scan_still_marked_after_its_results_is_stuck_once() {
+        let mut s = asked(1000);
+        observe(&mut s, mac(), 1010, &inform(true, 1010, &[500, 500]));
+        observe(&mut s, mac(), 1060, &inform(true, 1060, &[1050, 1055]));
+        assert_eq!(s[&mac()].results, Some(1060));
+        assert!(observe(&mut s, mac(), 1060 + STUCK_AFTER_RESULTS - 1, &inform(true, 1179, &[1050, 1055])).is_empty());
+        assert_eq!(kinds(observe(&mut s, mac(), 1060 + STUCK_AFTER_RESULTS, &inform(true, 1180, &[1050, 1055]))), [EventKind::ApFullScanStuck]);
+        assert!(observe(&mut s, mac(), 1200, &inform(true, 1200, &[1050, 1055])).is_empty(), "said once");
+        assert!(s[&mac()].busy(), "stuck: still kept from other scans");
+        // Cleared (a restart of the AP): over.
+        assert_eq!(kinds(observe(&mut s, mac(), 1300, &inform(false, 1300, &[1050, 1055]))), [EventKind::ApFullScanDone]);
+    }
+
+    #[test]
+    fn a_scan_without_all_its_results_is_stuck_at_the_limit() {
+        let mut s = asked(1000);
+        observe(&mut s, mac(), 1010, &inform(true, 1010, &[1005, 500]));
+        assert!(observe(&mut s, mac(), 1010 + STUCK_AFTER - 1, &inform(true, 1609, &[1005, 500])).is_empty());
+        assert_eq!(kinds(observe(&mut s, mac(), 1010 + STUCK_AFTER, &inform(true, 1610, &[1005, 500]))), [EventKind::ApFullScanStuck]);
+    }
+
+    #[test]
+    fn a_scan_apctl_did_not_ask_for_is_followed() {
+        let mut s = HashMap::new();
+        assert!(observe(&mut s, mac(), 1000, &inform(false, 1000, &[500])).is_empty());
+        assert!(s.is_empty(), "nothing running: nothing kept");
+        assert!(observe(&mut s, mac(), 1010, &inform(true, 1010, &[500])).is_empty());
+        let f = &s[&mac()];
+        assert_eq!((f.asked, f.started, f.state), (None, Some(1010), State::Scanning));
+        let ev = observe(&mut s, mac(), 1050, &inform(false, 1050, &[1045]));
+        assert_eq!(ev[0].data["asked"], false);
+        assert_eq!(kinds(ev), [EventKind::ApFullScanDone]);
+    }
+}

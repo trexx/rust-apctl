@@ -593,7 +593,20 @@ const EVENTS: { [K in EventKind]: EventSpec<K> } = {
     describe: (d, names) =>
       `its beacon says it lost its uplink${d.heard_by ? ` (heard by ${names[d.heard_by] ?? d.heard_by})` : ""}`,
   },
-  ap_scan_done: { label: "Scan finished", tone: "neutral" },
+  ap_scan_done: { label: "Scan finished", tone: "neutral", describe: (d) => (d.radio ? `on ${band(d.radio)}` : "") },
+  ap_full_scan_requested: { label: "Full scan requested", tone: "neutral" },
+  ap_full_scan_done: {
+    label: "Full scan finished",
+    tone: "neutral",
+    describe: (d) => [d.seconds != null && `in ${duration(d.seconds)}`, d.asked === false && "a scan apctl did not ask for"].filter(Boolean).join(", "),
+  },
+  ap_full_scan_stuck: {
+    label: "Full scan stuck",
+    tone: "warn",
+    describe: (d) =>
+      `still running${d.seconds != null ? ` after ${duration(d.seconds)}` : ""}: the AP applies no settings until the scan ends; restart it`,
+  },
+  ap_full_scan_failed: { label: "Full scan didn't start", tone: "warn", describe: () => "the AP neither ran it nor reported results" },
   ap_event: {
     label: "AP event",
     tone: "neutral",

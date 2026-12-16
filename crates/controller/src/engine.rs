@@ -141,6 +141,8 @@ crate::model::named_enum! {
         ClientExperience = "client_experience", ClientReconnectRequested = "client_reconnect_requested", ClientBlocked = "client_blocked",
         ClientUnblocked = "client_unblocked",
         SettingsImported = "settings_imported", SettingsChanged = "settings_changed", ChannelPlan = "channel_plan",
+        ApFullScanRequested = "ap_full_scan_requested", ApFullScanDone = "ap_full_scan_done", ApFullScanStuck = "ap_full_scan_stuck",
+        ApFullScanFailed = "ap_full_scan_failed",
     }
 }
 
@@ -318,6 +320,8 @@ pub struct Live {
     pub reprovision: std::collections::HashSet<Mac>,
     /// Quick scans (RF environment) asked of each AP and not finished yet.
     pub scans: HashMap<Mac, crate::channelai::Scan>,
+    /// Each AP's latest full scan, kept after it ends (see `fullscan`).
+    pub full_scans: HashMap<Mac, crate::fullscan::FullScan>,
     /// APs waiting for adoption, being adopted or being forgotten.
     pub adoption: crate::adopt::Adoption,
     /// Last config pushed to each AP (by the other controller or by apctl),
@@ -393,7 +397,7 @@ impl Live {
     fn forget_ap(&mut self, mac: &Mac) {
         let Live {
             devices, aliases: _, clients: _, connected: _, counters: _, by_hash_id, by_ip, known_devices, state: _, state_imported_at: _, settings_unreadable: _, raw_informs,
-            firmware, commands, reprovision, scans, adoption, last_config, stun: _, forget_managed: _,
+            firmware, commands, reprovision, scans, full_scans, adoption, last_config, stun: _, forget_managed: _,
         } = self;
         devices.remove(mac);
         // Also what was restored from the database, or it could still be reported offline.
@@ -409,6 +413,7 @@ impl Live {
         commands.remove(mac);
         reprovision.remove(mac);
         scans.remove(mac);
+        full_scans.remove(mac);
     }
 }
 
@@ -463,6 +468,25 @@ type ScanKey = (i64, i64);
 
 fn scan_key(c: &crate::model::SpectrumSample) -> ScanKey {
     (c.channel, c.width.unwrap_or(20))
+}
+
+/// One `ap_scan_done` per radio whose scan results are new in this full inform (`new`,
+/// at `ts`) since the AP's last one (`old`, at its time): the end of a quick scan,
+/// however it was asked for. A full scan's results have their own event (see `fullscan`).
+fn scans_renewed(ts: Ts, mac: Mac, (old, old_ts): (&Value, Ts), new: &Value, full_scan: Option<&crate::fullscan::FullScan>) -> Vec<Event> {
+    // When the radio's results were made: `spectrum_table_time` is their age.
+    let made = |p: &Value, at: Ts, radio: &str| crate::settings::inform_radio(p, radio)?["spectrum_table_time"].as_i64().map(|age| at - age);
+    new["radio_table"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| {
+            let radio = r["radio"].as_str()?;
+            let now = made(new, ts, radio)?;
+            let renewed = made(old, old_ts, radio).is_none_or(|before| now > before + SCAN_TIME_SLACK);
+            (renewed && !full_scan.is_some_and(|f| f.covers(now))).then(|| Event::device(ts, EventKind::ApScanDone, mac, json!({ "radio": radio })))
+        })
+        .collect()
 }
 /// The longest interval a multicast rate is worked out over: a client's or a
 /// network's sample further apart from the one before gives no rate. A raw
@@ -875,7 +899,16 @@ impl Engine {
         let mac = snap.ap.mac;
         // Only stored, not kept in the live view: the rows written of them own them.
         self.check_isolated(ts, mac, &scans.neighbors);
-        self.write_metrics(&snap, scans);
+        // A full scan, followed from the AP's full informs: its events, and the scan as it
+        // stands (its times tell which scan rows it measured).
+        let (scan_events, full_scan) = if snap.has_vap_table {
+            let mut live = self.live.write().unwrap();
+            let ev = crate::fullscan::observe(&mut live.full_scans, mac, ts, &payload);
+            (ev, live.full_scans.get(&mac).cloned())
+        } else {
+            (Vec::new(), None)
+        };
+        self.write_metrics(&snap, scans, full_scan.as_ref());
         bump(&self.counters.informs);
 
         // A handle of its own, so the engine's other fields stay usable while it is locked.
@@ -896,6 +929,7 @@ impl Engine {
             }
             (events, prev.is_none_or(|p| !p.online))
         };
+        events.extend(scan_events);
         if snap.has_vap_table {
             self.radio_events(ts, &snap, &mut events);
         }
@@ -911,6 +945,9 @@ impl Engine {
         let prev = live.devices.remove(&mac);
         if prev.is_none() {
             live.known_devices.remove(&mac);
+        }
+        if let (Some(old), Some(p), Some(new)) = (&old_inform, &prev, live.raw_informs.get(&mac)) {
+            events.extend(scans_renewed(ts, mac, (old, p.last_full_inform), new, full_scan.as_ref()));
         }
         // An upgrade apctl sent has landed: the AP reports the new version. One
         // event says so, not also a firmware change (see `lifecycle_events`).
@@ -1503,7 +1540,10 @@ impl Engine {
                     let k = match kind {
                         "EVT_AP_RadarDetected" => EventKind::DfsRadar,
                         "EVT_AP_DetectRogueAP" => EventKind::RogueAp,
-                        "EVT_AP_QuickScanEvent" | "EVT_AP_AcsTriggerComplete" => EventKind::ApScanDone,
+                        // One a channel (a dozen and more a scan): the scan's end is one event, from
+                        // the full inform with its results (see `scans_renewed`).
+                        "EVT_AP_QuickScanEvent" => return,
+                        "EVT_AP_AcsTriggerComplete" => EventKind::ApScanDone,
                         // "{proc} exited with code {exit_status} and restarted by {caller}"
                         "EVT_AP_RestartProc" => EventKind::ApProcessRestarted,
                         "Upgrade" => {
@@ -2087,7 +2127,7 @@ impl Engine {
     }
 
     /// The inform's metrics, and its scan results (see `Written`).
-    fn write_metrics(&mut self, s: &Snapshot, model::Scans { neighbors, spectrum }: model::Scans) {
+    fn write_metrics(&mut self, s: &Snapshot, model::Scans { neighbors, spectrum }: model::Scans, full_scan: Option<&crate::fullscan::FullScan>) {
         let ts = s.ap.ts;
         // Formatted once: nearly every row of the inform carries the AP's MAC.
         let mac_text = Sql::Text(s.ap.mac.to_string());
@@ -2195,6 +2235,31 @@ impl Engine {
                 }
             };
             let rescanned = at.is_none() && !rows.is_empty() && channels.iter().any(|c| rows.get(&scan_key(c)).is_none_or(|r| r.value.0.is_some() || r.value.2 != *c));
+            // A dated scan measured only some widths: the AP keeps reporting the others
+            // from earlier scans under the newest scan's time (a quick scan measures one
+            // width, a full scan all). Those keep their own date. In a new scan, a width
+            // with a channel that changed was measured; one where nothing changed was not,
+            // unless a full scan ran then (it measured them all). A new scan that changed
+            // nothing measured the width a quick scan of the band does (Channel AI's), or,
+            // without channels at that width, all. The same scan reported again keeps every
+            // date. With nothing kept of the radio (after a restart), each channel with
+            // the figures the table has keeps the table's date.
+            let full = at.is_some_and(|a| full_scan.is_some_and(|f| f.covers(a)));
+            let first = rows.is_empty();
+            let new_scan = at.is_some_and(|a| rows.values().any(|r| r.value.0.is_none_or(|was| (was - a).abs() >= SCAN_TIME_SLACK)));
+            let mut measured: std::collections::HashSet<i64> =
+                channels.iter().filter(|c| rows.get(&scan_key(c)).is_none_or(|r| r.value.2 != **c)).map(|c| scan_key(c).1).collect();
+            if new_scan && measured.is_empty() {
+                let quick = crate::channelai::Band::named(&radio).map(|b| b.scan_width).filter(|w| channels.iter().any(|c| scan_key(c).1 == *w));
+                measured = match quick {
+                    Some(w) => [w].into(),
+                    None => channels.iter().map(|c| scan_key(c).1).collect(),
+                };
+            }
+            let keeps_date = |k: &ScanKey| match at {
+                Some(_) => !full && (first || !new_scan || !measured.contains(&k.1)),
+                None => !rescanned,
+            };
             // With nothing kept of it (after a restart), only the table tells: see below.
             let unknown = (at.is_none() && rows.is_empty()).then(|| keys(&mut channels.iter().map(scan_key)));
             for c in channels {
@@ -2204,14 +2269,15 @@ impl Engine {
                 let stamp = *stamp;
                 // A scan without its age keeps the date the table has for the same figures: what
                 // is kept here of it is lost at a restart, the table's is not (?9: undated, and
-                // not seen to be another scan).
+                // not seen to be another scan); so does a width a dated scan did not measure.
+                let keep = keeps_date(&scan_key(c));
                 self.writer.exec(
                     Db::Config,
                     "INSERT INTO spectrum (ap_mac, radio, channel, width, utilization, interference, other_bss_count, ts) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
                      ON CONFLICT (ap_mac, radio, channel, width) DO UPDATE SET utilization = excluded.utilization, interference = excluded.interference, \
                      other_bss_count = excluded.other_bss_count, ts = CASE WHEN ?9 AND spectrum.utilization IS excluded.utilization \
                      AND spectrum.interference IS excluded.interference AND spectrum.other_bss_count IS excluded.other_bss_count THEN MIN(spectrum.ts, excluded.ts) ELSE excluded.ts END",
-                    vec![mac(), Sql::Text(radio.clone()), Sql::Integer(c.channel), Sql::Integer(scan_key(c).1), c.utilization.into(), c.interference.into(), c.other_bss_count.into(), Sql::Integer(stamp), Sql::Integer(i64::from(at.is_none() && !rescanned))],
+                    vec![mac(), Sql::Text(radio.clone()), Sql::Integer(c.channel), Sql::Integer(scan_key(c).1), c.utilization.into(), c.interference.into(), c.other_bss_count.into(), Sql::Integer(stamp), Sql::Integer(i64::from(keep))],
                 );
                 wrote.insert(radio.clone());
             }
@@ -2642,7 +2708,8 @@ mod tests {
                      ap_upgrade_progress ap_upgrade_failed ap_upgraded ap_pending ap_adopting ap_adopted ap_forgotten ap_host_key_mismatch \
                      ap_restart_requested ap_provision_requested ap_terminal_opened client_connected client_disconnected client_connect_failed client_roamed \
                      client_renamed client_kicked client_steered client_wrong_password client_experience client_reconnect_requested client_blocked \
-                     client_unblocked settings_imported settings_changed channel_plan";
+                     client_unblocked settings_imported settings_changed channel_plan ap_full_scan_requested ap_full_scan_done ap_full_scan_stuck \
+                     ap_full_scan_failed";
         assert_eq!(names, known.split_whitespace().collect::<Vec<_>>());
         for k in EventKind::ALL {
             assert_eq!(serde_json::to_value(k).unwrap(), k.as_str());
@@ -4445,6 +4512,84 @@ mod tests {
         h.engine.written.spectrum.clear();
         undated2(&mut h, 21_000, 11, 2);
         assert_eq!(dates(&h), [(36, 20_000), (52, 20_000)], "the same scan keeps its date");
+    }
+
+    #[test]
+    fn a_width_a_scan_did_not_measure_keeps_its_own_date() {
+        let mut h = harness();
+        // At inform time `ts`, a 5 GHz scan `age` seconds old: (channel, width, utilisation).
+        let feed = |h: &mut Harness, ts: Ts, age: i64, cells: &[(i64, i64, i64)]| {
+            let mut p = inform(AP1, 1000 + ts, &[]);
+            let table: Vec<Value> = cells.iter().map(|(ch, w, u)| json!({ "channel": ch, "width": w, "utilization": u, "interference": -90 })).collect();
+            p["radio_table"] = json!([{ "radio": "na", "spectrum_table_time": age, "spectrum_table": table }]);
+            h.engine.handle(Input::Inform { ts, payload: p });
+        };
+        let rows = |h: &Harness| -> Vec<(i64, i64, i64)> {
+            flushed(&h.writer);
+            h.store
+                .read(Db::Config, |c| Ok(c.prepare("SELECT channel, width, ts FROM spectrum ORDER BY width, channel")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?))
+                .unwrap()
+        };
+        let eighty = [(36, 80, 5), (52, 80, 3)];
+        feed(&mut h, 10_000, 60, &eighty);
+        assert_eq!(rows(&h), [(36, 80, 9_940), (52, 80, 9_940)]);
+        // A quick scan at 20 MHz: the AP lists the 80 MHz rows still, under the new scan's age.
+        let mut both = eighty.to_vec();
+        both.extend([(36, 20, 7), (40, 20, 2)]);
+        feed(&mut h, 20_000, 60, &both);
+        assert_eq!(rows(&h), [(36, 20, 19_940), (40, 20, 19_940), (36, 80, 9_940), (52, 80, 9_940)], "80 MHz not measured again");
+        // The same scan reported again, and its hourly rewrite: every date kept.
+        feed(&mut h, 20_015, 75, &both);
+        feed(&mut h, 23_700, 3_760, &both);
+        assert_eq!(rows(&h), [(36, 20, 19_940), (40, 20, 19_940), (36, 80, 9_940), (52, 80, 9_940)]);
+        // A new scan with nothing changed: Channel AI's width (80 MHz on 5 GHz) was measured.
+        feed(&mut h, 30_000, 60, &both);
+        assert_eq!(rows(&h), [(36, 20, 19_940), (40, 20, 19_940), (36, 80, 29_940), (52, 80, 29_940)]);
+        // A full scan measures every width, changed or not.
+        h.live.write().unwrap().full_scans.insert(
+            AP1.parse().unwrap(),
+            crate::fullscan::FullScan { asked: Some(39_900), started: Some(39_910), results: None, ended: None, state: crate::fullscan::State::Scanning },
+        );
+        feed(&mut h, 40_000, 60, &both);
+        assert_eq!(rows(&h), [(36, 20, 39_940), (40, 20, 39_940), (36, 80, 39_940), (52, 80, 39_940)]);
+        // After a restart nothing is kept of the radio: a channel with the table's figures keeps its date.
+        let mut h = h.restarted();
+        let mut changed = both.clone();
+        changed[2].2 = 9;
+        feed(&mut h, 50_000, 60, &changed);
+        assert_eq!(rows(&h), [(36, 20, 49_940), (40, 20, 39_940), (36, 80, 39_940), (52, 80, 39_940)]);
+    }
+
+    #[test]
+    fn a_quick_scan_ends_with_one_event_a_radio() {
+        let mut h = harness();
+        let feed = |h: &mut Harness, ts: Ts, ages: &[(&str, i64)]| {
+            let mut p = inform(AP1, 1000 + ts, &[]);
+            let radios: Vec<Value> = ages
+                .iter()
+                .map(|(radio, age)| json!({ "radio": radio, "spectrum_table_time": age, "spectrum_table": [{ "channel": 36, "width": 20, "utilization": 1 }] }))
+                .collect();
+            p["radio_table"] = json!(radios);
+            h.engine.handle(Input::Inform { ts, payload: p });
+        };
+        let scans = |h: &mut Harness| events(h).into_iter().filter(|(k, _)| *k == "ap_scan_done").count();
+        feed(&mut h, 10_000, &[("ng", 500), ("na", 500)]);
+        events(&mut h);
+        feed(&mut h, 10_010, &[("ng", 511), ("na", 510)]);
+        assert_eq!(scans(&mut h), 0, "the same results (their age a second off)");
+        feed(&mut h, 10_020, &[("ng", 521), ("na", 5)]);
+        assert_eq!(scans(&mut h), 1, "5 GHz scanned");
+        // The AP's per-channel notices are not events.
+        let n = json!({ "mac": AP1, "notif_reason": "event", "notif_payload": { "event_string": "EVT_AP_QuickScanEvent" } });
+        h.engine.handle(Input::Inform { ts: 10_025, payload: n });
+        assert_eq!(scans(&mut h), 0);
+        // A full scan's results have their own event.
+        h.live.write().unwrap().full_scans.insert(
+            AP1.parse().unwrap(),
+            crate::fullscan::FullScan { asked: Some(10_025), started: Some(10_030), results: None, ended: None, state: crate::fullscan::State::Scanning },
+        );
+        feed(&mut h, 10_060, &[("ng", 10), ("na", 5)]);
+        assert_eq!(scans(&mut h), 0);
     }
 
     #[test]

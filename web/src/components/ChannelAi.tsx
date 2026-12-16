@@ -34,7 +34,7 @@ import { ApChecklist, Row, Select, toggled } from "./settings/form";
 const useRun = () =>
   useRunner([keys.channelAi(), keys.rfPlan(), keys.rfRadios()]);
 
-/** Scan now / Apply plan for one band's channel plan. */
+/** Quick scan / Apply plan for one band's channel plan. */
 export function PlanActions({
   band,
   plan,
@@ -85,7 +85,7 @@ export function PlanActions({
           title={
             running
               ? "Channel AI is running: it scans each band itself"
-              : "Each AP briefly listens on every channel of this band"
+              : `Each AP measures this band's channels at ${band === "ng" ? 20 : 80} MHz; clients stay connected`
           }
           onClick={() =>
             void run(
@@ -98,7 +98,7 @@ export function PlanActions({
             ? `Scanning (${scanning.length} APs)…`
             : running
               ? "Channel AI is running…"
-              : "Scan now"}
+              : "Quick scan"}
         </button>
         <button
           className="btn small primary"
