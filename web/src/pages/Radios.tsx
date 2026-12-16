@@ -39,7 +39,11 @@ import {
   Toggle,
   useUrlTab,
 } from "../components/common";
-import { ChannelAiPanel, PlanActions } from "../components/ChannelAi";
+import {
+  ChannelAiPanel,
+  ChannelAiRuns,
+  PlanActions,
+} from "../components/ChannelAi";
 import { placeTip } from "../components/tip";
 
 const AXIS = {
@@ -450,6 +454,7 @@ function Channels() {
             <ChannelPlan band="na" radios={radios} />
             <ChannelPlan band="ng" radios={radios} />
           </div>
+          <ChannelAiRuns />
         </>
       )}
     </QueryState>

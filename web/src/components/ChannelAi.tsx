@@ -1,3 +1,4 @@
+import { Link } from "react-router";
 import {
   applyChannelPlan,
   keys,
@@ -7,6 +8,7 @@ import {
   useActive,
   useCanEdit,
   useChannelAi,
+  useDeviceNames,
   useDeviceNamesQuery,
   useEvents,
 } from "../api";
@@ -14,13 +16,13 @@ import type { ChannelPlanResult } from "../api";
 import { band as bandName, clock, hhmm, useNow } from "../format";
 import {
   DFS_INFO,
+  EventList,
   InfoLink,
   Outcome,
   QueryNote,
   SHADOW_NOTE,
   QueryState,
   Toggle,
-  eventText,
   useRunner,
 } from "./common";
 import { ApChecklist, Row, Select, toggled } from "./settings/form";
@@ -136,13 +138,12 @@ const WIDTHS = [20, 40, 80, 160];
 const hours = (minute: number) =>
   Array.from({ length: 24 }, (_, h) => [h, hhmm(h * 60 + minute)] as const);
 
-/** Channel AI: the nightly optimisation's settings, Run now, recent runs. */
+/** Channel AI: the nightly optimisation's settings and Run now (its runs: `ChannelAiRuns`). */
 export function ChannelAiPanel() {
   const ai = useChannelAi();
   const apNames = useDeviceNamesQuery();
   const canEdit = useCanEdit();
   const active = useActive();
-  const runs = useEvents({ kind: "channel_plan", limit: 10 });
   const { busy, msg, run } = useRun();
   const now = useNow();
   if (!ai.data) return <QueryNote q={ai} panel />;
@@ -302,26 +303,31 @@ export function ChannelAiPanel() {
         </Row>
       </div>
       <Outcome msg={msg} />
-      <div className="small">
+    </div>
+  );
+}
+
+/** Channel AI's latest runs, as the event lists show them (each says why a plan wasn't applied). */
+export function ChannelAiRuns() {
+  const runs = useEvents({ kind: "channel_plan", limit: 10 });
+  const names = useDeviceNames();
+  return (
+    <div className="panel">
+      <div className="panel-head">
         <b>Recent runs</b>
-        <QueryState q={runs}>
-          {(data) =>
-            data.length === 0 ? (
-              <div className="muted">None yet.</div>
-            ) : (
-              <ul className="plain-list">
-                {/* The event lists' own text, which says why a plan wasn't applied. */}
-                {data.map((e) => (
-                  <li key={e.id}>
-                    <span className="muted nowrap">{clock(e.ts, now)}</span>{" "}
-                    {eventText(e, apNames.data ?? {}).detail}
-                  </li>
-                ))}
-              </ul>
-            )
-          }
-        </QueryState>
+        <span className="muted small">
+          Channel AI's plans, nightly and Run now
+        </span>
+        <span className="spacer" />
+        <Link to="/events?kind=channel_plan" className="small">
+          all runs →
+        </Link>
       </div>
+      <QueryState q={runs}>
+        {(data) => (
+          <EventList events={data} names={names} showDevice={false} />
+        )}
+      </QueryState>
     </div>
   );
 }
