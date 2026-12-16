@@ -315,9 +315,6 @@ export function ChannelAiRuns() {
     <div className="panel">
       <div className="panel-head">
         <b>Recent runs</b>
-        <span className="muted small">
-          Channel AI's plans, nightly and Run now
-        </span>
         <span className="spacer" />
         <Link to="/events?kind=channel_plan" className="small">
           all runs →
