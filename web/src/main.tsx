@@ -37,6 +37,7 @@ import {
 } from "./api";
 import { Overview } from "./pages/Overview";
 import { AlertBell, useNotifier } from "./components/Alerts";
+import { ThemeButton } from "./components/ThemeButton";
 import { Loading, Outcome, useRunner } from "./components/common";
 import { lazyNamed } from "./lazy";
 import "./styles.css";
@@ -296,6 +297,7 @@ function Shell({ user, readOnly }: { user: string | null; readOnly: boolean }) {
           <NavLink to="/settings">Settings</NavLink>
         </nav>
         <span className="spacer" />
+        <ThemeButton />
         <AlertBell />
         {status.data && (
           <span className="mode" title={status.data.source}>

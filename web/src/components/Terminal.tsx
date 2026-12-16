@@ -4,6 +4,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { announceUnauthorized, terminalSocket, watchdog } from "../api";
 import type { Mac, Watchdog } from "../api";
+import { useDarkMode } from "../theme";
 
 /** The most one frame of input holds: a paste goes in pieces (the server takes 64 KiB at most). */
 const CHUNK = 16 << 10;
@@ -17,7 +18,7 @@ type State =
   | { at: "connected" }
   | { at: "closed"; why: string; failed: boolean };
 
-/** The page's colours, as the terminal takes them (read when it opens). */
+/** The page's colours, as the terminal takes them (read when it opens, and again when the page's scheme changes). */
 function theme() {
   const css = getComputedStyle(document.documentElement);
   const v = (name: string) => css.getPropertyValue(name).trim();
@@ -50,6 +51,8 @@ export function Terminal({
   const [state, setState] = useState<State>({ at: "connecting" });
   // A new one opens the terminal again.
   const [attempt, setAttempt] = useState(0);
+  const dark = useDarkMode();
+  const xterm = useRef<XTerm | null>(null);
 
   useEffect(() => {
     const el = box.current;
@@ -63,6 +66,7 @@ export function Terminal({
     const fit = new FitAddon();
     term.loadAddon(fit);
     term.open(el);
+    xterm.current = term;
     fit.fit();
     const initial = { cols: term.cols, rows: term.rows };
     const socket = terminalSocket(mac, initial.cols, initial.rows);
@@ -162,9 +166,15 @@ export function Terminal({
       subscriptions.forEach((s) => s.dispose());
       socket.onclose = null;
       socket.close();
+      xterm.current = null;
       term.dispose();
     };
   }, [mac, attempt]);
+
+  // The page's scheme changed (chosen, or the system's): the open terminal takes its colours.
+  useEffect(() => {
+    if (xterm.current) xterm.current.options.theme = theme();
+  }, [dark]);
 
   return (
     <div className="panel terminal">

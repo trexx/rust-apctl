@@ -30,36 +30,35 @@
   color-scheme: light;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #12151b;
-    --panel: #1a1f27;
-    --text: #e6e9ef;
-    --text-muted: #9aa3b2;
-    --border: #2a313c;
-    --grid: rgba(154, 163, 178, 0.14);
-    --accent: #6f9cf0;
-    --good: #45c08a;
-    --warn: #e2a73b;
-    --bad: #ef6a6a;
-    --info-bg: #1b2638;
-    --warn-bg: #2d2617;
-    --bad-bg: #331d1f;
-    /* The dark palette's colours are light: white on them is hard to read. */
-    --on-accent: #12151b;
-    --on-status: #12151b;
-    --c-blue: #6f9cf0;
-    --c-orange: #f0995a;
-    --c-green: #45c08a;
-    --c-purple: #a585e3;
-    --c-red: #ef6a6a;
-    --c-teal: #4cc0d4;
-    --c-olive: #a3c060;
-    --c-steel: #72b3c4;
-    --c-pink: #d29ad2;
-    --c-grey: #9aa3b2;
-    color-scheme: dark;
-  }
+/* Dark: the system's scheme, or the one chosen in this browser (theme.ts sets data-theme, index.html before the first paint). */
+:root[data-theme="dark"] {
+  --bg: #12151b;
+  --panel: #1a1f27;
+  --text: #e6e9ef;
+  --text-muted: #9aa3b2;
+  --border: #2a313c;
+  --grid: rgba(154, 163, 178, 0.14);
+  --accent: #6f9cf0;
+  --good: #45c08a;
+  --warn: #e2a73b;
+  --bad: #ef6a6a;
+  --info-bg: #1b2638;
+  --warn-bg: #2d2617;
+  --bad-bg: #331d1f;
+  /* The dark palette's colours are light: white on them is hard to read. */
+  --on-accent: #12151b;
+  --on-status: #12151b;
+  --c-blue: #6f9cf0;
+  --c-orange: #f0995a;
+  --c-green: #45c08a;
+  --c-purple: #a585e3;
+  --c-red: #ef6a6a;
+  --c-teal: #4cc0d4;
+  --c-olive: #a3c060;
+  --c-steel: #72b3c4;
+  --c-pink: #d29ad2;
+  --c-grey: #9aa3b2;
+  color-scheme: dark;
 }
 
 * {
@@ -1357,7 +1356,8 @@ td .tag {
 .bell-wrap {
   position: relative;
 }
-.bell {
+.bell,
+.theme-btn {
   position: relative;
   display: inline-flex;
   align-items: center;
@@ -1370,7 +1370,8 @@ td .tag {
   color: var(--text-muted);
   cursor: pointer;
 }
-.bell:hover {
+.bell:hover,
+.theme-btn:hover {
   color: var(--text);
 }
 .bell-bad {

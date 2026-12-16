@@ -5,7 +5,6 @@ import {
   useLayoutEffect,
   useRef,
   useState,
-  useSyncExternalStore,
 } from "react";
 import type { CSSProperties } from "react";
 import uPlot from "uplot";
@@ -13,6 +12,7 @@ import "uplot/dist/uPlot.min.css";
 import { isFixed, spanBounds } from "../api";
 import type { TimeSpan } from "../api";
 import { dayTime, typicalStep } from "../format";
+import { useDarkMode } from "../theme";
 import { SpanContext, ZoomContext } from "./span";
 import { placeTip } from "./tip";
 
@@ -98,25 +98,6 @@ const sameData = (a: Drawn | null, b: Drawn) =>
   a.values.length === b.values.length &&
   a.values.every((v, i) => v === b.values[i] && a.scales[i] === b.scales[i]);
 
-/** Whether the page is in dark mode, kept once for all charts: one
- *  media-query listener while any chart is shown, not one per chart. */
-const darkQuery = window.matchMedia("(prefers-color-scheme: dark)");
-const darkListeners = new Set<() => void>();
-const onDarkChange = () => darkListeners.forEach((l) => l());
-const subscribeDark = (onChange: () => void) => {
-  if (darkListeners.size === 0)
-    darkQuery.addEventListener("change", onDarkChange);
-  darkListeners.add(onChange);
-  return () => {
-    darkListeners.delete(onChange);
-    if (darkListeners.size === 0)
-      darkQuery.removeEventListener("change", onDarkChange);
-  };
-};
-const readDark = () => darkQuery.matches;
-
-/** Whether the page is in dark mode now, following changes. */
-const useDarkMode = () => useSyncExternalStore(subscribeDark, readDark);
 
 export interface ChartProps {
   title: string;
