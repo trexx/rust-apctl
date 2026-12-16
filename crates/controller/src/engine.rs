@@ -1988,6 +1988,7 @@ impl Engine {
             live.known_devices.values_mut().for_each(|k| k.last_seen += by);
             live.clients.values_mut().for_each(|c| (c.first_seen, c.last_seen) = (c.first_seen + by, c.last_seen + by));
             live.scans.values_mut().filter(|s| j.before(s.started)).for_each(|s| s.started += by);
+            live.full_scans.values_mut().for_each(|s| s.shift(by, |t| j.before(t)));
         }
     }
 
@@ -2047,6 +2048,7 @@ impl Engine {
         }
         for mac in &offline {
             crate::actions::drop_online_only(&mut live, mac);
+            events.extend(crate::fullscan::went_offline(&mut live.full_scans, *mac, now));
         }
         // A client is gone when its AP has reported a full client list since it was
         // last seen and the grace period has passed, or when its AP went offline.

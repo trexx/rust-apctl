@@ -40,8 +40,12 @@ pub const STUCK_AFTER_RESULTS: Ts = 120;
 pub const STUCK_AFTER: Ts = 600;
 /// A scan asked for and neither seen running nor with results this long after: it did not start.
 pub const NOT_STARTED_AFTER: Ts = 120;
-/// A radio's results, dated from the age the AP gives (to the second, a second or two off
-/// from one inform to the next), count as this scan's from this long before it began.
+/// A radio's results are dated from the age the AP gives, to the second and a second or
+/// two off from one inform to the next. For a scan apctl asked for, results count as its
+/// from this long before the request (the AP has the command only with its next reply,
+/// so none earlier is its); for one found running, whose start is not known, from this
+/// long before it was first seen, and until this long after it ended.
+const ROUNDING: Ts = 2;
 const SLACK: Ts = 30;
 
 /// Where a full scan of one AP is.
@@ -84,11 +88,25 @@ impl FullScan {
         self.asked.or(self.started)
     }
 
+    /// The earliest a radio's results can be this scan's (see `SLACK`).
+    fn earliest(&self) -> Option<Ts> {
+        self.asked.map(|a| a - ROUNDING).or(self.started.map(|s| s - SLACK))
+    }
+
     /// Whether a radio's results dated `at` are this scan's: it ran (it was seen running,
     /// or its results came), and `at` falls between its start and its end.
     pub fn covers(&self, at: Ts) -> bool {
         let ran = self.started.is_some() || self.results.is_some();
-        ran && self.from().is_some_and(|f| at >= f - SLACK) && self.ended.is_none_or(|e| at <= e + SLACK)
+        ran && self.earliest().is_some_and(|f| at >= f) && self.ended.is_none_or(|e| at <= e + SLACK)
+    }
+
+    /// Its times moved by `by` (the clock set back), those `moved` says the jump covers.
+    pub fn shift(&mut self, by: Ts, moved: impl Fn(Ts) -> bool) {
+        for t in [&mut self.asked, &mut self.started, &mut self.results, &mut self.ended].into_iter().flatten() {
+            if moved(*t) {
+                *t += by;
+            }
+        }
     }
 }
 
@@ -152,23 +170,41 @@ pub fn ask(live: &mut Live, mac: Mac, system_cfg: String, now: Ts) -> Result<(),
     Ok(())
 }
 
-/// Whether every radio the inform lists has results newer than `since` (less the slack).
-fn results_since(inform: &Value, ts: Ts, since: Ts) -> bool {
-    let radios = inform["radio_table"].as_array().map_or(&[][..], Vec::as_slice);
-    !radios.is_empty() && radios.iter().all(|r| r["spectrum_table_time"].as_i64().is_some_and(|age| ts - age >= since - SLACK))
+/// Whether every radio the inform lists with results has them from `earliest` on (a radio
+/// without any, one switched off say, is not waited for).
+fn results_since(inform: &Value, ts: Ts, earliest: Ts) -> bool {
+    let mut ages = inform["radio_table"].as_array().into_iter().flatten().filter_map(|r| r["spectrum_table_time"].as_i64()).peekable();
+    ages.peek().is_some() && ages.all(|age| ts - age >= earliest)
+}
+
+/// The event saying how the AP's full scan ended (or that it is stuck), at `ts`.
+fn event(kind: EventKind, mac: Mac, ts: Ts, s: &FullScan) -> Event {
+    let mut data = json!({ "asked": s.asked.is_some() });
+    if let Some(f) = s.from() {
+        data["seconds"] = json!(ts - f);
+    }
+    Event::device(ts, kind, mac, data)
+}
+
+/// The AP went offline (`ts`): its scan, if not over, is no longer followed. One asked for
+/// and not seen running did not start (its event); one running is dropped, and taken up
+/// again if the AP is back with it still running.
+pub fn went_offline(scans: &mut HashMap<Mac, FullScan>, mac: Mac, ts: Ts) -> Option<Event> {
+    let s = scans.get_mut(&mac).filter(|s| s.busy())?;
+    if s.state == State::Asked {
+        s.ended = Some(ts);
+        s.state = State::NotStarted;
+        return Some(event(EventKind::ApFullScanFailed, mac, ts, s));
+    }
+    scans.remove(&mac);
+    None
 }
 
 /// Follows the AP's full scan from one of its full informs (`ts` its time): returns the
 /// events of what changed (over, stuck, or not started).
 pub fn observe(scans: &mut HashMap<Mac, FullScan>, mac: Mac, ts: Ts, inform: &Value) -> Vec<Event> {
     let running = reports_scanning(inform);
-    let event = |kind: EventKind, s: &FullScan| {
-        let mut data = json!({ "asked": s.asked.is_some() });
-        if let Some(f) = s.from() {
-            data["seconds"] = json!(ts - f);
-        }
-        Event::device(ts, kind, mac, data)
-    };
+    let event = |kind: EventKind, s: &FullScan| event(kind, mac, ts, s);
     let Some(s) = scans.get_mut(&mac).filter(|s| s.busy()) else {
         // One apctl did not ask for, or asked before it restarted: followed from now.
         if running {
@@ -176,8 +212,7 @@ pub fn observe(scans: &mut HashMap<Mac, FullScan>, mac: Mac, ts: Ts, inform: &Va
         }
         return vec![];
     };
-    let since = s.from().unwrap_or(ts);
-    let done = results_since(inform, ts, since);
+    let done = results_since(inform, ts, s.earliest().unwrap_or(ts));
     if running {
         if s.started.is_none() {
             s.started = Some(ts);
@@ -321,6 +356,55 @@ mod tests {
         observe(&mut s, mac(), 1010, &inform(true, 1010, &[1005, 500]));
         assert!(observe(&mut s, mac(), 1010 + STUCK_AFTER - 1, &inform(true, 1609, &[1005, 500])).is_empty());
         assert_eq!(kinds(observe(&mut s, mac(), 1010 + STUCK_AFTER, &inform(true, 1610, &[1005, 500]))), [EventKind::ApFullScanStuck]);
+    }
+
+    #[test]
+    fn results_from_before_the_request_are_not_its() {
+        // A quick scan's results from 10 s before Full scan was pressed: the AP had no command yet.
+        let mut s = asked(1000);
+        assert!(observe(&mut s, mac(), 1010, &inform(false, 1010, &[990, 990])).is_empty());
+        assert_eq!(s[&mac()].state, State::Asked);
+        assert!(!s[&mac()].covers(990));
+        // Its own, a second off by the AP's rounding, are.
+        assert_eq!(kinds(observe(&mut s, mac(), 1060, &inform(false, 1060, &[999, 1050]))), [EventKind::ApFullScanDone]);
+    }
+
+    #[test]
+    fn a_radio_without_results_is_not_waited_for() {
+        let mut s = asked(1000);
+        let mut p = inform(false, 1060, &[1050]);
+        p["radio_table"].as_array_mut().unwrap().push(json!({ "radio": "ng" }));
+        assert_eq!(kinds(observe(&mut s, mac(), 1060, &p)), [EventKind::ApFullScanDone]);
+        let none = json!({ "spectrum_scanning": false, "radio_table": [{ "radio": "ng" }] });
+        let mut s = asked(1000);
+        assert!(observe(&mut s, mac(), 1060, &none).is_empty(), "no results at all: not done");
+    }
+
+    #[test]
+    fn an_ap_gone_offline_leaves_its_scan() {
+        let mut s = asked(1000);
+        let ev = went_offline(&mut s, mac(), 1100).unwrap();
+        assert_eq!(ev.kind, EventKind::ApFullScanFailed);
+        assert_eq!((s[&mac()].state, s[&mac()].ended), (State::NotStarted, Some(1100)));
+        assert!(went_offline(&mut s, mac(), 1200).is_none(), "over: nothing more");
+        // One running is dropped, and taken up again if the AP is back still running it.
+        let mut s = asked(1000);
+        observe(&mut s, mac(), 1010, &inform(true, 1010, &[500]));
+        assert!(went_offline(&mut s, mac(), 1100).is_none());
+        assert!(s.is_empty());
+        observe(&mut s, mac(), 1200, &inform(true, 1200, &[500]));
+        assert_eq!((s[&mac()].asked, s[&mac()].state), (None, State::Scanning));
+    }
+
+    #[test]
+    fn a_clock_set_back_moves_the_scans_times() {
+        let mut s = asked(10_000);
+        observe(&mut s, mac(), 10_010, &inform(true, 10_010, &[500]));
+        let f = s.get_mut(&mac()).unwrap();
+        f.shift(-3600, |t| t >= 10_005);
+        assert_eq!((f.asked, f.started), (Some(10_000), Some(6_410)), "only the times the jump covers");
+        // Counted on the clock set back: stuck ten minutes after it was first seen, not an hour later.
+        assert_eq!(kinds(observe(&mut s, mac(), 6_410 + STUCK_AFTER, &inform(true, 7_010, &[500]))), [EventKind::ApFullScanStuck]);
     }
 
     #[test]
