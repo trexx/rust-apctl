@@ -42,9 +42,9 @@ pub const STUCK_AFTER: Ts = 600;
 pub const NOT_STARTED_AFTER: Ts = 120;
 /// A radio's results are dated from the age the AP gives, to the second and a second or
 /// two off from one inform to the next. For a scan apctl asked for, results count as its
-/// from `ROUNDING` before the request (the AP has the command only with its next reply,
-/// so none earlier is its); for one found running, whose start is not known, from `SLACK`
-/// before it was first seen. Either way until `ROUNDING` after it ended: it ends at the
+/// from `ROUNDING` before its command was sent (none while it waits to be: a scan the AP
+/// runs on its own meanwhile is not this one); for one found running, whose start is not
+/// known, from `SLACK` before it was first seen. Either way until `ROUNDING` after it ended: it ends at the
 /// first inform that shows it over (or its AP offline), so no later results are its.
 const ROUNDING: Ts = 2;
 const SLACK: Ts = 30;
@@ -71,6 +71,9 @@ pub struct FullScan {
     /// When apctl asked for it; none for one found running (asked before a restart of
     /// apctl, or by another controller).
     pub asked: Option<Ts>,
+    /// When its command went out, with a reply to the AP (it goes with the AP's next
+    /// inform, after any queued before it): its results are made from then on.
+    pub sent: Option<Ts>,
     /// The first inform marking it running.
     pub started: Option<Ts>,
     /// The first inform with every radio's results from it.
@@ -95,7 +98,10 @@ impl FullScan {
 
     /// The earliest a radio's results can be this scan's (see `SLACK`).
     fn earliest(&self) -> Option<Ts> {
-        self.asked.map(|a| a - ROUNDING).or(self.started.map(|s| s - SLACK))
+        match self.asked {
+            Some(_) => self.sent.map(|s| s - ROUNDING),
+            None => self.started.map(|s| s - SLACK),
+        }
     }
 
     /// Whether a radio's results dated `at` are this scan's: it ran (it was seen running,
@@ -107,11 +113,27 @@ impl FullScan {
 
     /// Its times moved by `by` (the clock set back), those `moved` says the jump covers.
     pub fn shift(&mut self, by: Ts, moved: impl Fn(Ts) -> bool) {
-        for t in [&mut self.asked, &mut self.started, &mut self.results, &mut self.ended].into_iter().flatten() {
+        for t in [&mut self.asked, &mut self.sent, &mut self.started, &mut self.results, &mut self.ended].into_iter().flatten() {
             if moved(*t) {
                 *t += by;
             }
         }
+    }
+}
+
+/// Whether the AP's full scan is asked for or running, not stuck (about a minute): a
+/// Channel AI run and a firmware upgrade wait for it. A stuck one is not waited for: it
+/// lasts until the AP restarts, which an upgrade does.
+pub fn under_way(live: &Live, mac: &Mac) -> bool {
+    live.full_scans.get(mac).is_some_and(|f| matches!(f.state, State::Asked | State::Scanning))
+}
+
+/// The AP's full scan's command goes out now (`ts`), with a reply to it.
+pub fn sent(live: &mut Live, mac: &Mac, cmd: &Value, ts: Ts) {
+    if cmd["cmd"] == "spectrum-scan"
+        && let Some(f) = live.full_scans.get_mut(mac).filter(|f| f.state == State::Asked)
+    {
+        f.sent.get_or_insert(ts);
     }
 }
 
@@ -175,7 +197,7 @@ pub fn ask(live: &mut Live, mac: Mac, system_cfg: String, now: Ts) -> Result<(),
         return Err(why);
     }
     crate::actions::queue(live, mac, json!({ "_type": "cmd", "cmd": "spectrum-scan", "spectrum-cfg": system_cfg }));
-    live.full_scans.insert(mac, FullScan { asked: Some(now), started: None, results: None, ended: None, state: State::Asked });
+    live.full_scans.insert(mac, FullScan { asked: Some(now), sent: None, started: None, results: None, ended: None, state: State::Asked });
     Ok(())
 }
 
@@ -236,7 +258,7 @@ pub fn observe(scans: &mut HashMap<Mac, FullScan>, mac: Mac, ts: Ts, inform: &Va
     let Some(s) = scans.get_mut(&mac).filter(|s| s.busy()) else {
         // One apctl did not ask for, or asked before it restarted: followed from now.
         if running {
-            scans.insert(mac, FullScan { asked: None, started: Some(ts), results: None, ended: None, state: State::Scanning });
+            scans.insert(mac, FullScan { asked: None, sent: None, started: Some(ts), results: None, ended: None, state: State::Scanning });
         }
         return vec![];
     };
@@ -292,7 +314,7 @@ mod tests {
     }
 
     fn asked(at: Ts) -> HashMap<Mac, FullScan> {
-        HashMap::from([(mac(), FullScan { asked: Some(at), started: None, results: None, ended: None, state: State::Asked })])
+        HashMap::from([(mac(), FullScan { asked: Some(at), sent: Some(at), started: None, results: None, ended: None, state: State::Asked })])
     }
 
     fn kinds(ev: Vec<Event>) -> Vec<EventKind> {
@@ -429,6 +451,26 @@ mod tests {
         let none = json!({ "spectrum_scanning": false, "radio_table": [{ "radio": "ng" }] });
         let mut s = asked(1000);
         assert!(observe(&mut s, mac(), 1060, &none).is_empty(), "no results at all: not done");
+    }
+
+    #[test]
+    fn results_count_only_from_when_the_command_went_out() {
+        // Asked at 1000; the AP's next inform, and the command with its reply, at 1080.
+        let mut s = asked(1000);
+        s.get_mut(&mac()).unwrap().sent = None;
+        assert!(observe(&mut s, mac(), 1050, &inform(false, 1050, &[1020, 1020])).is_empty(), "its own scan meanwhile is not this one");
+        assert_eq!(s[&mac()].state, State::Asked);
+        let mut live = Live { full_scans: s, ..Default::default() };
+        sent(&mut live, &mac(), &json!({ "cmd": "kick-sta" }), 1070);
+        assert_eq!(live.full_scans[&mac()].sent, None, "another command");
+        sent(&mut live, &mac(), &json!({ "cmd": "spectrum-scan" }), 1080);
+        sent(&mut live, &mac(), &json!({ "cmd": "spectrum-scan" }), 1090);
+        assert_eq!(live.full_scans[&mac()].sent, Some(1080));
+        assert!(under_way(&live, &mac()));
+        let mut s = live.full_scans;
+        assert_eq!(kinds(observe(&mut s, mac(), 1140, &inform(false, 1140, &[1100, 1120]))), [EventKind::ApFullScanDone]);
+        let live = Live { full_scans: s, ..Default::default() };
+        assert!(!under_way(&live, &mac()));
     }
 
     #[test]

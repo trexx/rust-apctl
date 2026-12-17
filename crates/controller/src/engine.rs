@@ -474,18 +474,23 @@ fn scan_key(c: &crate::model::SpectrumSample) -> ScanKey {
 /// at `ts`) since the AP's last one (`old`, at its time): the end of a quick scan,
 /// however it was asked for. A full scan's results have their own event (see `fullscan`).
 fn scans_renewed(ts: Ts, mac: Mac, (old, old_ts): (&Value, Ts), new: &Value, full_scan: Option<&crate::fullscan::FullScan>) -> Vec<Event> {
-    // When the radio's results were made: `spectrum_table_time` is their age.
-    let made = |p: &Value, at: Ts, radio: &str| crate::settings::inform_radio(p, radio)?["spectrum_table_time"].as_i64().map(|age| at - age);
-    new["radio_table"]
-        .as_array()
+    // When each radio's newest results were made (`spectrum_table_time` is their age), a
+    // radio listed more than once judged by its newest.
+    let made = |p: &Value, at: Ts| {
+        let mut out: std::collections::BTreeMap<String, Ts> = std::collections::BTreeMap::new();
+        for r in p["radio_table"].as_array().into_iter().flatten() {
+            if let (Some(radio), Some(age)) = (r["radio"].as_str(), r["spectrum_table_time"].as_i64()) {
+                let e = out.entry(radio.to_string()).or_insert(at - age);
+                *e = (*e).max(at - age);
+            }
+        }
+        out
+    };
+    let before = made(old, old_ts);
+    made(new, ts)
         .into_iter()
-        .flatten()
-        .filter_map(|r| {
-            let radio = r["radio"].as_str()?;
-            let now = made(new, ts, radio)?;
-            let renewed = made(old, old_ts, radio).is_none_or(|before| now > before + SCAN_TIME_SLACK);
-            (renewed && !full_scan.is_some_and(|f| f.covers(now))).then(|| Event::device(ts, EventKind::ApScanDone, mac, json!({ "radio": radio })))
-        })
+        .filter(|(radio, now)| before.get(radio).is_none_or(|b| *now > b + SCAN_TIME_SLACK) && !full_scan.is_some_and(|f| f.covers(*now)))
+        .map(|(radio, _)| Event::device(ts, EventKind::ApScanDone, mac, json!({ "radio": radio })))
         .collect()
 }
 /// The longest interval a multicast rate is worked out over: a client's or a
@@ -1997,9 +2002,11 @@ impl Engine {
             live.clients.values_mut().for_each(|c| (c.first_seen, c.last_seen) = (c.first_seen + by, c.last_seen + by));
             live.scans.values_mut().filter(|s| j.before(s.started)).for_each(|s| s.started += by);
         }
-        // Either way, as the upgrade's deadline: a clock set ahead must not make a scan
-        // look stuck, nor one asked for look as if it never started.
-        live.full_scans.values_mut().for_each(|s| s.shift(by, |t| j.before(t)));
+        // Either way, by the step of the wall clock alone: a clock set ahead must not make a
+        // scan look stuck, nor one asked for look as if it never started; but a suspend is
+        // time the AP's scan ran on (its results are dated by their age, in real time), as
+        // for the APs' uptimes.
+        live.full_scans.values_mut().for_each(|s| s.shift(step, |t| j.before(t)));
     }
 
     /// Time-based transitions: APs going quiet and clients disappearing.
@@ -4564,7 +4571,7 @@ mod tests {
         // A full scan measures every width, changed or not.
         h.live.write().unwrap().full_scans.insert(
             AP1.parse().unwrap(),
-            crate::fullscan::FullScan { asked: Some(39_900), started: Some(39_910), results: None, ended: None, state: crate::fullscan::State::Scanning },
+            crate::fullscan::FullScan { sent: Some(39_900), asked: Some(39_900), started: Some(39_910), results: None, ended: None, state: crate::fullscan::State::Scanning },
         );
         feed(&mut h, 40_000, 60, &both);
         assert_eq!(rows(&h), [(36, 20, 39_940), (40, 20, 39_940), (36, 80, 39_940), (52, 80, 39_940)]);
@@ -4595,6 +4602,23 @@ mod tests {
         assert_eq!(scans(&mut h), 0, "the same results (their age a second off)");
         feed(&mut h, 10_020, &[("ng", 521), ("na", 5)]);
         assert_eq!(scans(&mut h), 1, "5 GHz scanned");
+        // A radio listed twice, its first entry the older: one event, by its newest results.
+        let mut p = inform(AP1, 1000 + 10_022, &[]);
+        p["radio_table"] = json!([
+            { "radio": "na", "spectrum_table_time": 600, "spectrum_table": [{ "channel": 36, "width": 20, "utilization": 1 }] },
+            { "radio": "na", "spectrum_table_time": 7, "spectrum_table": [{ "channel": 36, "width": 20, "utilization": 1 }] },
+            { "radio": "ng", "spectrum_table_time": 523, "spectrum_table": [{ "channel": 1, "width": 20, "utilization": 1 }] },
+        ]);
+        h.engine.handle(Input::Inform { ts: 10_022, payload: p });
+        assert_eq!(scans(&mut h), 0, "the same 5 GHz results as before (newest), listed twice");
+        let mut p = inform(AP1, 1000 + 10_023, &[]);
+        p["radio_table"] = json!([
+            { "radio": "na", "spectrum_table_time": 600, "spectrum_table": [{ "channel": 36, "width": 20, "utilization": 1 }] },
+            { "radio": "na", "spectrum_table_time": 1, "spectrum_table": [{ "channel": 36, "width": 20, "utilization": 1 }] },
+            { "radio": "ng", "spectrum_table_time": 524, "spectrum_table": [{ "channel": 1, "width": 20, "utilization": 1 }] },
+        ]);
+        h.engine.handle(Input::Inform { ts: 10_023, payload: p });
+        assert_eq!(scans(&mut h), 0, "made 10_022, within the slack of 10_015");
         // The AP's per-channel notices are not events.
         let n = json!({ "mac": AP1, "notif_reason": "event", "notif_payload": { "event_string": "EVT_AP_QuickScanEvent" } });
         h.engine.handle(Input::Inform { ts: 10_025, payload: n });
@@ -4602,10 +4626,41 @@ mod tests {
         // A full scan's results have their own event.
         h.live.write().unwrap().full_scans.insert(
             AP1.parse().unwrap(),
-            crate::fullscan::FullScan { asked: Some(10_025), started: Some(10_030), results: None, ended: None, state: crate::fullscan::State::Scanning },
+            crate::fullscan::FullScan { sent: Some(10_025), asked: Some(10_025), started: Some(10_030), results: None, ended: None, state: crate::fullscan::State::Scanning },
         );
         feed(&mut h, 10_060, &[("ng", 10), ("na", 5)]);
         assert_eq!(scans(&mut h), 0);
+    }
+
+    #[test]
+    fn a_full_scan_runs_on_across_a_suspend_and_a_clock_set_ahead_moves_it() {
+        let mut h = harness();
+        let clocks = Clocks::on(&mut h.engine, 10_000);
+        let ap: Mac = AP1.parse().unwrap();
+        // At `wall` (`mono` seconds of the monotonic clock), an inform: running or not, results `age` seconds old.
+        let feed = |h: &mut Harness, wall: Ts, mono: u64, running: bool, age: i64| {
+            clocks.set(wall, mono);
+            let mut p = inform(AP1, wall - 9_000, &[]);
+            p["spectrum_scanning"] = json!(running);
+            p["radio_table"] = json!([{ "radio": "na", "spectrum_table_time": age, "spectrum_table": [{ "channel": 36, "width": 80, "utilization": 1 }] }]);
+            h.engine.handle(Input::Inform { ts: wall, payload: p });
+        };
+        feed(&mut h, 10_000, 0, false, 5_000);
+        let f = crate::fullscan::FullScan { asked: Some(10_000), sent: Some(10_005), started: None, results: None, ended: None, state: crate::fullscan::State::Asked };
+        h.live.write().unwrap().full_scans.insert(ap, f.clone());
+        // The host sleeps ten minutes; the AP scanned at 10_060, in real time.
+        clocks.sleep(600);
+        feed(&mut h, 10_610, 10, false, 550);
+        let live = h.live.read().unwrap();
+        assert_eq!((live.full_scans[&ap].state, live.full_scans[&ap].sent), (crate::fullscan::State::Done, Some(10_005)), "its results are its: not moved");
+        drop(live);
+        // The clock set an hour ahead (no suspend) while one runs: moved with it, not stuck.
+        let f = crate::fullscan::FullScan { asked: Some(10_620), sent: Some(10_620), started: Some(10_625), ..f };
+        h.live.write().unwrap().full_scans.insert(ap, crate::fullscan::FullScan { state: crate::fullscan::State::Scanning, ..f });
+        feed(&mut h, 10_630, 20, true, 570);
+        feed(&mut h, 14_235, 25, true, 575);
+        let live = h.live.read().unwrap();
+        assert_eq!((live.full_scans[&ap].state, live.full_scans[&ap].started), (crate::fullscan::State::Scanning, Some(14_225)));
     }
 
     #[test]
@@ -4617,7 +4672,7 @@ mod tests {
             let mut live = h.live.write().unwrap();
             crate::actions::queue(&mut live, ap, json!({ "_type": "cmd", "cmd": "kick-sta", "mac": C1 }));
             crate::actions::queue(&mut live, ap, json!({ "_type": "cmd", "cmd": "spectrum-scan", "spectrum-cfg": "" }));
-            let f = crate::fullscan::FullScan { asked: Some(10_000), started: None, results: None, ended: None, state: crate::fullscan::State::Asked };
+            let f = crate::fullscan::FullScan { sent: None, asked: Some(10_000), started: None, results: None, ended: None, state: crate::fullscan::State::Asked };
             live.full_scans.insert(ap, f);
         }
         h.engine.handle(Input::Inform { ts: 10_000 + crate::fullscan::NOT_STARTED_AFTER, payload: inform(AP1, 11_120, &[]) });

@@ -427,9 +427,12 @@ impl Active {
         // firmware upgrade. Writing only to take a command or an upgrade.
         let (queued, force, state, n_devices, upgrade) = {
             let live = self.live.read().unwrap();
-            (live.commands.contains_key(&mac), live.reprovision.contains(&mac), live.state.clone(), live.devices.len(), live.firmware.queued_for(&mac))
+            // An upgrade waits out a full scan under way (its restart would cut it short;
+            // a stuck one it ends): the turn waits long enough (`firmware::TURN_WAIT`).
+            let upgrade = live.firmware.queued_for(&mac) && !crate::fullscan::under_way(&live, &mac);
+            (live.commands.contains_key(&mac), live.reprovision.contains(&mac), live.state.clone(), live.devices.len(), upgrade)
         };
-        if queued && let Some(cmd) = self.queued_command(mac, &server_time) {
+        if queued && let Some(cmd) = self.queued_command(ts, mac, &server_time) {
             return cmd;
         }
         let Some(state) = state else {
@@ -476,8 +479,13 @@ impl Active {
     }
 
     /// The next queued command (restart, locate, kick...): it goes before anything else.
-    fn queued_command(&self, mac: Mac, server_time: &str) -> Option<Value> {
-        let mut cmd = crate::actions::next(&mut self.live.write().unwrap(), &mac)?;
+    fn queued_command(&self, ts: Ts, mac: Mac, server_time: &str) -> Option<Value> {
+        let mut cmd = {
+            let mut live = self.live.write().unwrap();
+            let cmd = crate::actions::next(&mut live, &mac)?;
+            crate::fullscan::sent(&mut live, &mac, &cmd, ts);
+            cmd
+        };
         cmd["server_time_in_utc"] = json!(server_time);
         tracing::info!("{mac}: sending {} {}", cmd["_type"], cmd["cmd"]);
         Some(cmd)
@@ -1004,7 +1012,13 @@ mod tests {
         // An AP whose config is out of date gets the config first.
         let (_, reply) = inform_as_ap(&rig, &ap_payload("1111111111111111"), KEY, GCM_ZLIB).await;
         assert_eq!(reply.unwrap().1["_type"], "setparam");
-        // Config current: now the upgrade.
+        // Config current, but a full scan under way: the upgrade waits it out.
+        let scan = |state| crate::fullscan::FullScan { asked: Some(1), sent: Some(1), started: Some(2), results: None, ended: None, state };
+        rig.live.write().unwrap().full_scans.insert(AP.parse().unwrap(), scan(crate::fullscan::State::Scanning));
+        let (_, reply) = inform_as_ap(&rig, &ap_payload(&version), KEY, GCM_ZLIB).await;
+        assert_eq!(reply.unwrap().1["_type"], "noop");
+        // A stuck one does not hold it (its restart is what ends it): now the upgrade.
+        rig.live.write().unwrap().full_scans.insert(AP.parse().unwrap(), scan(crate::fullscan::State::Stuck));
         let (_, reply) = inform_as_ap(&rig, &ap_payload(&version), KEY, GCM_ZLIB).await;
         let reply = reply.unwrap().1;
         assert_eq!((reply["_type"].as_str(), reply["version"].as_str(), reply["md5sum"].as_str()), (Some("upgrade"), Some("8.8.12.20200"), Some("abc")));
@@ -1026,12 +1040,19 @@ mod tests {
         {
             let mut live = rig.live.write().unwrap();
             crate::actions::queue(&mut live, ap, json!({ "_type": "cmd", "cmd": "set-locate" }));
+            crate::actions::queue(&mut live, ap, json!({ "_type": "cmd", "cmd": "spectrum-scan", "spectrum-cfg": "" }));
             crate::actions::queue(&mut live, ap, json!({ "_type": "reboot", "reboot_type": "soft" }));
+            let f = crate::fullscan::FullScan { asked: Some(1), sent: None, started: None, results: None, ended: None, state: crate::fullscan::State::Asked };
+            live.full_scans.insert(ap, f);
         }
         let (_, reply) = inform_as_ap(&rig, &ap_payload("1111111111111111"), KEY, GCM_ZLIB).await;
         let reply = reply.unwrap().1;
         assert_eq!((reply["_type"].as_str(), reply["cmd"].as_str()), (Some("cmd"), Some("set-locate")));
         assert!(reply["server_time_in_utc"].is_string());
+        assert_eq!(rig.live.read().unwrap().full_scans[&ap].sent, None, "the full scan's command not sent yet");
+        let (_, reply) = inform_as_ap(&rig, &ap_payload("1111111111111111"), KEY, GCM_ZLIB).await;
+        assert_eq!(reply.unwrap().1["cmd"], "spectrum-scan");
+        assert!(rig.live.read().unwrap().full_scans[&ap].sent.is_some(), "its results count from now");
         let (_, reply) = inform_as_ap(&rig, &ap_payload("1111111111111111"), KEY, GCM_ZLIB).await;
         assert_eq!(reply.unwrap().1["reboot_type"], "soft");
         let (_, reply) = inform_as_ap(&rig, &ap_payload("1111111111111111"), KEY, GCM_ZLIB).await;

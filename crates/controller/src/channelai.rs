@@ -244,13 +244,19 @@ pub fn check_scans(live: &mut Live, now: Ts) {
     });
 }
 
+/// Whether a scan is running whose results a plan must not weigh half made: a quick scan,
+/// or a full scan asked for or running (see `fullscan::under_way`).
+fn scans_running(live: &Live) -> bool {
+    !live.scans.is_empty() || live.full_scans.keys().any(|m| crate::fullscan::under_way(live, m))
+}
+
 /// Waits (up to the timeout) until no scan is running.
 async fn wait_for_scans(s: &AppState) {
     for _ in 0..(SCAN_TIMEOUT / 2 + 5) {
         {
             let mut live = s.live.write().unwrap();
             check_scans(&mut live, clock::now_ts());
-            if live.scans.is_empty() {
+            if !scans_running(&live) {
                 return;
             }
         }
@@ -1193,6 +1199,25 @@ mod tests {
             assert!(set_channels(&mut s, "ng", &[Move::to(mac.parse().unwrap(), 11)], &HashSet::new()).unwrap_err().contains("IoT"), "{mac}");
         }
         set_channels(&mut s, "na", &[Move::to("02-00-00-00-00-01".parse().unwrap(), 36)], &HashSet::new()).unwrap();
+    }
+
+    #[test]
+    fn a_run_waits_for_a_full_scan_under_way_but_not_a_stuck_one() {
+        let mut live = Live::default();
+        let ap: Mac = "02:00:00:00:00:01".parse().unwrap();
+        assert!(!scans_running(&live));
+        let scan = |state| crate::fullscan::FullScan { asked: Some(1), sent: Some(1), started: None, results: None, ended: None, state };
+        for (state, waits) in [
+            (crate::fullscan::State::Asked, true),
+            (crate::fullscan::State::Scanning, true),
+            (crate::fullscan::State::Stuck, false),
+            (crate::fullscan::State::Done, false),
+        ] {
+            live.full_scans.insert(ap, scan(state));
+            assert_eq!(scans_running(&live), waits, "{state:?}");
+        }
+        live.scans.insert(ap, Scan { band: "na", started: 1, seen_scanning: false });
+        assert!(scans_running(&live), "a quick scan");
     }
 
     #[test]

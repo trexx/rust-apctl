@@ -801,6 +801,8 @@ export type FullScanState = "asked" | "scanning" | "stuck" | "done" | "not_start
  */
 export interface FullScan {
   asked: number | null;
+  /** When its command went out, with the AP's next inform reply. */
+  sent: number | null;
   started: number | null;
   results: number | null;
   ended: number | null;
