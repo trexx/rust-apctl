@@ -43,12 +43,15 @@ pub const STUCK_AFTER: Ts = 600;
 pub const NOT_STARTED_AFTER: Ts = 120;
 /// A radio's results are dated from the age the AP gives, to the second and a second or
 /// two off from one inform to the next. For a scan apctl asked for, results count as its
-/// from `ROUNDING` before its command was sent (none while it waits to be: a scan the AP
-/// runs on its own meanwhile is not this one); for one found running, whose start is not
-/// known, from `SLACK` before it was first seen. One asked for that the AP shows running
-/// before its command went out (on its own, or another controller's) is taken as it, and
-/// its command taken back (see [`unsent_but_running`]): as one found running. Either way until `ROUNDING` after it ended: it ends at the
-/// first inform that shows it over (or its AP offline), so no later results are its.
+/// once made more than `ROUNDING` after its command was sent: none made before, however
+/// fresh in the inform its reply carried the command, or dated a little later in the next
+/// (a scan's first results come many seconds after its start); none while it waits to be
+/// sent (a scan the AP runs on its own meanwhile is not this one). For one found running,
+/// whose start is not known, from `SLACK` before it was first seen. One asked for that the
+/// AP shows running before its command went out (on its own, or another controller's) is
+/// taken as it, and its command taken back (see [`unsent_but_running`]): as one found
+/// running. Either way until `ROUNDING` after it ended: it ends at the first inform that
+/// shows it over (or its AP offline), so no later results are its.
 const ROUNDING: Ts = 2;
 const SLACK: Ts = 30;
 
@@ -102,7 +105,7 @@ impl FullScan {
     /// The earliest a radio's results can be this scan's (see `SLACK`).
     fn earliest(&self) -> Option<Ts> {
         match self.sent {
-            Some(s) => Some(s - ROUNDING),
+            Some(s) => Some(s + ROUNDING + 1),
             None => self.started.map(|s| s - SLACK),
         }
     }
@@ -523,6 +526,17 @@ mod tests {
     }
 
     #[test]
+    fn results_made_before_the_command_went_out_are_not_its() {
+        // Its command goes out with the reply to the inform at 1000, which shows both radios'
+        // results just made (the AP's own scan); the next shows them a second later.
+        let mut s = asked(1000);
+        assert!(observe(&mut s, mac(), 1000, &inform(false, 1000, &[1000, 1000])).is_empty());
+        assert!(observe(&mut s, mac(), 1010, &inform(false, 1010, &[1002, 1002])).is_empty(), "dated a little off");
+        assert_eq!(s[&mac()].state, State::Asked);
+        assert_eq!(kinds(observe(&mut s, mac(), 1060, &inform(false, 1060, &[1040, 1045]))), [EventKind::ApFullScanDone]);
+    }
+
+    #[test]
     fn nothing_is_its_before_its_command_went_out() {
         let mut s = asked(1000);
         s.get_mut(&mac()).unwrap().sent = None;
@@ -554,8 +568,8 @@ mod tests {
         assert!(observe(&mut s, mac(), 1010, &inform(false, 1010, &[990, 990])).is_empty());
         assert_eq!(s[&mac()].state, State::Asked);
         assert!(!s[&mac()].covers(990));
-        // Its own, a second off by the AP's rounding, are.
-        assert_eq!(kinds(observe(&mut s, mac(), 1060, &inform(false, 1060, &[999, 1050]))), [EventKind::ApFullScanDone]);
+        // Its own, made after its command went out, are.
+        assert_eq!(kinds(observe(&mut s, mac(), 1060, &inform(false, 1060, &[1010, 1050]))), [EventKind::ApFullScanDone]);
     }
 
     #[test]
