@@ -497,6 +497,7 @@ impl Active {
             // second: dropped, the one running taken as it (`fullscan::unsent_but_running`).
             while cmd["cmd"] == "spectrum-scan" && crate::fullscan::reports_scanning(payload) {
                 tracing::info!("{mac}: running a full scan already, its command not sent");
+                crate::fullscan::taken_as_running(&mut live, &mac, ts);
                 cmd = crate::actions::next(&mut live, &mac)?;
             }
             crate::fullscan::sent(&mut live, &mac, &cmd, ts);
@@ -1097,7 +1098,10 @@ mod tests {
         assert_eq!(reply.unwrap().1["cmd"], "set-locate");
         let live = rig.live.read().unwrap();
         assert!(!live.commands.contains_key(&ap), "the scan's command gone");
-        assert_eq!(live.full_scans[&ap].sent, None, "not sent: the one running is taken as it");
+        let f = &live.full_scans[&ap];
+        assert_eq!(f.sent, None, "not sent: the one running is taken as it");
+        assert_eq!(f.state, crate::fullscan::State::Scanning, "from the reply, whether or not the engine reads the inform");
+        assert!(f.started.is_some());
     }
 
     #[tokio::test]

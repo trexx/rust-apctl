@@ -137,6 +137,16 @@ pub fn stuck(live: &Live, mac: &Mac) -> bool {
     live.full_scans.get(mac).is_some_and(|f| f.state == State::Stuck)
 }
 
+/// The AP's inform at `ts` shows a full scan running while apctl's command for the one asked
+/// for waits (the reply drops it, see `unsent_but_running`): the one running is taken as it,
+/// from now, whether or not the engine reads that inform.
+pub fn taken_as_running(live: &mut Live, mac: &Mac, ts: Ts) {
+    if let Some(f) = live.full_scans.get_mut(mac).filter(|f| f.state == State::Asked && f.sent.is_none()) {
+        f.started.get_or_insert(ts);
+        f.state = State::Scanning;
+    }
+}
+
 /// The AP's full scan's command goes out now (`ts`), with a reply to it.
 pub fn sent(live: &mut Live, mac: &Mac, cmd: &Value, ts: Ts) {
     if cmd["cmd"] == "spectrum-scan"
