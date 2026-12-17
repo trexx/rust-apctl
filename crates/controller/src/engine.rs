@@ -909,7 +909,9 @@ impl Engine {
         let (scan_events, full_scan) = if snap.has_vap_table {
             let mut live = self.live.write().unwrap();
             let ev = crate::fullscan::observe(&mut live.full_scans, mac, ts, &payload);
-            if ev.iter().any(|e| e.kind == EventKind::ApFullScanFailed) {
+            // Given up, or running before its command went out: the command, if still
+            // queued, would start a scan no one follows.
+            if ev.iter().any(|e| e.kind == EventKind::ApFullScanFailed) || crate::fullscan::unsent_but_running(&live, &mac) {
                 crate::fullscan::drop_command(&mut live, &mac);
             }
             (ev, live.full_scans.get(&mac).cloned())
@@ -4680,6 +4682,21 @@ mod tests {
         assert_eq!(live.full_scans[&ap].state, crate::fullscan::State::NotStarted);
         let left: Vec<&str> = live.commands[&ap].iter().filter_map(|c| c["cmd"].as_str()).collect();
         assert_eq!(left, ["kick-sta"], "the scan's command taken back, the others kept");
+        drop(live);
+        // Asked again; the AP shows a full scan running before the command goes out: taken as it.
+        {
+            let mut live = h.live.write().unwrap();
+            crate::actions::queue(&mut live, ap, json!({ "_type": "cmd", "cmd": "spectrum-scan", "spectrum-cfg": "" }));
+            let f = crate::fullscan::FullScan { sent: None, asked: Some(10_200), started: None, results: None, ended: None, state: crate::fullscan::State::Asked };
+            live.full_scans.insert(ap, f);
+        }
+        let mut p = inform(AP1, 11_210, &[]);
+        p["spectrum_scanning"] = json!(true);
+        h.engine.handle(Input::Inform { ts: 10_210, payload: p });
+        let live = h.live.read().unwrap();
+        assert_eq!(live.full_scans[&ap].state, crate::fullscan::State::Scanning);
+        let left: Vec<&str> = live.commands[&ap].iter().filter_map(|c| c["cmd"].as_str()).collect();
+        assert_eq!(left, ["kick-sta"], "its command taken back: it would start a second scan");
     }
 
     #[test]

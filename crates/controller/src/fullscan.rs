@@ -44,7 +44,9 @@ pub const NOT_STARTED_AFTER: Ts = 120;
 /// two off from one inform to the next. For a scan apctl asked for, results count as its
 /// from `ROUNDING` before its command was sent (none while it waits to be: a scan the AP
 /// runs on its own meanwhile is not this one); for one found running, whose start is not
-/// known, from `SLACK` before it was first seen. Either way until `ROUNDING` after it ended: it ends at the
+/// known, from `SLACK` before it was first seen. One asked for that the AP shows running
+/// before its command went out (on its own, or another controller's) is taken as it, and
+/// its command taken back (see [`unsent_but_running`]): as one found running. Either way until `ROUNDING` after it ended: it ends at the
 /// first inform that shows it over (or its AP offline), so no later results are its.
 const ROUNDING: Ts = 2;
 const SLACK: Ts = 30;
@@ -98,8 +100,8 @@ impl FullScan {
 
     /// The earliest a radio's results can be this scan's (see `SLACK`).
     fn earliest(&self) -> Option<Ts> {
-        match self.asked {
-            Some(_) => self.sent.map(|s| s - ROUNDING),
+        match self.sent {
+            Some(s) => Some(s - ROUNDING),
             None => self.started.map(|s| s - SLACK),
         }
     }
@@ -135,6 +137,12 @@ pub fn sent(live: &mut Live, mac: &Mac, cmd: &Value, ts: Ts) {
     {
         f.sent.get_or_insert(ts);
     }
+}
+
+/// Whether the AP's full scan runs with apctl's command for it not sent yet: the command,
+/// if queued, is taken back (it would start a second scan).
+pub fn unsent_but_running(live: &Live, mac: &Mac) -> bool {
+    live.full_scans.get(mac).is_some_and(|f| f.asked.is_some() && f.sent.is_none() && f.started.is_some() && f.busy())
 }
 
 /// Whether the AP is running a full scan: as apctl follows it, or as its last full inform says.
@@ -487,6 +495,22 @@ mod tests {
         let mut s = asked(1000);
         s.get_mut(&mac()).unwrap().sent = None;
         assert_eq!(kinds(observe(&mut s, mac(), 1120, &inform(false, 1120, &[500]))), [EventKind::ApFullScanFailed]);
+    }
+
+    #[test]
+    fn one_running_before_its_command_went_out_is_taken_as_it() {
+        let mut s = asked(1000);
+        s.get_mut(&mac()).unwrap().sent = None;
+        // The AP runs a full scan (its own) at 1020; apctl's command still queued.
+        assert!(observe(&mut s, mac(), 1030, &inform(true, 1030, &[500])).is_empty());
+        let live = Live { full_scans: s, ..Default::default() };
+        assert!(unsent_but_running(&live, &mac()));
+        let mut s = live.full_scans;
+        // Its results, from 30 s before it was seen, are its.
+        assert_eq!(kinds(observe(&mut s, mac(), 1090, &inform(false, 1090, &[1010]))), [EventKind::ApFullScanDone]);
+        assert!(s[&mac()].covers(1010) && !s[&mac()].covers(990));
+        let live = Live { full_scans: s, ..Default::default() };
+        assert!(!unsent_but_running(&live, &mac()), "over");
     }
 
     #[test]
