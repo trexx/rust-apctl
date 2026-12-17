@@ -85,8 +85,11 @@ const SAME_SCAN = 3600;
 const fullScanHint =
   "While it shows the scan running, the AP applies no settings sent to it (it takes them after). A restart of the AP ends a scan that is stuck.";
 
-/** A full scan not over: no other may start, and the AP applies no config meanwhile. */
-const fullScanBusy = (ap: ApScan) => ["asked", "scanning", "stuck"].includes(ap.full_scan?.state ?? "");
+/**
+ * A full scan under way (about a minute): the scan buttons wait for it. A stuck one does not hold them (it lasts until the AP is
+ * restarted); both scans skip that AP, and its label says why.
+ */
+const fullScanRunning = (ap: ApScan) => ["asked", "scanning"].includes(ap.full_scan?.state ?? "");
 
 /** What the AP's label says of its scans, with a tone for one that needs a look. */
 function scanStatus(ap: ApScan, now: number): { text: string; tone?: "warn" } {
@@ -95,8 +98,10 @@ function scanStatus(ap: ApScan, now: number): { text: string; tone?: "warn" } {
   if (f?.state === "asked" || f?.state === "scanning") return { text: "scanning all widths…" };
   if (ap.scanning) return { text: "scanning…" };
   // Said until the AP's next scan, for an hour.
-  if (f?.state === "not_started" && f.ended !== null && now - f.ended < 3600 && (ap.scanned_at ?? 0) < f.ended)
-    return { text: "full scan didn't start", tone: "warn" };
+  const ended = f && f.ended !== null && now - f.ended < 3600 && (ap.scanned_at ?? 0) < f.ended;
+  if (ended && f.state === "not_started") return { text: "full scan didn't start", tone: "warn" };
+  // While the AP is away: back, it shows its results.
+  if (f?.state === "interrupted" && ap.full_scan_refusal === "offline") return { text: "full scan interrupted", tone: "warn" };
   return { text: ap.scanned_at === null ? "not scanned yet" : `scanned ${ago(ap.scanned_at, now)}` };
 }
 
@@ -169,7 +174,7 @@ function ScanButtons({ band, view }: { band: string; view: SpectrumView }) {
   const { busy, msg, run } = useRunner([keys.channelAi(), keys.rfSpectrum()]);
   if (!canEdit) return null;
   const scanning = view.aps.some((a) => a.scanning);
-  const full = view.aps.some(fullScanBusy);
+  const full = view.aps.some(fullScanRunning);
   // Why no AP may run a full scan, when none may (each AP's reason, "offline" and so on).
   const none = view.aps.length > 0 && view.aps.every((a) => a.full_scan_refusal !== null) && !full;
   const why = none ? view.aps.map((a) => `${a.name ?? a.mac}: ${a.full_scan_refusal}`).join("\n") : null;

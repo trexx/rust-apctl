@@ -63,7 +63,7 @@ pub struct Scan {
     pub band: &'static str,
     pub started: Ts,
     /// The AP has reported `quickscan_scanning: true` since.
-    seen_scanning: bool,
+    pub seen_scanning: bool,
 }
 
 /// The `radio_ai` setting, as Channel AI uses it.

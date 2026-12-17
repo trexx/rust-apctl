@@ -960,6 +960,11 @@ impl Engine {
         let updated = if snap.has_vap_table { self.update_clients(&mut live, ts, &snap.clients) } else { Vec::new() };
         let (view, old_snapshot) = device_view(ts, snap, prev);
         live.devices.insert(mac, view);
+        // A quick scan this inform ends is cleared now, not when the Channel AI status is
+        // next read: until then the AP counts as scanning (no full scan may start).
+        if live.scans.contains_key(&mac) {
+            crate::channelai::check_scans(&mut live, ts);
+        }
         drop(live);
         drop((old_inform, old_snapshot));
         self.client_rows(ts, updated, &mut events);
@@ -2049,6 +2054,10 @@ impl Engine {
         for mac in &offline {
             crate::actions::drop_online_only(&mut live, mac);
             events.extend(crate::fullscan::went_offline(&mut live.full_scans, *mac, now));
+        }
+        // Quick scans that timed out, or whose AP went offline.
+        if !live.scans.is_empty() {
+            crate::channelai::check_scans(&mut live, now);
         }
         // A client is gone when its AP has reported a full client list since it was
         // last seen and the grace period has passed, or when its AP went offline.
@@ -4592,6 +4601,23 @@ mod tests {
         );
         feed(&mut h, 10_060, &[("ng", 10), ("na", 5)]);
         assert_eq!(scans(&mut h), 0);
+    }
+
+    #[test]
+    fn a_quick_scan_is_cleared_by_the_inform_that_ends_it() {
+        let mut h = harness();
+        let feed = |h: &mut Harness, ts: Ts, age: i64| {
+            let mut p = inform(AP1, 1000 + ts, &[]);
+            p["radio_table"] = json!([{ "radio": "na", "spectrum_table_time": age, "spectrum_table": [{ "channel": 36, "width": 80, "utilization": 1 }] }]);
+            h.engine.handle(Input::Inform { ts, payload: p });
+        };
+        feed(&mut h, 10_000, 500);
+        let ap: Mac = AP1.parse().unwrap();
+        h.live.write().unwrap().scans.insert(ap, crate::channelai::Scan { band: "na", started: 10_005, seen_scanning: false });
+        feed(&mut h, 10_010, 510);
+        assert!(h.live.read().unwrap().scans.contains_key(&ap), "the old table: still scanning");
+        feed(&mut h, 10_040, 20);
+        assert!(h.live.read().unwrap().scans.is_empty(), "a table from after the request: done, with no status read");
     }
 
     #[test]

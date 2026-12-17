@@ -60,6 +60,8 @@ pub enum State {
     Done,
     /// Neither seen running nor with results in time.
     NotStarted,
+    /// Running when its AP went offline: results made until then are its.
+    Interrupted,
 }
 
 /// A full scan of one AP: the latest, kept after it ends (its times date its results).
@@ -187,16 +189,18 @@ fn event(kind: EventKind, mac: Mac, ts: Ts, s: &FullScan) -> Event {
 }
 
 /// The AP went offline (`ts`): its scan, if not over, is no longer followed. One asked for
-/// and not seen running did not start (its event); one running is dropped, and taken up
-/// again if the AP is back with it still running.
+/// and not seen running did not start (its event). One running was interrupted, ending
+/// now (the AP's offline event says why): the results the AP made until then are still
+/// its, as it takes a few missed informs, longer than a scan, to count an AP offline. If
+/// the AP is back with a scan still running, that one is followed as a new one.
 pub fn went_offline(scans: &mut HashMap<Mac, FullScan>, mac: Mac, ts: Ts) -> Option<Event> {
     let s = scans.get_mut(&mac).filter(|s| s.busy())?;
+    s.ended = Some(ts);
     if s.state == State::Asked {
-        s.ended = Some(ts);
         s.state = State::NotStarted;
         return Some(event(EventKind::ApFullScanFailed, mac, ts, s));
     }
-    scans.remove(&mac);
+    s.state = State::Interrupted;
     None
 }
 
@@ -387,12 +391,17 @@ mod tests {
         assert_eq!(ev.kind, EventKind::ApFullScanFailed);
         assert_eq!((s[&mac()].state, s[&mac()].ended), (State::NotStarted, Some(1100)));
         assert!(went_offline(&mut s, mac(), 1200).is_none(), "over: nothing more");
-        // One running is dropped, and taken up again if the AP is back still running it.
+        // One running was interrupted: no longer busy, its results until then still its.
         let mut s = asked(1000);
         observe(&mut s, mac(), 1010, &inform(true, 1010, &[500]));
         assert!(went_offline(&mut s, mac(), 1100).is_none());
-        assert!(s.is_empty());
-        observe(&mut s, mac(), 1200, &inform(true, 1200, &[500]));
+        let f = &s[&mac()];
+        assert_eq!((f.state, f.ended, f.busy()), (State::Interrupted, Some(1100), false));
+        assert!(f.covers(1050) && !f.covers(1300));
+        // Back with its results, the scan over: nothing more of it.
+        assert!(observe(&mut s, mac(), 1300, &inform(false, 1300, &[1050])).is_empty());
+        // Back still running one: followed as a new one.
+        observe(&mut s, mac(), 1400, &inform(true, 1400, &[1050]));
         assert_eq!((s[&mac()].asked, s[&mac()].state), (None, State::Scanning));
     }
 
