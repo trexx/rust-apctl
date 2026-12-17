@@ -426,18 +426,23 @@ impl Active {
         // the settings; the site's size; whether it is the AP's turn for a
         // firmware upgrade, or whether a full scan holds it. Writing only to
         // take a command or an upgrade, or to keep a held one's turn open.
-        let (queued, force, state, n_devices, upgrade, held) = {
+        let (queued, force, state, n_devices, upgrade, held, stuck) = {
             let live = self.live.read().unwrap();
             // An upgrade waits out a full scan under way (its restart would cut it short;
             // a stuck one it ends), its turn kept open meanwhile (below).
             let upgrade = live.firmware.queued_for(&mac);
             let held = upgrade && crate::fullscan::under_way(&live, &mac);
-            (live.commands.contains_key(&mac), live.reprovision.contains(&mac), live.state.clone(), live.devices.len(), upgrade && !held, held)
+            // One stuck applies no config until it restarts: its upgrade goes out first.
+            let stuck = upgrade && crate::fullscan::stuck(&live, &mac);
+            (live.commands.contains_key(&mac), live.reprovision.contains(&mac), live.state.clone(), live.devices.len(), upgrade && !held, held, stuck)
         };
         if held {
             self.live.write().unwrap().firmware.hold(&mac, ts);
         }
         if queued && let Some(cmd) = self.queued_command(ts, mac, payload, &server_time) {
+            return cmd;
+        }
+        if stuck && let Some(cmd) = self.firmware_turn(ts, mac, payload) {
             return cmd;
         }
         let Some(state) = state else {
@@ -605,9 +610,10 @@ impl Active {
         })
     }
 
-    /// Once the AP's config is current and it is its turn (see
-    /// `Jobs::queued_for`, read with the rest of the reply's needs): the
-    /// firmware upgrade. An upgrade that cannot be sent fails at once.
+    /// Once the AP's config is current (or, its full scan stuck, it can apply
+    /// none) and it is its turn (see `Jobs::queued_for`, read with the rest of
+    /// the reply's needs): the firmware upgrade. An upgrade that cannot be sent
+    /// fails at once.
     fn firmware_turn(&self, ts: Ts, mac: Mac, payload: &Value) -> Option<Value> {
         let sent = {
             let mut live = self.live.write().unwrap();
@@ -1029,9 +1035,10 @@ mod tests {
         let (_, reply) = inform_as_ap(&rig, &ap_payload(&version), KEY, GCM_ZLIB).await;
         assert_eq!(reply.unwrap().1["_type"], "noop");
         assert!(rig.live.read().unwrap().firmware.current.as_ref().is_some_and(|j| j.expires.is_some()), "its turn kept open");
-        // A stuck one does not hold it (its restart is what ends it): now the upgrade.
+        // A stuck one does not hold it (its restart is what ends it): now the upgrade, even
+        // with a config push waiting (an AP scanning applies none).
         rig.live.write().unwrap().full_scans.insert(AP.parse().unwrap(), scan(crate::fullscan::State::Stuck));
-        let (_, reply) = inform_as_ap(&rig, &ap_payload(&version), KEY, GCM_ZLIB).await;
+        let (_, reply) = inform_as_ap(&rig, &ap_payload("1111111111111111"), KEY, GCM_ZLIB).await;
         let reply = reply.unwrap().1;
         assert_eq!((reply["_type"].as_str(), reply["version"].as_str(), reply["md5sum"].as_str()), (Some("upgrade"), Some("8.8.12.20200"), Some("abc")));
         assert_eq!(reply["url"], "https://fw-download.example/U6M-8.8.12.bin");

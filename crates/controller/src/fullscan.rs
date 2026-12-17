@@ -131,6 +131,12 @@ pub fn under_way(live: &Live, mac: &Mac) -> bool {
     live.full_scans.get(mac).is_some_and(|f| matches!(f.state, State::Asked | State::Scanning))
 }
 
+/// Whether the AP's full scan is stuck: it applies no config until it restarts, so its
+/// upgrade (whose restart ends it) goes out before any config push waiting.
+pub fn stuck(live: &Live, mac: &Mac) -> bool {
+    live.full_scans.get(mac).is_some_and(|f| f.state == State::Stuck)
+}
+
 /// The AP's full scan's command goes out now (`ts`), with a reply to it.
 pub fn sent(live: &mut Live, mac: &Mac, cmd: &Value, ts: Ts) {
     if cmd["cmd"] == "spectrum-scan"
@@ -302,6 +308,19 @@ pub fn observe(scans: &mut HashMap<Mac, FullScan>, mac: Mac, ts: Ts, inform: &Va
         }
         return vec![];
     }
+    // Restarted since its command went out (or it was seen running), back before it was
+    // found offline: cut short then, nothing the AP made after booting its. One stuck keeps
+    // its window, and its restart is what ends it.
+    let boot = inform["uptime"].as_i64().map(|u| ts - u);
+    if s.state != State::Stuck && boot.zip(s.sent.or(s.started)).is_some_and(|(b, from)| b > from + ROUNDING) {
+        s.ended = boot;
+        if s.started.is_some() || s.results.is_some() {
+            s.state = State::Interrupted;
+            return vec![];
+        }
+        s.state = State::NotStarted;
+        return vec![event(EventKind::ApFullScanFailed, s)];
+    }
     // Not running: over if it was seen running or its results came (a scan can end
     // between two informs); else, given time, it never started.
     if s.started.is_some() || done {
@@ -461,6 +480,35 @@ mod tests {
         // Restarted: over, the window kept.
         let mut s = live.full_scans;
         assert_eq!(kinds(observe(&mut s, mac(), 2200, &inform(false, 2200, &[2190, 2190]))), [EventKind::ApFullScanDone]);
+        assert_eq!(s[&mac()].ended, Some(1610));
+    }
+
+    #[test]
+    fn a_restart_cuts_a_scan_short() {
+        let with_uptime = |mut p: Value, up: Ts| {
+            p["uptime"] = json!(up);
+            p
+        };
+        // Seen running at 1010; restarted at 1040, back at 1100 with a boot scan's results.
+        let mut s = asked(1000);
+        observe(&mut s, mac(), 1010, &with_uptime(inform(true, 1010, &[500, 500]), 5000));
+        assert!(observe(&mut s, mac(), 1100, &with_uptime(inform(false, 1100, &[1080, 1080]), 60)).is_empty());
+        let f = &s[&mac()];
+        assert_eq!((f.state, f.ended), (State::Interrupted, Some(1040)));
+        assert!(!f.covers(1080), "the boot scan is not its");
+        // Never seen running: not started (its command lost with the restart).
+        let mut s = asked(1000);
+        assert_eq!(kinds(observe(&mut s, mac(), 1100, &with_uptime(inform(false, 1100, &[1080, 1080]), 60))), [EventKind::ApFullScanFailed]);
+        assert_eq!(s[&mac()].state, State::NotStarted);
+        // No restart (up since long before): over as usual.
+        let mut s = asked(1000);
+        observe(&mut s, mac(), 1010, &with_uptime(inform(true, 1010, &[500, 500]), 5000));
+        assert_eq!(kinds(observe(&mut s, mac(), 1100, &with_uptime(inform(false, 1100, &[1080, 1080]), 5090))), [EventKind::ApFullScanDone]);
+        // A stuck one ended by its restart: over, its window kept.
+        let mut s = asked(1000);
+        observe(&mut s, mac(), 1010, &with_uptime(inform(true, 1010, &[500, 500]), 5000));
+        observe(&mut s, mac(), 1010 + STUCK_AFTER, &with_uptime(inform(true, 1610, &[500, 500]), 5600));
+        assert_eq!(kinds(observe(&mut s, mac(), 1700, &with_uptime(inform(false, 1700, &[1690, 1690]), 50))), [EventKind::ApFullScanDone]);
         assert_eq!(s[&mac()].ended, Some(1610));
     }
 
