@@ -38,7 +38,8 @@ const CHECKED_MODELS: &[&str] = &["U6M"];
 pub const STUCK_AFTER_RESULTS: Ts = 120;
 /// A scan still running this long after it began: stuck (one takes about a minute).
 pub const STUCK_AFTER: Ts = 600;
-/// A scan asked for and neither seen running nor with results this long after: it did not start.
+/// A scan asked for and neither seen running nor with results this long after its command
+/// went out: it did not start.
 pub const NOT_STARTED_AFTER: Ts = 120;
 /// A radio's results are dated from the age the AP gives, to the second and a second or
 /// two off from one inform to the next. For a scan apctl asked for, results count as its
@@ -224,8 +225,8 @@ fn results_since(inform: &Value, ts: Ts, earliest: Ts, all: bool) -> bool {
     if all { !newest.is_empty() && newest.values().all(new) } else { newest.values().any(new) }
 }
 
-/// Takes back a full scan's command not sent yet: given up as not started, it must not
-/// run later (the AP would apply no config meanwhile, with nothing to say why).
+/// Takes back a full scan's command not sent yet: the AP runs one already (see
+/// [`unsent_but_running`]), and it would start a second.
 pub fn drop_command(live: &mut Live, mac: &Mac) {
     let Some(q) = live.commands.get_mut(mac) else { return };
     q.retain(|c| c["cmd"] != "spectrum-scan");
@@ -279,11 +280,12 @@ pub fn observe(scans: &mut HashMap<Mac, FullScan>, mac: Mac, ts: Ts, inform: &Va
         }
         return vec![];
     };
-    // None are its before its command went out (or it was seen running). While it runs,
-    // its results are in once every radio has them; once it is over, one radio's will do
-    // (another may keep results the scan did not renew).
+    // None are its before its command went out (or it was seen running). Its results are
+    // in once every radio has them; once it is over, having been seen running, one radio's
+    // will do (another may keep results the scan did not renew). Never seen running, one
+    // radio's could be a scan of the AP's own.
     let since = |all| s.earliest().is_some_and(|e| results_since(inform, ts, e, all));
-    let done = since(running);
+    let done = since(running || s.started.is_none());
     if running {
         if s.started.is_none() {
             s.started = Some(ts);
@@ -310,9 +312,9 @@ pub fn observe(scans: &mut HashMap<Mac, FullScan>, mac: Mac, ts: Ts, inform: &Va
         s.state = State::Done;
         return vec![event(EventKind::ApFullScanDone, s)];
     }
-    // Counted from when its command went out (it may have waited behind others for the
-    // AP's next inform), or from the request while it has not.
-    if s.sent.or(s.asked).is_some_and(|a| ts - a >= NOT_STARTED_AFTER) {
+    // Counted from when its command went out. Until then it waits: each inform takes one
+    // queued command, and an AP gone offline gives it up (`went_offline`).
+    if s.sent.is_some_and(|a| ts - a >= NOT_STARTED_AFTER) {
         s.ended = Some(ts);
         s.state = State::NotStarted;
         return vec![event(EventKind::ApFullScanFailed, s)];
@@ -471,11 +473,16 @@ mod tests {
     }
 
     #[test]
-    fn once_over_one_radios_results_will_do() {
-        // A radio keeps results the scan did not renew; the scan ran between two informs.
+    fn once_over_one_radios_results_will_do_if_it_was_seen_running() {
+        // A radio keeps results the scan did not renew.
         let mut s = asked(1000);
+        observe(&mut s, mac(), 1010, &inform(true, 1010, &[500, 200]));
         assert_eq!(kinds(observe(&mut s, mac(), 1060, &inform(false, 1060, &[1040, 200]))), [EventKind::ApFullScanDone]);
         assert!(s[&mac()].covers(1040));
+        // Never seen running: one radio's results may be a scan of the AP's own.
+        let mut s = asked(1000);
+        assert!(observe(&mut s, mac(), 1060, &inform(false, 1060, &[1040, 200])).is_empty());
+        assert_eq!(s[&mac()].state, State::Asked);
         // While it runs, all of them: one radio's results do not start the stuck clock.
         let mut s = asked(1000);
         observe(&mut s, mac(), 1010, &inform(true, 1010, &[1005, 200]));
@@ -532,10 +539,11 @@ mod tests {
         assert!(observe(&mut s, mac(), 1120, &inform(false, 1120, &[500])).is_empty(), "ten seconds since it went out");
         assert!(observe(&mut s, mac(), 1229, &inform(false, 1229, &[500])).is_empty());
         assert_eq!(kinds(observe(&mut s, mac(), 1230, &inform(false, 1230, &[500]))), [EventKind::ApFullScanFailed]);
-        // Not sent at all: from the request.
+        // Not sent yet (behind others, or the host slept): it waits.
         let mut s = asked(1000);
         s.get_mut(&mac()).unwrap().sent = None;
-        assert_eq!(kinds(observe(&mut s, mac(), 1120, &inform(false, 1120, &[500]))), [EventKind::ApFullScanFailed]);
+        assert!(observe(&mut s, mac(), 1900, &inform(false, 1900, &[500])).is_empty());
+        assert_eq!(s[&mac()].state, State::Asked);
     }
 
     #[test]

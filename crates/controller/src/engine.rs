@@ -909,9 +909,9 @@ impl Engine {
         let (scan_events, full_scan) = if snap.has_vap_table {
             let mut live = self.live.write().unwrap();
             let ev = crate::fullscan::observe(&mut live.full_scans, mac, ts, &payload);
-            // Given up, or running before its command went out: the command, if still
-            // queued, would start a scan no one follows.
-            if ev.iter().any(|e| e.kind == EventKind::ApFullScanFailed) || crate::fullscan::unsent_but_running(&live, &mac) {
+            // Running before its command went out: the command, if still queued, would
+            // start a scan no one follows.
+            if crate::fullscan::unsent_but_running(&live, &mac) {
                 crate::fullscan::drop_command(&mut live, &mac);
             }
             (ev, live.full_scans.get(&mac).cloned())
@@ -4666,7 +4666,7 @@ mod tests {
     }
 
     #[test]
-    fn a_full_scan_given_up_takes_back_its_command() {
+    fn a_full_scans_command_waits_its_turn_and_is_taken_back_if_one_runs_meanwhile() {
         let mut h = harness();
         let ap: Mac = AP1.parse().unwrap();
         h.engine.handle(Input::Inform { ts: 10_000, payload: inform(AP1, 11_000, &[]) });
@@ -4677,22 +4677,17 @@ mod tests {
             let f = crate::fullscan::FullScan { sent: None, asked: Some(10_000), started: None, results: None, ended: None, state: crate::fullscan::State::Asked };
             live.full_scans.insert(ap, f);
         }
-        h.engine.handle(Input::Inform { ts: 10_000 + crate::fullscan::NOT_STARTED_AFTER, payload: inform(AP1, 11_120, &[]) });
+        // Still behind the others long after the request: not given up, nothing taken back.
+        h.engine.handle(Input::Inform { ts: 10_000 + 2 * crate::fullscan::NOT_STARTED_AFTER, payload: inform(AP1, 11_240, &[]) });
         let live = h.live.read().unwrap();
-        assert_eq!(live.full_scans[&ap].state, crate::fullscan::State::NotStarted);
+        assert_eq!(live.full_scans[&ap].state, crate::fullscan::State::Asked);
         let left: Vec<&str> = live.commands[&ap].iter().filter_map(|c| c["cmd"].as_str()).collect();
-        assert_eq!(left, ["kick-sta"], "the scan's command taken back, the others kept");
+        assert_eq!(left, ["kick-sta", "spectrum-scan"]);
         drop(live);
-        // Asked again; the AP shows a full scan running before the command goes out: taken as it.
-        {
-            let mut live = h.live.write().unwrap();
-            crate::actions::queue(&mut live, ap, json!({ "_type": "cmd", "cmd": "spectrum-scan", "spectrum-cfg": "" }));
-            let f = crate::fullscan::FullScan { sent: None, asked: Some(10_200), started: None, results: None, ended: None, state: crate::fullscan::State::Asked };
-            live.full_scans.insert(ap, f);
-        }
-        let mut p = inform(AP1, 11_210, &[]);
+        // The AP shows a full scan running before the command goes out: taken as it.
+        let mut p = inform(AP1, 11_250, &[]);
         p["spectrum_scanning"] = json!(true);
-        h.engine.handle(Input::Inform { ts: 10_210, payload: p });
+        h.engine.handle(Input::Inform { ts: 10_250, payload: p });
         let live = h.live.read().unwrap();
         assert_eq!(live.full_scans[&ap].state, crate::fullscan::State::Scanning);
         let left: Vec<&str> = live.commands[&ap].iter().filter_map(|c| c["cmd"].as_str()).collect();
