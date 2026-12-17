@@ -904,6 +904,9 @@ impl Engine {
         let (scan_events, full_scan) = if snap.has_vap_table {
             let mut live = self.live.write().unwrap();
             let ev = crate::fullscan::observe(&mut live.full_scans, mac, ts, &payload);
+            if ev.iter().any(|e| e.kind == EventKind::ApFullScanFailed) {
+                crate::fullscan::drop_command(&mut live, &mac);
+            }
             (ev, live.full_scans.get(&mac).cloned())
         } else {
             (Vec::new(), None)
@@ -1993,8 +1996,10 @@ impl Engine {
             live.known_devices.values_mut().for_each(|k| k.last_seen += by);
             live.clients.values_mut().for_each(|c| (c.first_seen, c.last_seen) = (c.first_seen + by, c.last_seen + by));
             live.scans.values_mut().filter(|s| j.before(s.started)).for_each(|s| s.started += by);
-            live.full_scans.values_mut().for_each(|s| s.shift(by, |t| j.before(t)));
         }
+        // Either way, as the upgrade's deadline: a clock set ahead must not make a scan
+        // look stuck, nor one asked for look as if it never started.
+        live.full_scans.values_mut().for_each(|s| s.shift(by, |t| j.before(t)));
     }
 
     /// Time-based transitions: APs going quiet and clients disappearing.
@@ -4601,6 +4606,25 @@ mod tests {
         );
         feed(&mut h, 10_060, &[("ng", 10), ("na", 5)]);
         assert_eq!(scans(&mut h), 0);
+    }
+
+    #[test]
+    fn a_full_scan_given_up_takes_back_its_command() {
+        let mut h = harness();
+        let ap: Mac = AP1.parse().unwrap();
+        h.engine.handle(Input::Inform { ts: 10_000, payload: inform(AP1, 11_000, &[]) });
+        {
+            let mut live = h.live.write().unwrap();
+            crate::actions::queue(&mut live, ap, json!({ "_type": "cmd", "cmd": "kick-sta", "mac": C1 }));
+            crate::actions::queue(&mut live, ap, json!({ "_type": "cmd", "cmd": "spectrum-scan", "spectrum-cfg": "" }));
+            let f = crate::fullscan::FullScan { asked: Some(10_000), started: None, results: None, ended: None, state: crate::fullscan::State::Asked };
+            live.full_scans.insert(ap, f);
+        }
+        h.engine.handle(Input::Inform { ts: 10_000 + crate::fullscan::NOT_STARTED_AFTER, payload: inform(AP1, 11_120, &[]) });
+        let live = h.live.read().unwrap();
+        assert_eq!(live.full_scans[&ap].state, crate::fullscan::State::NotStarted);
+        let left: Vec<&str> = live.commands[&ap].iter().filter_map(|c| c["cmd"].as_str()).collect();
+        assert_eq!(left, ["kick-sta"], "the scan's command taken back, the others kept");
     }
 
     #[test]

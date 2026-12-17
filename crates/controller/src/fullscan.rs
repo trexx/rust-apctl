@@ -42,9 +42,10 @@ pub const STUCK_AFTER: Ts = 600;
 pub const NOT_STARTED_AFTER: Ts = 120;
 /// A radio's results are dated from the age the AP gives, to the second and a second or
 /// two off from one inform to the next. For a scan apctl asked for, results count as its
-/// from this long before the request (the AP has the command only with its next reply,
-/// so none earlier is its); for one found running, whose start is not known, from this
-/// long before it was first seen, and until this long after it ended.
+/// from `ROUNDING` before the request (the AP has the command only with its next reply,
+/// so none earlier is its); for one found running, whose start is not known, from `SLACK`
+/// before it was first seen. Either way until `ROUNDING` after it ended: it ends at the
+/// first inform that shows it over (or its AP offline), so no later results are its.
 const ROUNDING: Ts = 2;
 const SLACK: Ts = 30;
 
@@ -99,7 +100,7 @@ impl FullScan {
     /// or its results came), and `at` falls between its start and its end.
     pub fn covers(&self, at: Ts) -> bool {
         let ran = self.started.is_some() || self.results.is_some();
-        ran && self.earliest().is_some_and(|f| at >= f) && self.ended.is_none_or(|e| at <= e + SLACK)
+        ran && self.earliest().is_some_and(|f| at >= f) && self.ended.is_none_or(|e| at <= e + ROUNDING)
     }
 
     /// Its times moved by `by` (the clock set back), those `moved` says the jump covers.
@@ -188,6 +189,16 @@ fn results_since(inform: &Value, ts: Ts, earliest: Ts) -> bool {
         }
     }
     !newest.is_empty() && newest.values().all(|age| ts - age >= earliest)
+}
+
+/// Takes back a full scan's command not sent yet: given up as not started, it must not
+/// run later (the AP would apply no config meanwhile, with nothing to say why).
+pub fn drop_command(live: &mut Live, mac: &Mac) {
+    let Some(q) = live.commands.get_mut(mac) else { return };
+    q.retain(|c| c["cmd"] != "spectrum-scan");
+    if q.is_empty() {
+        live.commands.remove(mac);
+    }
 }
 
 /// The event saying how the AP's full scan ended (or that it is stuck), at `ts`.
@@ -342,6 +353,7 @@ mod tests {
         let f = &s[&mac()];
         assert_eq!((f.state, f.results, f.ended), (State::Done, Some(1060), Some(1060)));
         assert!(f.covers(1045) && f.covers(1055) && !f.covers(2000), "its results, not a later scan's");
+        assert!(f.covers(1062) && !f.covers(1085), "a quick scan just after it is not its");
         assert!(observe(&mut s, mac(), 1070, &inform(false, 1070, &[1045, 1055])).is_empty(), "over: no more events");
     }
 
@@ -435,6 +447,15 @@ mod tests {
         // Back still running one: followed as a new one.
         observe(&mut s, mac(), 1400, &inform(true, 1400, &[1050]));
         assert_eq!((s[&mac()].asked, s[&mac()].state), (None, State::Scanning));
+    }
+
+    #[test]
+    fn a_clock_set_forward_does_not_make_a_scan_stuck() {
+        let mut s = asked(10_000);
+        observe(&mut s, mac(), 10_010, &inform(true, 10_010, &[500]));
+        s.get_mut(&mac()).unwrap().shift(3600, |t| t >= 10_000);
+        assert!(observe(&mut s, mac(), 13_620, &inform(true, 13_620, &[500])).is_empty(), "ten seconds on, not an hour");
+        assert_eq!(s[&mac()].state, State::Scanning);
     }
 
     #[test]
