@@ -437,7 +437,7 @@ impl Active {
         if held {
             self.live.write().unwrap().firmware.hold(&mac, ts);
         }
-        if queued && let Some(cmd) = self.queued_command(ts, mac, &server_time) {
+        if queued && let Some(cmd) = self.queued_command(ts, mac, payload, &server_time) {
             return cmd;
         }
         let Some(state) = state else {
@@ -484,10 +484,16 @@ impl Active {
     }
 
     /// The next queued command (restart, locate, kick...): it goes before anything else.
-    fn queued_command(&self, ts: Ts, mac: Mac, server_time: &str) -> Option<Value> {
+    fn queued_command(&self, ts: Ts, mac: Mac, payload: &Value, server_time: &str) -> Option<Value> {
         let mut cmd = {
             let mut live = self.live.write().unwrap();
-            let cmd = crate::actions::next(&mut live, &mac)?;
+            let mut cmd = crate::actions::next(&mut live, &mac)?;
+            // A full scan's command to an AP whose inform shows one running would start a
+            // second: dropped, the one running taken as it (`fullscan::unsent_but_running`).
+            while cmd["cmd"] == "spectrum-scan" && crate::fullscan::reports_scanning(payload) {
+                tracing::info!("{mac}: running a full scan already, its command not sent");
+                cmd = crate::actions::next(&mut live, &mac)?;
+            }
             crate::fullscan::sent(&mut live, &mac, &cmd, ts);
             cmd
         };
@@ -1063,6 +1069,28 @@ mod tests {
         assert_eq!(reply.unwrap().1["reboot_type"], "soft");
         let (_, reply) = inform_as_ap(&rig, &ap_payload("1111111111111111"), KEY, GCM_ZLIB).await;
         assert_eq!(reply.unwrap().1["_type"], "setparam");
+    }
+
+    #[tokio::test]
+    async fn a_full_scans_command_is_not_sent_to_an_ap_running_one() {
+        let Some(_) = fixtures() else { return };
+        let rig = rig(true, None);
+        let ap: Mac = AP.parse().unwrap();
+        {
+            let mut live = rig.live.write().unwrap();
+            crate::actions::queue(&mut live, ap, json!({ "_type": "cmd", "cmd": "spectrum-scan", "spectrum-cfg": "" }));
+            crate::actions::queue(&mut live, ap, json!({ "_type": "cmd", "cmd": "set-locate" }));
+            let f = crate::fullscan::FullScan { asked: Some(1), sent: None, started: None, results: None, ended: None, state: crate::fullscan::State::Asked };
+            live.full_scans.insert(ap, f);
+        }
+        // The inform it would go with shows a full scan running (the AP's own): dropped, the next sent.
+        let mut p = ap_payload("1111111111111111");
+        p["spectrum_scanning"] = json!(true);
+        let (_, reply) = inform_as_ap(&rig, &p, KEY, GCM_ZLIB).await;
+        assert_eq!(reply.unwrap().1["cmd"], "set-locate");
+        let live = rig.live.read().unwrap();
+        assert!(!live.commands.contains_key(&ap), "the scan's command gone");
+        assert_eq!(live.full_scans[&ap].sent, None, "not sent: the one running is taken as it");
     }
 
     #[tokio::test]

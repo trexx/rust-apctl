@@ -150,7 +150,7 @@ pub fn scanning(live: &Live, mac: &Mac) -> bool {
     live.full_scans.get(mac).is_some_and(FullScan::busy) || live.raw_informs.get(mac).is_some_and(|p| reports_scanning(p))
 }
 
-fn reports_scanning(inform: &Value) -> bool {
+pub fn reports_scanning(inform: &Value) -> bool {
     inform["spectrum_scanning"].as_bool() == Some(true)
 }
 
@@ -209,10 +209,10 @@ pub fn ask(live: &mut Live, mac: Mac, system_cfg: String, now: Ts) -> Result<(),
     Ok(())
 }
 
-/// Whether every radio the inform lists with results has them from `earliest` on (a radio
-/// without any, one switched off say, is not waited for). A radio listed more than once
-/// is judged by its newest results.
-fn results_since(inform: &Value, ts: Ts, earliest: Ts) -> bool {
+/// Whether the radios the inform lists with results have them from `earliest` on: every
+/// one (`all`), or at least one (a radio without any, one switched off say, is never
+/// waited for). A radio listed more than once is judged by its newest results.
+fn results_since(inform: &Value, ts: Ts, earliest: Ts, all: bool) -> bool {
     let mut newest: HashMap<&str, i64> = HashMap::new();
     for r in inform["radio_table"].as_array().into_iter().flatten() {
         if let Some(age) = r["spectrum_table_time"].as_i64() {
@@ -220,7 +220,8 @@ fn results_since(inform: &Value, ts: Ts, earliest: Ts) -> bool {
             *e = (*e).min(age);
         }
     }
-    !newest.is_empty() && newest.values().all(|age| ts - age >= earliest)
+    let new = |age: &i64| ts - age >= earliest;
+    if all { !newest.is_empty() && newest.values().all(new) } else { newest.values().any(new) }
 }
 
 /// Takes back a full scan's command not sent yet: given up as not started, it must not
@@ -249,13 +250,21 @@ fn event(kind: EventKind, mac: Mac, ts: Ts, s: &FullScan) -> Event {
 /// the AP is back with a scan still running, that one is followed as a new one.
 pub fn went_offline(scans: &mut HashMap<Mac, FullScan>, mac: Mac, ts: Ts) -> Option<Event> {
     let s = scans.get_mut(&mac).filter(|s| s.busy())?;
-    s.ended.get_or_insert(ts);
-    if s.state == State::Asked {
-        s.state = State::NotStarted;
-        return Some(event(EventKind::ApFullScanFailed, mac, ts, s));
+    match s.state {
+        State::Asked => {
+            s.ended = Some(ts);
+            s.state = State::NotStarted;
+            Some(event(EventKind::ApFullScanFailed, mac, ts, s))
+        }
+        // A stuck one stays so, its window as it was: back still marked running, it holds
+        // nothing (no upgrade, whose restart is what ends it) and is not found stuck again.
+        State::Stuck => None,
+        _ => {
+            s.ended = Some(ts);
+            s.state = State::Interrupted;
+            None
+        }
     }
-    s.state = State::Interrupted;
-    None
 }
 
 /// Follows the AP's full scan from one of its full informs (`ts` its time): returns the
@@ -270,7 +279,11 @@ pub fn observe(scans: &mut HashMap<Mac, FullScan>, mac: Mac, ts: Ts, inform: &Va
         }
         return vec![];
     };
-    let done = results_since(inform, ts, s.earliest().unwrap_or(ts));
+    // None are its before its command went out (or it was seen running). While it runs,
+    // its results are in once every radio has them; once it is over, one radio's will do
+    // (another may keep results the scan did not renew).
+    let since = |all| s.earliest().is_some_and(|e| results_since(inform, ts, e, all));
+    let done = since(running);
     if running {
         if s.started.is_none() {
             s.started = Some(ts);
@@ -438,7 +451,35 @@ mod tests {
         assert_eq!(s[&mac()].ended, Some(1610), "without all its results: closed when found stuck");
         // Gone offline then: the window stays as it was.
         went_offline(&mut s, mac(), 2000);
-        assert_eq!((s[&mac()].state, s[&mac()].ended), (State::Interrupted, Some(1610)));
+        assert_eq!((s[&mac()].state, s[&mac()].ended), (State::Stuck, Some(1610)), "still stuck");
+        // Back still marked running: nothing new, and it holds nothing.
+        assert!(observe(&mut s, mac(), 2100, &inform(true, 2100, &[1005, 500])).is_empty());
+        let live = Live { full_scans: s, ..Default::default() };
+        assert!(!under_way(&live, &mac()));
+        // Restarted: over, the window kept.
+        let mut s = live.full_scans;
+        assert_eq!(kinds(observe(&mut s, mac(), 2200, &inform(false, 2200, &[2190, 2190]))), [EventKind::ApFullScanDone]);
+        assert_eq!(s[&mac()].ended, Some(1610));
+    }
+
+    #[test]
+    fn nothing_is_its_before_its_command_went_out() {
+        let mut s = asked(1000);
+        s.get_mut(&mac()).unwrap().sent = None;
+        assert!(observe(&mut s, mac(), 1050, &inform(false, 1050, &[1050, 1050])).is_empty(), "results 0 s old");
+        assert_eq!(s[&mac()].state, State::Asked);
+    }
+
+    #[test]
+    fn once_over_one_radios_results_will_do() {
+        // A radio keeps results the scan did not renew; the scan ran between two informs.
+        let mut s = asked(1000);
+        assert_eq!(kinds(observe(&mut s, mac(), 1060, &inform(false, 1060, &[1040, 200]))), [EventKind::ApFullScanDone]);
+        assert!(s[&mac()].covers(1040));
+        // While it runs, all of them: one radio's results do not start the stuck clock.
+        let mut s = asked(1000);
+        observe(&mut s, mac(), 1010, &inform(true, 1010, &[1005, 200]));
+        assert_eq!(s[&mac()].results, None);
     }
 
     #[test]
