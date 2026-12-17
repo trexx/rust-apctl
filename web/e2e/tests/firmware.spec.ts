@@ -1,8 +1,8 @@
-// The firmware panel: an update's "Queued." gives way to the updates panel, and is
-// not left behind once the update is done.
+// The firmware panel: an update's "Queued." is said while it runs, and not left behind
+// once it is done.
 import { expect, test } from "./demo";
 
-test("an update's outcome is not said once the updates panel takes over", async ({ page }) => {
+test("an update's outcome is said while it runs and cleared once it is done", async ({ page }) => {
   const ap = {
     mac: "02:00:00:00:00:01",
     name: "Hall",
@@ -38,7 +38,7 @@ test("an update's outcome is not said once the updates panel takes over", async 
   const panel = page.locator(".panel").filter({ hasText: "Latest release" });
   await panel.getByRole("button", { name: "Update", exact: true }).click();
   await expect(page.getByText("Updates in progress")).toBeVisible();
-  await expect(panel.getByText("Queued.")).toHaveCount(0);
+  await expect(panel.getByText("Queued.")).toBeVisible();
 
   // Done (the panel polls while an update runs): the AP runs the release, and nothing
   // is left saying it is queued.
