@@ -1339,9 +1339,16 @@ export const useChannelPlan = (band: string, dfs: boolean, enabled = true) =>
     queryFn: getting<ChannelPlanResult>(`/api/rf/channel-plan${qs({ band, dfs: dfs ? "true" : undefined })}`),
   });
 
-/** The APs' latest channel scans of a band; they change only when an AP scans, which `ap_scan_done` refreshes. */
+/**
+ * The APs' latest channel scans of a band; they change only when an AP scans, which `ap_scan_done` and the full-scan events refresh.
+ * Polled while a full scan is asked for or running (about a minute): an AP that goes offline meanwhile ends it with no event of its own.
+ */
 export const useSpectrum = (band: string) =>
-  useQuery({ queryKey: keys.rfSpectrum(band), queryFn: getting<SpectrumView>(`/api/rf/spectrum${qs({ band })}`) });
+  useQuery({
+    queryKey: keys.rfSpectrum(band),
+    queryFn: getting<SpectrumView>(`/api/rf/spectrum${qs({ band })}`),
+    refetchInterval: (q) => (q.state.data?.aps.some((a) => a.full_scan?.state === "asked" || a.full_scan?.state === "scanning") ? 5_000 : false),
+  });
 
 /** The server's status; only the overview's counters need it to `poll`. */
 export const useStatus = (poll = false) =>
@@ -1865,6 +1872,8 @@ export function useLiveUpdates(): void {
             scanAnnounced = qc.getQueryCache().findAll({ queryKey: keys.channelAi(), type: "active" }).length > 0;
           }
           if (msg.kind === "channel_plan" || msg.kind === "ap_scan_done" || fullScan) invalidate(keys.channelAi());
+          // An AP gone or back: the scan view says whether it may scan, and ends a full scan it was running.
+          if (msg.kind === "ap_offline" || msg.kind === "ap_online") invalidate(keys.rfSpectrum(), 5000);
           if (msg.kind === "network_threat") invalidate(keys.threats(), 0, true);
           // Connected, gone, roamed, renamed, blocked: its page shows it. Several renames at once name no client: any page may.
           // A client apctl has no record of shows its block, lock and speed limit from their own query.

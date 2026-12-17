@@ -140,6 +140,10 @@ pub fn refusal(live: &Live, mac: &Mac) -> Option<&'static str> {
     if scanning(live, mac) || live.scans.contains_key(mac) {
         return Some("scanning already");
     }
+    // Its upgrade's restart would cut the scan short (Channel AI leaves it alone too).
+    if live.firmware.has(mac) {
+        return Some("updating firmware");
+    }
     None
 }
 
@@ -173,10 +177,17 @@ pub fn ask(live: &mut Live, mac: Mac, system_cfg: String, now: Ts) -> Result<(),
 }
 
 /// Whether every radio the inform lists with results has them from `earliest` on (a radio
-/// without any, one switched off say, is not waited for).
+/// without any, one switched off say, is not waited for). A radio listed more than once
+/// is judged by its newest results.
 fn results_since(inform: &Value, ts: Ts, earliest: Ts) -> bool {
-    let mut ages = inform["radio_table"].as_array().into_iter().flatten().filter_map(|r| r["spectrum_table_time"].as_i64()).peekable();
-    ages.peek().is_some() && ages.all(|age| ts - age >= earliest)
+    let mut newest: HashMap<&str, i64> = HashMap::new();
+    for r in inform["radio_table"].as_array().into_iter().flatten() {
+        if let Some(age) = r["spectrum_table_time"].as_i64() {
+            let e = newest.entry(r["radio"].as_str().unwrap_or("")).or_insert(age);
+            *e = (*e).min(age);
+        }
+    }
+    !newest.is_empty() && newest.values().all(|age| ts - age >= earliest)
 }
 
 /// The event saying how the AP's full scan ended (or that it is stuck), at `ts`.
@@ -262,7 +273,7 @@ mod tests {
 
     /// A full inform at `ts`: marked scanning or not, each radio's results `ages` seconds old.
     fn inform(running: bool, ts: Ts, at: &[Ts]) -> Value {
-        let radios: Vec<Value> = at.iter().map(|a| json!({ "spectrum_table_time": ts - a })).collect();
+        let radios: Vec<Value> = at.iter().zip(["ng", "na", "6e"]).map(|(a, radio)| json!({ "radio": radio, "spectrum_table_time": ts - a })).collect();
         json!({ "spectrum_scanning": running, "radio_table": radios })
     }
 
@@ -298,6 +309,16 @@ mod tests {
         heard(&mut live, false, report("U6M", 16, "eth0", false));
         assert_eq!(refusal(&live, &mac()), Some("offline"));
         heard(&mut live, true, report("U6M", 16, "eth0", false));
+        // An upgrade under way or waiting: its restart would cut the scan short.
+        let job = crate::firmware::Job {
+            mac: mac(), name: None, from: None, target: "8.9.5".into(), url: String::new(), md5: None, sha256: None,
+            state: crate::firmware::JobState::Queued, sent_at: None, expires: None,
+        };
+        live.firmware.queue.push_back(job);
+        assert_eq!(refusal(&live, &mac()), Some("updating firmware"));
+        live.firmware.current = live.firmware.queue.pop_front();
+        assert_eq!(refusal(&live, &mac()), Some("updating firmware"));
+        live.firmware.current = None;
         assert_eq!(candidates(&live).0.len(), 1);
         assert_eq!(ask(&mut live, mac(), "cfg".into(), 1000), Ok(()));
         let cmd = crate::actions::next(&mut live, &mac()).unwrap();
@@ -382,6 +403,17 @@ mod tests {
         let none = json!({ "spectrum_scanning": false, "radio_table": [{ "radio": "ng" }] });
         let mut s = asked(1000);
         assert!(observe(&mut s, mac(), 1060, &none).is_empty(), "no results at all: not done");
+    }
+
+    #[test]
+    fn a_radio_listed_twice_is_judged_by_its_newest_results() {
+        let mut s = asked(1000);
+        let p = json!({ "spectrum_scanning": false, "radio_table": [
+            { "radio": "ng", "spectrum_table_time": 10 },
+            { "radio": "na", "spectrum_table_time": 15 },
+            { "radio": "na", "spectrum_table_time": 3000 },
+        ] });
+        assert_eq!(kinds(observe(&mut s, mac(), 1060, &p)), [EventKind::ApFullScanDone]);
     }
 
     #[test]

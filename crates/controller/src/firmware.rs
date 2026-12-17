@@ -259,6 +259,11 @@ impl Jobs {
         self.current.as_mut().filter(|j| j.mac == *mac)
     }
 
+    /// Whether the AP has an upgrade under way or waiting in the queue.
+    pub fn has(&self, mac: &Mac) -> bool {
+        self.current.iter().chain(&self.queue).any(|j| j.mac == *mac)
+    }
+
     /// Whether the AP's job is next to be sent (its command goes with its next
     /// inform whose config is current).
     pub fn queued_for(&self, mac: &Mac) -> bool {

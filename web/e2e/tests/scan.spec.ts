@@ -58,3 +58,43 @@ test("the scan grid says where each AP's full scan is and dims widths measured e
   await expect(panel.getByRole("button", { name: "Quick scan" })).toBeDisabled();
   await expect(panel.getByRole("button", { name: "Full scan running…" })).toBeDisabled();
 });
+
+test("the scan grid follows a full scan without an event, and a stuck AP holds no buttons", async ({ page }) => {
+  const now = Math.floor(Date.now() / 1000);
+  let state = "scanning";
+  const ap = (mac: string, name: string, full_scan: object | null, full_scan_refusal: string | null) => ({
+    mac,
+    name,
+    channel: 36,
+    bw: 80,
+    scanned_at: now - 120,
+    scanning: false,
+    cells: [{ channel: 36, width: 80, utilization: 10, interference: -95, ts: now - 120 }],
+    full_scan,
+    full_scan_refusal,
+  });
+  await page.route("**/api/rf/spectrum?*", (route) =>
+    route.fulfill({
+      json: {
+        band: "na",
+        country: null,
+        channels: [36, 40, 44, 48].map((channel) => ({ channel, allowed: true, dfs: false })),
+        aps: [
+          ap("02:00:00:00:00:01", "Hall", { asked: now - 900, started: now - 890, results: now - 850, ended: null, state: "stuck" }, "scanning already"),
+          // Running, then (no event: its AP went offline) interrupted.
+          ap("02:00:00:00:00:02", "Attic", { asked: now - 20, started: now - 10, results: null, ended: state === "scanning" ? null : now, state }, state === "scanning" ? "scanning already" : "offline"),
+        ],
+      },
+    }),
+  );
+  await page.goto("/radios");
+  await page.getByRole("button", { name: "Environment", exact: true }).click();
+  const panel = page.locator(".panel").filter({ hasText: "Channel scan" });
+  await expect(panel.getByRole("rowheader", { name: /Attic/ })).toContainText("scanning all widths…");
+  await expect(panel.getByRole("button", { name: "Full scan running…" })).toBeVisible();
+  state = "interrupted";
+  await expect(panel.getByRole("rowheader", { name: /Attic/ })).toContainText("full scan interrupted", { timeout: 10_000 });
+  // Only Hall's stuck scan is left: it holds neither button (in shadow mode both are off anyway).
+  await expect(panel.getByRole("button", { name: "Full scan", exact: true })).toBeVisible();
+  await expect(panel.getByRole("rowheader", { name: /Hall/ })).toContainText("full scan stuck: restart the AP");
+});
