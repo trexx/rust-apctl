@@ -795,7 +795,10 @@ export interface RadioOverview {
  */
 export type FullScanState = "asked" | "scanning" | "stuck" | "done" | "not_started" | "interrupted";
 
-/** An AP's latest full scan; `asked` is null for one apctl found running (asked before a restart of apctl, or by another controller). */
+/**
+ * An AP's latest full scan; `asked` is null for one apctl found running (asked before a restart of apctl, or by another controller).
+ * `ended`: when it was over, given up, or its AP went offline; for one stuck, when its results came (no later ones are its).
+ */
 export interface FullScan {
   asked: number | null;
   started: number | null;

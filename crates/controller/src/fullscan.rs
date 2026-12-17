@@ -75,7 +75,9 @@ pub struct FullScan {
     pub started: Option<Ts>,
     /// The first inform with every radio's results from it.
     pub results: Option<Ts>,
-    /// The first inform with it over (or when it was given up as not started).
+    /// The first inform with it over (or when it was given up as not started, or its AP
+    /// went offline). For one stuck, when its results came (or, without them, when it was
+    /// found stuck): no later results are its, however long it stays marked running.
     pub ended: Option<Ts>,
     pub state: State,
 }
@@ -217,7 +219,7 @@ fn event(kind: EventKind, mac: Mac, ts: Ts, s: &FullScan) -> Event {
 /// the AP is back with a scan still running, that one is followed as a new one.
 pub fn went_offline(scans: &mut HashMap<Mac, FullScan>, mac: Mac, ts: Ts) -> Option<Event> {
     let s = scans.get_mut(&mac).filter(|s| s.busy())?;
-    s.ended = Some(ts);
+    s.ended.get_or_insert(ts);
     if s.state == State::Asked {
         s.state = State::NotStarted;
         return Some(event(EventKind::ApFullScanFailed, mac, ts, s));
@@ -250,6 +252,7 @@ pub fn observe(scans: &mut HashMap<Mac, FullScan>, mac: Mac, ts: Ts, inform: &Va
         let stuck = s.results.is_some_and(|r| ts - r >= STUCK_AFTER_RESULTS) || s.started.is_some_and(|b| ts - b >= STUCK_AFTER);
         if stuck && s.state != State::Stuck {
             s.state = State::Stuck;
+            s.ended = Some(s.results.unwrap_or(ts));
             return vec![event(EventKind::ApFullScanStuck, s)];
         }
         return vec![];
@@ -260,7 +263,7 @@ pub fn observe(scans: &mut HashMap<Mac, FullScan>, mac: Mac, ts: Ts, inform: &Va
         if done && s.results.is_none() {
             s.results = Some(ts);
         }
-        s.ended = Some(ts);
+        s.ended.get_or_insert(ts);
         s.state = State::Done;
         return vec![event(EventKind::ApFullScanDone, s)];
     }
@@ -383,8 +386,15 @@ mod tests {
         assert_eq!(kinds(observe(&mut s, mac(), 1060 + STUCK_AFTER_RESULTS, &inform(true, 1180, &[1050, 1055]))), [EventKind::ApFullScanStuck]);
         assert!(observe(&mut s, mac(), 1200, &inform(true, 1200, &[1050, 1055])).is_empty(), "said once");
         assert!(s[&mac()].busy(), "stuck: still kept from other scans");
-        // Cleared (a restart of the AP): over.
-        assert_eq!(kinds(observe(&mut s, mac(), 1300, &inform(false, 1300, &[1050, 1055]))), [EventKind::ApFullScanDone]);
+        // Its results are those that came by then, not a later scan's.
+        assert_eq!(s[&mac()].ended, Some(1060));
+        assert!(s[&mac()].covers(1055) && !s[&mac()].covers(1150));
+        // Cleared (a restart of the AP): over, the time since it began said, its window kept.
+        let ev = observe(&mut s, mac(), 1300, &inform(false, 1300, &[1290, 1290]));
+        assert_eq!(ev[0].data["seconds"], 300);
+        assert_eq!(kinds(ev), [EventKind::ApFullScanDone]);
+        assert_eq!(s[&mac()].ended, Some(1060));
+        assert!(!s[&mac()].covers(1290), "the scan the AP ran as it came back is not this one");
     }
 
     #[test]
@@ -393,6 +403,10 @@ mod tests {
         observe(&mut s, mac(), 1010, &inform(true, 1010, &[1005, 500]));
         assert!(observe(&mut s, mac(), 1010 + STUCK_AFTER - 1, &inform(true, 1609, &[1005, 500])).is_empty());
         assert_eq!(kinds(observe(&mut s, mac(), 1010 + STUCK_AFTER, &inform(true, 1610, &[1005, 500]))), [EventKind::ApFullScanStuck]);
+        assert_eq!(s[&mac()].ended, Some(1610), "without all its results: closed when found stuck");
+        // Gone offline then: the window stays as it was.
+        went_offline(&mut s, mac(), 2000);
+        assert_eq!((s[&mac()].state, s[&mac()].ended), (State::Interrupted, Some(1610)));
     }
 
     #[test]
