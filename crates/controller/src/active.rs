@@ -424,14 +424,19 @@ impl Active {
         // One read for what the reply needs: whether a command is queued; a
         // resend asked from the UI (the flag stays until the push is built);
         // the settings; the site's size; whether it is the AP's turn for a
-        // firmware upgrade. Writing only to take a command or an upgrade.
-        let (queued, force, state, n_devices, upgrade) = {
+        // firmware upgrade, or whether a full scan holds it. Writing only to
+        // take a command or an upgrade, or to keep a held one's turn open.
+        let (queued, force, state, n_devices, upgrade, held) = {
             let live = self.live.read().unwrap();
             // An upgrade waits out a full scan under way (its restart would cut it short;
-            // a stuck one it ends): the turn waits long enough (`firmware::TURN_WAIT`).
-            let upgrade = live.firmware.queued_for(&mac) && !crate::fullscan::under_way(&live, &mac);
-            (live.commands.contains_key(&mac), live.reprovision.contains(&mac), live.state.clone(), live.devices.len(), upgrade)
+            // a stuck one it ends), its turn kept open meanwhile (below).
+            let upgrade = live.firmware.queued_for(&mac);
+            let held = upgrade && crate::fullscan::under_way(&live, &mac);
+            (live.commands.contains_key(&mac), live.reprovision.contains(&mac), live.state.clone(), live.devices.len(), upgrade && !held, held)
         };
+        if held {
+            self.live.write().unwrap().firmware.hold(&mac, ts);
+        }
         if queued && let Some(cmd) = self.queued_command(ts, mac, &server_time) {
             return cmd;
         }
@@ -1017,6 +1022,7 @@ mod tests {
         rig.live.write().unwrap().full_scans.insert(AP.parse().unwrap(), scan(crate::fullscan::State::Scanning));
         let (_, reply) = inform_as_ap(&rig, &ap_payload(&version), KEY, GCM_ZLIB).await;
         assert_eq!(reply.unwrap().1["_type"], "noop");
+        assert!(rig.live.read().unwrap().firmware.current.as_ref().is_some_and(|j| j.expires.is_some()), "its turn kept open");
         // A stuck one does not hold it (its restart is what ends it): now the upgrade.
         rig.live.write().unwrap().full_scans.insert(AP.parse().unwrap(), scan(crate::fullscan::State::Stuck));
         let (_, reply) = inform_as_ap(&rig, &ap_payload(&version), KEY, GCM_ZLIB).await;

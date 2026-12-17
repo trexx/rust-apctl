@@ -289,7 +289,9 @@ pub fn observe(scans: &mut HashMap<Mac, FullScan>, mac: Mac, ts: Ts, inform: &Va
         s.state = State::Done;
         return vec![event(EventKind::ApFullScanDone, s)];
     }
-    if s.asked.is_some_and(|a| ts - a >= NOT_STARTED_AFTER) {
+    // Counted from when its command went out (it may have waited behind others for the
+    // AP's next inform), or from the request while it has not.
+    if s.sent.or(s.asked).is_some_and(|a| ts - a >= NOT_STARTED_AFTER) {
         s.ended = Some(ts);
         s.state = State::NotStarted;
         return vec![event(EventKind::ApFullScanFailed, s)];
@@ -471,6 +473,20 @@ mod tests {
         assert_eq!(kinds(observe(&mut s, mac(), 1140, &inform(false, 1140, &[1100, 1120]))), [EventKind::ApFullScanDone]);
         let live = Live { full_scans: s, ..Default::default() };
         assert!(!under_way(&live, &mac()));
+    }
+
+    #[test]
+    fn not_started_is_counted_from_when_the_command_went_out() {
+        // Asked at 1000, its command sent at 1110 behind others.
+        let mut s = asked(1000);
+        s.get_mut(&mac()).unwrap().sent = Some(1110);
+        assert!(observe(&mut s, mac(), 1120, &inform(false, 1120, &[500])).is_empty(), "ten seconds since it went out");
+        assert!(observe(&mut s, mac(), 1229, &inform(false, 1229, &[500])).is_empty());
+        assert_eq!(kinds(observe(&mut s, mac(), 1230, &inform(false, 1230, &[500]))), [EventKind::ApFullScanFailed]);
+        // Not sent at all: from the request.
+        let mut s = asked(1000);
+        s.get_mut(&mac()).unwrap().sent = None;
+        assert_eq!(kinds(observe(&mut s, mac(), 1120, &inform(false, 1120, &[500]))), [EventKind::ApFullScanFailed]);
     }
 
     #[test]
