@@ -62,7 +62,7 @@ fn opposite(cmd: &Value) -> Option<Value> {
 /// Whether a command needs the AP online: a restart, locate, client kick or full
 /// scan would otherwise run whenever an AP that is away is back (a restart days later).
 pub fn needs_online(cmd: &Value) -> bool {
-    cmd["_type"] == "reboot" || matches!(cmd["cmd"].as_str(), Some("set-locate" | "kick-sta" | "spectrum-scan"))
+    cmd["_type"] == "reboot" || matches!(cmd["cmd"].as_str(), Some("set-locate" | "kick-sta" | "spectrum-scan" | "pcap-start"))
 }
 
 /// Queues a command, unless it [`needs_online`] and the AP is away.

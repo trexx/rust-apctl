@@ -2095,10 +2095,10 @@ impl Engine {
         for mac in &offline {
             crate::actions::drop_online_only(&mut live, mac);
             events.extend(crate::fullscan::went_offline(&mut live.full_scans, *mac, now));
-            events.extend(crate::packetcap::went_offline(&mut live.captures, mac, now));
+            events.extend(crate::packetcap::went_offline(&mut live, mac, now));
         }
         // Captures whose command never went out, or whose file never came.
-        events.extend(crate::packetcap::check(&mut live.captures, now));
+        events.extend(crate::packetcap::check(&mut live, now));
         // Quick scans that timed out, or whose AP went offline.
         if !live.scans.is_empty() {
             crate::channelai::check_scans(&mut live, now);

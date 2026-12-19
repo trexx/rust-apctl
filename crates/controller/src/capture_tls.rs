@@ -159,11 +159,21 @@ pub fn router(state: UploadState) -> Router {
 
 async fn upload(State(s): State<UploadState>, UrlPath(id): UrlPath<u64>, headers: HeaderMap, multipart: Multipart) -> (StatusCode, &'static str) {
     let token = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).unwrap_or("");
-    let Some(cap) = packetcap::expects(&s.live.read().unwrap().captures, id, token) else {
-        tracing::warn!("a capture upload for {id} was refused: no such capture under way, or another token");
-        return (StatusCode::UNAUTHORIZED, "no such capture");
+    let claimed = packetcap::claim(&mut s.live.write().unwrap().captures, id, token);
+    let cap = match claimed {
+        Ok(cap) => cap,
+        Err(packetcap::Refused::Unknown) => {
+            tracing::warn!("a capture upload for {id} was refused: no such capture under way, or another token");
+            return (StatusCode::UNAUTHORIZED, "no such capture");
+        }
+        Err(packetcap::Refused::Busy) => return (StatusCode::CONFLICT, "an upload of it is under way"),
     };
-    match tokio::time::timeout(UPLOAD_TIME, save(&s, id, cap, multipart)).await {
+    let result = tokio::time::timeout(UPLOAD_TIME, save(&s, id, cap, multipart)).await;
+    // One that did not come whole leaves room for another.
+    if !matches!(result, Ok(Ok(Some(_)))) {
+        packetcap::release(&mut s.live.write().unwrap().captures, id);
+    }
+    match result {
         Ok(Ok(Some(ev))) => {
             let _ = s.engine.send(Input::Note(ev)).await;
             (StatusCode::OK, "ok")

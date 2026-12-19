@@ -135,6 +135,9 @@ pub struct Capture {
     pub token: String,
     /// Stop was asked for: the AP ends the capture and uploads what it has.
     pub stopping: bool,
+    /// Its upload is being received: a second one at once is refused (see [`claim`]).
+    #[serde(skip, default)]
+    pub receiving: bool,
 }
 
 /// The captures apctl knows of, oldest first.
@@ -265,16 +268,28 @@ pub fn start(live: &mut Live, mac: Mac, now: Ts, req: &Request, base: &str, pin:
     crate::actions::queue(live, mac, command(req.duration, &upload_url(base, id), &token, &interfaces, req.max_kb, pin));
     let c = Capture {
         id, mac, asked: now, target: req.target.clone(), duration: req.duration, max_kb: req.max_kb, interfaces, state: State::Asked,
-        sent: None, ended: None, reason: None, bytes: None, gzip: false, token, stopping: false,
+        sent: None, ended: None, reason: None, bytes: None, gzip: false, token, stopping: false, receiving: false,
     };
     live.captures.list.push_back(c.clone());
     Ok(c)
 }
 
-/// The capture a command's upload URL names.
+/// The capture a command's upload URL names: its path ends with it (the host may hold
+/// "/capture" too, as `https://capture-box:8080/capture/1`).
 fn id_of(cmd: &Value) -> Option<u64> {
     let url = cmd["upload_url"].as_str()?;
-    url[url.find(UPLOAD_PATH)? + UPLOAD_PATH.len()..].strip_prefix('/')?.parse().ok()
+    url[url.rfind(UPLOAD_PATH)? + UPLOAD_PATH.len()..].strip_prefix('/')?.parse().ok()
+}
+
+/// Takes the capture's command back out of the AP's queue, if it is still there: a capture
+/// given up before its command went out must not start when the AP is next heard from.
+fn take_back(commands: &mut std::collections::HashMap<Mac, VecDeque<Value>>, mac: &Mac, id: u64) {
+    if let Some(q) = commands.get_mut(mac) {
+        q.retain(|q| !(q["cmd"] == "pcap-start" && id_of(q) == Some(id)));
+        if q.is_empty() {
+            commands.remove(mac);
+        }
+    }
 }
 
 /// A command went out to the AP now (`ts`), with a reply: a capture's starts its wait.
@@ -308,7 +323,15 @@ pub fn alert(captures: &mut Captures, mac: &Mac, ts: Ts, n: &Value) -> Option<Ev
     let rc = n["rc"].as_str().and_then(|r| r.trim().parse::<i64>().ok()).or_else(|| n["rc"].as_i64()).unwrap_or(0);
     // "pcap-done: Capture finished": the AP's own words, after the prefix.
     let reason = n["reason"].as_str().map(|r| r.split_once(": ").map_or(r, |(_, m)| m).to_string());
-    let c = captures.current_mut(mac)?;
+    // An upload apctl took: the capture it was for is done already, and the alert, coming
+    // after that, must not be taken for a newer capture's.
+    if kind == "pcap-upload" && rc == 0 && reason.as_deref().is_some_and(|r| r.ends_with("http code 200")) {
+        return None;
+    }
+    // The alerts name no capture: they are taken as the AP's capture's whose command went out
+    // before them (one whose command waits has not begun; an older one's alert, as one given up
+    // and still running on the AP, would come before).
+    let c = captures.current_mut(mac).filter(|c| c.sent.is_some_and(|s| ts >= s))?;
     // The upload is marked done before apctl answers it, so an AP that says it uploaded,
     // its capture still under way here, was refused (curl went through: rc 0, the HTTP code
     // in the reason) or never got through (curl's rc).
@@ -331,20 +354,34 @@ pub fn alert(captures: &mut Captures, mac: &Mac, ts: Ts, n: &Value) -> Option<Ev
     None
 }
 
-/// The AP went offline: its capture under way fails (the firmware keeps nothing across a restart).
-pub fn went_offline(captures: &mut Captures, mac: &Mac, ts: Ts) -> Option<Event> {
-    Some(fail(captures.current_mut(mac)?, ts, "the AP went offline"))
+/// The AP went offline: its capture under way fails (the firmware keeps nothing across a
+/// restart), and a command not sent yet is taken back.
+pub fn went_offline(live: &mut Live, mac: &Mac, ts: Ts) -> Option<Event> {
+    let c = live.captures.current_mut(mac)?;
+    let (id, unsent) = (c.id, c.sent.is_none());
+    let ev = fail(c, ts, "the AP went offline");
+    if unsent {
+        take_back(&mut live.commands, mac, id);
+    }
+    Some(ev)
 }
 
-/// Captures given up at `now`: a command that never went out, or no upload in time.
-pub fn check(captures: &mut Captures, now: Ts) -> Vec<Event> {
+/// Captures given up at `now`: a command that never went out (taken back), or no upload in time.
+pub fn check(live: &mut Live, now: Ts) -> Vec<Event> {
     let mut out = Vec::new();
-    for c in captures.list.iter_mut().filter(|c| !c.state.over()) {
+    let mut unsent = Vec::new();
+    for c in live.captures.list.iter_mut().filter(|c| !c.state.over()) {
         match c.sent {
-            None if now - c.asked >= NOT_SENT => out.push(fail(c, now, "its command never went out")),
+            None if now - c.asked >= NOT_SENT => {
+                unsent.push((c.mac, c.id));
+                out.push(fail(c, now, "its command never went out"));
+            }
             Some(s) if now - s >= c.duration + UPLOAD_GRACE => out.push(fail(c, now, LATE)),
             _ => {}
         }
+    }
+    for (mac, id) in unsent {
+        take_back(&mut live.commands, &mac, id);
     }
     out
 }
@@ -373,9 +410,7 @@ pub fn stop(live: &mut Live, id: u64) -> Result<(), &'static str> {
         c.state = State::Failed;
         c.ended = c.sent;
         c.reason = Some("stopped before it began".into());
-        if let Some(q) = live.commands.get_mut(&mac) {
-            q.retain(|q| !(q["cmd"] == "pcap-start" && id_of(q) == Some(id)));
-        }
+        take_back(&mut live.commands, &mac, id);
     } else if !c.stopping {
         c.stopping = true;
         crate::actions::queue(live, mac, json!({ "_type": "cmd", "cmd": "pcap-stop" }));
@@ -383,19 +418,44 @@ pub fn stop(live: &mut Live, id: u64) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Whether the upload for this capture, with this token, is welcome (its file has not come
-/// yet; one given up for being late is still taken): the most it may hold (see [`upload_cap`]).
-/// The token is compared in constant time.
-pub fn expects(captures: &Captures, id: u64, token: &str) -> Option<u64> {
-    let c = captures.list.iter().find(|c| c.id == id)?;
+/// Why an upload is refused (see [`claim`]).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// No capture of that id waits for a file with that token.
+    Unknown,
+    /// One of its uploads is being received.
+    Busy,
+}
+
+/// Takes the upload for this capture, with this token, if it is welcome (its file has not
+/// come yet; one given up for being late is still taken), and no other is being received:
+/// the most it may hold (see [`upload_cap`]). Until [`uploaded`] or [`release`], a second
+/// upload is refused. The token is compared in constant time.
+pub fn claim(captures: &mut Captures, id: u64, token: &str) -> Result<u64, Refused> {
+    let c = captures.get_mut(id).ok_or(Refused::Unknown)?;
     let same = !c.token.is_empty() && c.token.len() == token.len() && c.token.bytes().zip(token.bytes()).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0;
-    (same && c.state != State::Done).then(|| upload_cap(c.max_kb))
+    if !same || c.state == State::Done {
+        return Err(Refused::Unknown);
+    }
+    if c.receiving {
+        return Err(Refused::Busy);
+    }
+    c.receiving = true;
+    Ok(upload_cap(c.max_kb))
+}
+
+/// An upload [`claim`]ed did not come whole: another may be taken.
+pub fn release(captures: &mut Captures, id: u64) {
+    if let Some(c) = captures.get_mut(id) {
+        c.receiving = false;
+    }
 }
 
 /// The capture's file came (`bytes` long, gzipped or not): it is done, even if it was given
 /// up for being late. Its event, and the capture as it is now.
 pub fn uploaded(captures: &mut Captures, id: u64, ts: Ts, bytes: u64, gzip: bool) -> Option<(Event, Capture)> {
     let c = captures.get_mut(id).filter(|c| c.state != State::Done)?;
+    c.receiving = false;
     c.state = State::Done;
     c.ended = Some(ts);
     c.bytes = Some(bytes);
@@ -702,11 +762,22 @@ pub(crate) mod tests {
         let done = json!({ "event_string": "pcap-done", "rc": "0", "reason": "pcap-done: Capture stopped at low memory" });
         alert(&mut live.captures, &mac(), 1071, &done);
         assert_eq!((live.captures.list[0].state, live.captures.list[0].reason.as_deref()), (State::Uploading, Some("Capture stopped at low memory")));
-        assert_eq!(expects(&live.captures, c.id, &token), Some(upload_cap(10_240)));
-        assert_eq!(expects(&live.captures, c.id, &"0".repeat(32)), None, "another token");
+        assert_eq!(claim(&mut live.captures, c.id, &"0".repeat(32)), Err(Refused::Unknown), "another token");
+        assert_eq!(claim(&mut live.captures, c.id, &token), Ok(upload_cap(10_240)));
+        assert_eq!(claim(&mut live.captures, c.id, &token), Err(Refused::Busy), "one at a time");
+        release(&mut live.captures, c.id);
+        assert_eq!(claim(&mut live.captures, c.id, &token), Ok(upload_cap(10_240)), "another once that one failed");
         let (ev, _) = uploaded(&mut live.captures, c.id, 1073, 4096, true).unwrap();
         assert_eq!(ev.kind, EventKind::ApCaptureDone);
-        assert_eq!(expects(&live.captures, c.id, &token), None, "one upload");
+        assert_eq!(claim(&mut live.captures, c.id, &token), Err(Refused::Unknown), "one upload");
+        // The AP's alert that its upload went through is not taken for a newer capture's.
+        let c2 = start(&mut live, mac(), 1100, &req(Target::Uplink), BASE, "x").unwrap();
+        let cmd = live.commands[&mac()].back().unwrap().clone();
+        sent(&mut live, &cmd, 1101);
+        let ok = json!({ "event_string": "pcap-upload", "rc": "0", "reason": "pcap-upload: Finished with http code 200" });
+        assert!(alert(&mut live.captures, &mac(), 1102, &ok).is_none());
+        assert_eq!(live.captures.list[1].state, State::Sent);
+        assert_eq!(live.captures.list[1].id, c2.id);
         assert!(live.captures.list[0].state.over());
     }
 
@@ -715,27 +786,34 @@ pub(crate) mod tests {
         let mut live = live_with(&[mac()]);
         start(&mut live, mac(), 1000, &req(Target::Uplink), BASE, "x").unwrap();
         let busy = json!({ "event_string": "pcap-start", "rc": "8", "reason": "pcap-start: packet capture already running" });
+        assert!(alert(&mut live.captures, &mac(), 1005, &busy).is_none(), "its command waits: not its alert");
+        let cmd = crate::actions::next(&mut live, &mac()).unwrap();
+        sent(&mut live, &cmd, 1008);
         let ev = alert(&mut live.captures, &mac(), 1010, &busy).unwrap();
         assert_eq!((ev.kind, ev.data["reason"].as_str()), (EventKind::ApCaptureFailed, Some("packet capture already running")));
         // Its upload refused, or not through.
         for (rc, said, why) in [("0", "Finished with http code 401", "its upload failed (Finished with http code 401)"), ("90", "Finished with http code 000", "its upload failed (curl error 90; Finished with http code 000)")] {
             start(&mut live, mac(), 1100, &req(Target::Uplink), BASE, "x").unwrap();
+            let cmd = crate::actions::next(&mut live, &mac()).unwrap();
+            sent(&mut live, &cmd, 1105);
             let up = json!({ "event_string": "pcap-upload", "rc": rc, "reason": format!("pcap-upload: {said}") });
             assert_eq!(alert(&mut live.captures, &mac(), 1110, &up).unwrap().data["reason"], why);
         }
         // Sent, then nothing.
         start(&mut live, mac(), 2000, &req(Target::Uplink), BASE, "x").unwrap();
-        let cmd = live.commands[&mac()].back().unwrap().clone();
+        let cmd = crate::actions::next(&mut live, &mac()).unwrap();
         sent(&mut live, &cmd, 2010);
-        assert!(check(&mut live.captures, 2010 + 60 + UPLOAD_GRACE - 1).is_empty());
-        assert_eq!(check(&mut live.captures, 2010 + 60 + UPLOAD_GRACE)[0].data["reason"], "no file came");
-        // Never sent.
+        assert!(check(&mut live, 2010 + 60 + UPLOAD_GRACE - 1).is_empty());
+        assert_eq!(check(&mut live, 2010 + 60 + UPLOAD_GRACE)[0].data["reason"], "no file came");
+        // Never sent: given up, and its command taken back, so that it never starts.
         start(&mut live, mac(), 3000, &req(Target::Uplink), BASE, "x").unwrap();
-        assert_eq!(check(&mut live.captures, 3000 + NOT_SENT)[0].data["reason"], "its command never went out");
-        // Gone offline.
+        assert_eq!(check(&mut live, 3000 + NOT_SENT)[0].data["reason"], "its command never went out");
+        assert!(!live.commands.contains_key(&mac()), "taken back");
+        // Gone offline before its command went out: the same.
         start(&mut live, mac(), 4000, &req(Target::Uplink), BASE, "x").unwrap();
-        assert_eq!(went_offline(&mut live.captures, &mac(), 4005).unwrap().data["reason"], "the AP went offline");
-        assert!(went_offline(&mut live.captures, &mac(), 4006).is_none(), "once");
+        assert_eq!(went_offline(&mut live, &mac(), 4005).unwrap().data["reason"], "the AP went offline");
+        assert!(!live.commands.contains_key(&mac()), "taken back");
+        assert!(went_offline(&mut live, &mac(), 4006).is_none(), "once");
     }
 
     #[test]
@@ -778,6 +856,14 @@ pub(crate) mod tests {
         assert_eq!(live.captures.list.len(), KEEP_PER_AP);
         assert_eq!(prune(&mut live.captures, 1600 + KEEP_FOR).len(), KEEP_PER_AP - 1, "the newest is a week old, not more");
         assert_eq!(prune(&mut live.captures, 1601 + KEEP_FOR).len(), 1);
+    }
+
+    #[test]
+    fn a_commands_capture_is_read_from_the_end_of_its_url() {
+        let cmd = |url: &str| json!({ "cmd": "pcap-start", "upload_url": url });
+        assert_eq!(id_of(&cmd("https://capture-box:8080/capture/123")), Some(123));
+        assert_eq!(id_of(&cmd("https://[fd00::1]:8080/capture/7")), Some(7));
+        assert_eq!(id_of(&cmd("https://unifi:8080/inform")), None);
     }
 
     #[test]
