@@ -45,8 +45,15 @@ const UPLOAD_GRACE: Ts = 120;
 /// A capture whose command has not gone out this long after it was asked for is given up:
 /// each inform takes one queued command, so only an AP that stopped informing waits so long.
 const NOT_SENT: Ts = 300;
-/// The data volume keeps this much free besides a capture's room (bytes): its databases grow.
+/// The data volume keeps this much free besides the captures' room (bytes): its databases grow.
 const RESERVE: u64 = 256 << 20;
+
+/// The free space (bytes) a capture of up to `max_kb` needs on the data volume: room for its
+/// file, and for those of the captures under way (which may all upload), and [`RESERVE`].
+pub fn room_needed(captures: &Captures, max_kb: i64) -> u64 {
+    let promised: u64 = captures.list.iter().filter(|c| !c.state.over()).map(|c| upload_cap(c.max_kb)).sum();
+    upload_cap(max_kb) + promised + RESERVE
+}
 
 /// The most an upload may hold for a capture with this size cap (bytes): the firmware keeps
 /// the whole capture to about the cap (it stops one that fills its memory), and the tar and
@@ -350,10 +357,18 @@ pub fn alert(captures: &mut Captures, mac: &Mac, ts: Ts, n: &Value) -> Option<Ev
     if kind == "pcap-upload" && rc == 0 && reason.as_deref().is_some_and(|r| r.ends_with("http code 200")) {
         return None;
     }
-    // The alerts name no capture: they are taken as the AP's capture's whose command went out
-    // before them (one whose command waits has not begun; an older one's alert, as one given up
-    // and still running on the AP, would come before).
-    let c = captures.current_mut(mac).filter(|c| c.sent.is_some_and(|s| ts >= s))?;
+    // The alerts name no capture: each is taken as the AP's capture's only at the step it
+    // follows (its start once the command went out, its end while it captures, its upload's
+    // outcome while it uploads), and after the command went out, so that a late one from an
+    // older capture (one given up and still running on the AP) cannot move a newer one on or
+    // fail it. One lost leaves its capture where it is, for `check` to give up in time.
+    let follows = match kind {
+        "pcap-start" => State::Sent,
+        "pcap-done" => State::Capturing,
+        "pcap-upload" => State::Uploading,
+        _ => return None,
+    };
+    let c = captures.current_mut(mac).filter(|c| c.state == follows && c.sent.is_some_and(|s| ts >= s))?;
     // The upload is marked done before apctl answers it, so an AP that says it uploaded,
     // its capture still under way here, was refused (curl went through: rc 0, the HTTP code
     // in the reason) or never got through (curl's rc).
@@ -364,27 +379,25 @@ pub fn alert(captures: &mut Captures, mac: &Mac, ts: Ts, n: &Value) -> Option<Ev
     if rc != 0 {
         return Some(fail(c, ts, reason.unwrap_or_else(|| format!("{kind} failed ({rc})"))));
     }
-    match kind {
-        "pcap-start" if matches!(c.state, State::Asked | State::Sent) => c.state = State::Capturing,
-        "pcap-done" if c.state != State::Uploading => {
-            c.state = State::Uploading;
-            // Why it ended early, if it did ("Capture stopped at low memory").
-            c.reason = reason.filter(|r| r != "Capture finished");
-        }
-        _ => {}
+    if kind == "pcap-start" {
+        c.state = State::Capturing;
+    } else {
+        c.state = State::Uploading;
+        // Why it ended early, if it did ("Capture stopped at low memory").
+        c.reason = reason.filter(|r| r != "Capture finished");
     }
     None
 }
 
-/// The AP went offline: its capture under way fails (the firmware keeps nothing across a
-/// restart), and a command not sent yet is taken back.
+/// The AP went offline: a capture whose command it never got fails, the command taken back.
+/// One it began is left to [`check`]: an AP can be quiet for a while and capture on (and
+/// upload), and one that restarted uploads nothing, so it is given up when its file is late
+/// (an upgrade waits as long).
 pub fn went_offline(live: &mut Live, mac: &Mac, ts: Ts) -> Option<Event> {
-    let c = live.captures.current_mut(mac)?;
-    let (id, unsent) = (c.id, c.sent.is_none());
+    let c = live.captures.current_mut(mac).filter(|c| c.sent.is_none())?;
+    let id = c.id;
     let ev = fail(c, ts, "the AP went offline");
-    if unsent {
-        take_back(&mut live.commands, mac, id);
-    }
+    take_back(&mut live.commands, mac, id);
     Some(ev)
 }
 
@@ -490,13 +503,14 @@ pub fn uploaded(captures: &mut Captures, id: u64, ts: Ts, bytes: u64, gzip: bool
 }
 
 /// The captures to forget at `now`: older than [`KEEP_FOR`], or past an AP's [`KEEP_PER_AP`]
-/// newest. One under way is kept. Removed from the list; their files are the caller's to delete.
+/// newest done (with a file) or failed, each counted apart: failures never push a file out.
+/// One under way is kept. Removed from the list; their files are the caller's to delete.
 pub fn prune(captures: &mut Captures, now: Ts) -> Vec<u64> {
-    let mut per_ap: std::collections::HashMap<Mac, usize> = Default::default();
+    let mut per_ap: std::collections::HashMap<(Mac, bool), usize> = Default::default();
     let mut gone = Vec::new();
     // Newest first, so each AP's newest are counted first.
     for c in captures.list.iter().rev() {
-        let n = per_ap.entry(c.mac).or_default();
+        let n = per_ap.entry((c.mac, c.state == State::Done)).or_default();
         *n += 1;
         if c.state.over() && (*n > KEEP_PER_AP || now - c.asked > KEEP_FOR) {
             gone.push(c.id);
@@ -619,11 +633,16 @@ pub async fn create(axum::extract::State(s): axum::extract::State<AppState>, Mac
     // Room for its file, the databases' room kept (the volume is theirs too).
     let data = uploads.dir.parent().unwrap_or(&uploads.dir).to_path_buf();
     let free = tokio::task::spawn_blocking(move || free_bytes(&data)).await.map_err(|e| ApiError::internal(e.to_string()))?;
-    if let Some(free) = free.filter(|f| *f < upload_cap(req.max_kb) + RESERVE) {
-        return Err(ApiError::conflict(format!("apctl's data volume has {} MB free: too little for a capture of up to {} MB", free >> 20, req.max_kb / 1024)));
-    }
     let now = crate::clock::now_ts();
-    let c = start(&mut s.live.write().unwrap(), mac, now, &req, &uploads.base, &uploads.pin).map_err(|why| ApiError::conflict(format!("the AP cannot capture now: {why}")))?;
+    let c = {
+        let mut live = s.live.write().unwrap();
+        // Checked with the captures as they are when this one joins them.
+        if let Some(free) = free.filter(|f| *f < room_needed(&live.captures, req.max_kb)) {
+            let under_way = if live.captures.under_way() > 0 { " with the captures under way" } else { "" };
+            return Err(ApiError::conflict(format!("apctl's data volume has {} MB free: too little for a capture of up to {} MB{under_way}", free >> 20, req.max_kb / 1024)));
+        }
+        start(&mut live, mac, now, &req, &uploads.base, &uploads.pin).map_err(|why| ApiError::conflict(format!("the AP cannot capture now: {why}")))?
+    };
     let data = json!({ "capture": c.id, "interfaces": c.interfaces, "duration": c.duration, "max_kb": c.max_kb });
     s.note(Event::device(now, EventKind::ApCaptureRequested, mac, data)).await;
     Ok(Json(c))
@@ -821,6 +840,12 @@ pub(crate) mod tests {
             let cmd = crate::actions::next(&mut live, &mac()).unwrap();
             sent(&mut live, &cmd, 1105);
             let up = json!({ "event_string": "pcap-upload", "rc": rc, "reason": format!("pcap-upload: {said}") });
+            assert!(alert(&mut live.captures, &mac(), 1106, &up).is_none(), "not while it captures: an older capture's");
+            let step = |kind: &str| json!({ "event_string": kind, "rc": "0", "reason": format!("{kind}: x") });
+            assert!(alert(&mut live.captures, &mac(), 1107, &step("pcap-done")).is_none());
+            assert_eq!(live.captures.current_mut(&mac()).unwrap().state, State::Sent, "its end only once it captures");
+            alert(&mut live.captures, &mac(), 1107, &step("pcap-start"));
+            alert(&mut live.captures, &mac(), 1108, &step("pcap-done"));
             assert_eq!(alert(&mut live.captures, &mac(), 1110, &up).unwrap().data["reason"], why);
         }
         // Sent, then nothing.
@@ -838,6 +863,13 @@ pub(crate) mod tests {
         assert_eq!(went_offline(&mut live, &mac(), 4005).unwrap().data["reason"], "the AP went offline");
         assert!(!live.commands.contains_key(&mac()), "taken back");
         assert!(went_offline(&mut live, &mac(), 4006).is_none(), "once");
+        // One it began goes on through a quiet spell, and is given up only when its file is late.
+        start(&mut live, mac(), 5000, &req(Target::Uplink), BASE, "x").unwrap();
+        let cmd = crate::actions::next(&mut live, &mac()).unwrap();
+        sent(&mut live, &cmd, 5001);
+        assert!(went_offline(&mut live, &mac(), 5030).is_none());
+        assert!(live.captures.capturing(&mac()), "an upgrade still waits for it");
+        assert_eq!(check(&mut live, 5001 + 60 + UPLOAD_GRACE)[0].data["reason"], "no file came");
     }
 
     #[test]
@@ -878,6 +910,16 @@ pub(crate) mod tests {
         }
         assert_eq!(prune(&mut live.captures, 2000), ids[..2]);
         assert_eq!(live.captures.list.len(), KEEP_PER_AP);
+        // Failures are counted apart: they push out older failures, never a file.
+        let mut failed = Vec::new();
+        for i in 0..6 {
+            let c = start(&mut live, mac(), 1800 + i, &req(Target::Uplink), BASE, "x").unwrap();
+            stop(&mut live, c.id).unwrap();
+            failed.push(c.id);
+        }
+        assert_eq!(prune(&mut live.captures, 2000), failed[..1]);
+        assert_eq!(live.captures.list.iter().filter(|c| c.state == State::Done).count(), KEEP_PER_AP);
+        live.captures.list.retain(|c| c.state == State::Done);
         assert_eq!(prune(&mut live.captures, 1600 + KEEP_FOR).len(), KEEP_PER_AP - 1, "the newest is a week old, not more");
         assert_eq!(prune(&mut live.captures, 1601 + KEEP_FOR).len(), 1);
     }
@@ -892,6 +934,17 @@ pub(crate) mod tests {
         assert_eq!(at(Value::Null), "https://unifi:8080", "none reported");
         assert_eq!(at(json!("")), "https://unifi:8080");
         assert_eq!((url_host("fd00::1"), url_host("[fd00::1]"), url_host("unifi")), ("[fd00::1]".into(), "[fd00::1]".into(), "unifi".into()));
+    }
+
+    #[test]
+    fn a_capture_needs_room_for_the_files_of_those_under_way_too() {
+        let macs: Vec<Mac> = (1..=2).map(|i| format!("02:00:00:00:00:0{i}").parse().unwrap()).collect();
+        let mut live = live_with(&macs);
+        assert_eq!(room_needed(&live.captures, 51_200), upload_cap(51_200) + RESERVE);
+        let c = start(&mut live, macs[0], 1000, &Request { target: Target::Uplink, duration: 60, max_kb: 51_200 }, BASE, "x").unwrap();
+        assert_eq!(room_needed(&live.captures, 1024), upload_cap(1024) + upload_cap(51_200) + RESERVE);
+        uploaded(&mut live.captures, c.id, 1100, 10, false);
+        assert_eq!(room_needed(&live.captures, 1024), upload_cap(1024) + RESERVE, "its file is on the volume already");
     }
 
     #[test]
