@@ -55,9 +55,10 @@ pub fn room_needed(captures: &Captures, max_kb: i64) -> u64 {
     upload_cap(max_kb) + promised + RESERVE
 }
 
-/// The most an upload may hold for a capture with this size cap (bytes): the firmware keeps
-/// the whole capture to about the cap (it stops one that fills its memory), and the tar and
-/// a second band's file are allowed for.
+/// The most an upload may hold for a capture with this size cap (bytes). The firmware runs one
+/// capture for all its interfaces, its cap the packet data of them all together (it stops one
+/// that fills its memory); the files' record headers add at most an eighth, the tar a little:
+/// twice the cap, and a MB, is room enough.
 pub fn upload_cap(max_kb: i64) -> u64 {
     u64::try_from(max_kb).unwrap_or(0) * 1024 * 2 + (1 << 20)
 }
