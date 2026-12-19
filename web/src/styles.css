@@ -1517,6 +1517,36 @@ input.search.num-input {
   margin-top: 6px;
 }
 
+/* A modal dialog (a native <dialog>), as the packet capture's. */
+.dialog {
+  width: min(960px, calc(100vw - 32px));
+  max-height: calc(100vh - 64px);
+  color: var(--text);
+  padding: 16px 18px;
+}
+.dialog::backdrop {
+  background: rgba(0, 0, 0, 0.45);
+}
+.dialog-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+.dialog-head h2 {
+  margin: 0;
+}
+.dialog-close {
+  margin-left: auto;
+}
+/* Not the spacing of the actions row it opens from. */
+.dialog .small {
+  margin-top: 0;
+}
+.dialog .backup-row {
+  margin: 10px 0;
+}
+
 /* Settings editor. */
 /* A row's on/off beside its name (Row's `on`): the name keeps the label's colour. */
 .form-label-check {

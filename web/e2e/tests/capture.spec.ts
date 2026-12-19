@@ -1,4 +1,5 @@
-// An AP's packet captures, on its page: started, followed, stopped, downloaded and deleted.
+// An AP's packet captures, in a dialog opened from its page: started, followed, stopped,
+// downloaded and deleted.
 import { demo, expect, test } from "./demo";
 
 test("an AP's page starts a capture, follows it, and offers its file", async ({ page }) => {
@@ -44,7 +45,8 @@ test("an AP's page starts a capture, follows it, and offers its file", async ({ 
     return route.fulfill({ json: {} });
   });
   await page.goto(`/devices/${mac}`);
-  const panel = page.locator(".panel").filter({ hasText: "The AP captures with its own tools" });
+  await page.getByRole("button", { name: "Packet capture" }).click();
+  const panel = page.getByRole("dialog", { name: "Packet capture" });
   // An earlier one that failed, with the AP's reason; nothing to download.
   await expect(panel.getByRole("row", { name: /Wired uplink/ })).toContainText("packet capture already running");
   await expect(panel.getByRole("link", { name: "Download" })).toHaveCount(0);
@@ -65,6 +67,13 @@ test("an AP's page starts a capture, follows it, and offers its file", async ({ 
   await expect(row).toContainText("2.0 KB");
   await expect(row.getByRole("link", { name: "Download" })).toHaveAttribute("href", "/api/captures/1000/file");
   await expect(row.getByRole("button", { name: "Delete" })).toBeEnabled();
+  // Closed, it leaves the page as it was; opened again, it shows the captures.
+  await page.keyboard.press("Escape");
+  await expect(panel).toHaveCount(0);
+  await page.getByRole("button", { name: "Packet capture" }).click();
+  await expect(panel.getByRole("row", { name: /“Home”/ })).toContainText("done");
+  await panel.getByRole("button", { name: "Close" }).click();
+  await expect(panel).toHaveCount(0);
 });
 
 test("an AP that cannot capture says why, and its Start is off", async ({ page }) => {
@@ -77,15 +86,15 @@ test("an AP that cannot capture says why, and its Start is off", async ({ page }
     route.fulfill({ json: { captures: [], unavailable: "its firmware cannot capture", networks: [] } }),
   );
   await page.goto(`/devices/${mac}`);
-  const panel = page.locator(".panel").filter({ hasText: "The AP captures with its own tools" });
+  await page.getByRole("button", { name: "Packet capture" }).click();
+  const panel = page.getByRole("dialog", { name: "Packet capture" });
   await expect(panel.getByText("Not now: its firmware cannot capture")).toBeVisible();
   await expect(panel.getByRole("button", { name: "Start" })).toBeDisabled();
   // Without Wi-Fi networks, only the uplink is offered.
   await expect(panel.getByRole("combobox").first().locator("option")).toHaveText(["Wired uplink"]);
 });
 
-test("in shadow mode an AP's page has no packet capture", async ({ page }) => {
+test("in shadow mode an AP's packet capture is off", async ({ page }) => {
   await page.goto(`/devices/${demo.aps.livingRoom}`);
-  await expect(page.getByRole("heading", { name: "Radios" })).toBeVisible();
-  await expect(page.getByRole("heading", { name: "Packet capture" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Packet capture" })).toBeDisabled();
 });

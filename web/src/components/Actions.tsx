@@ -25,8 +25,9 @@ import {
   speedLimitOptions,
 } from "./settings/speedLimitOptions";
 
-// The terminal (and xterm.js) loads only when one is opened.
+// The terminal (and xterm.js) loads only when one is opened; the capture dialog too.
 const Terminal = lazyNamed(() => import("./Terminal"), "Terminal");
+const PacketCapture = lazyNamed(() => import("./PacketCapture"), "PacketCapture");
 
 /** Whether actions can be used: active mode, signed in. */
 function useCanAct(): { can: boolean; why: string | null } {
@@ -52,6 +53,7 @@ export function DeviceActions({
   const { can, why } = useCanAct();
   const { busy, msg, run } = useRunner([keys.device(mac), keys.devices()]);
   const [terminal, setTerminal] = useState(false);
+  const [capture, setCapture] = useState(false);
   const navigate = useNavigate();
   if (!can && !why) return null;
   const off = !can || busy || !online;
@@ -131,11 +133,25 @@ export function DeviceActions({
         >
           Terminal
         </button>
+        <button
+          className="btn small"
+          // Open on an AP that is away too: its earlier captures are there to download.
+          disabled={!can}
+          title="Record the AP's traffic, to download for Wireshark"
+          onClick={() => setCapture(true)}
+        >
+          Packet capture
+        </button>
       </div>
       <Outcome msg={msg} why={why} />
       {terminal && (
         <Suspense fallback={<div className="small muted">Loading…</div>}>
           <Terminal mac={mac} name={name} onClose={() => setTerminal(false)} />
+        </Suspense>
+      )}
+      {capture && (
+        <Suspense fallback={null}>
+          <PacketCapture mac={mac} name={name} onClose={() => setCapture(false)} />
         </Suspense>
       )}
     </div>

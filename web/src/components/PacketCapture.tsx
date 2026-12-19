@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   captureOver,
   deleteCapture,
@@ -60,10 +60,18 @@ function stateText(c: Capture, now: number): string {
 }
 
 /**
- * An AP's packet captures: start one (what, for how long, up to what size), follow it,
- * stop it, download and delete what it uploaded. For those who can edit, in active mode.
+ * An AP's packet captures, in a dialog opened from its actions: start one (what, for how
+ * long, up to what size), follow it, stop it, download and delete what it uploaded. Closing
+ * it leaves a capture running; opening it again shows where it is.
  */
-export function PacketCapture({ mac }: { mac: Mac }) {
+export function PacketCapture({ mac, name, onClose }: { mac: Mac; name: string; onClose: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  // Modal from the start: the page behind is inert, and Escape closes it.
+  useEffect(() => {
+    const d = dialog.current;
+    d?.showModal();
+    return () => d?.close();
+  }, []);
   const q = useCaptures(mac);
   const now = useNow();
   const { busy, msg, run } = useRunner([keys.captures(mac)]);
@@ -71,9 +79,15 @@ export function PacketCapture({ mac }: { mac: Mac }) {
   const [seconds, setSeconds] = useState(60);
   const [mb, setMb] = useState(10);
   return (
-    <div>
-      <h2>Packet capture</h2>
-      <div className="panel">
+    <dialog ref={dialog} className="dialog panel" aria-labelledby="capture-title" onClose={onClose}>
+      <div className="dialog-head">
+        <h2 id="capture-title">Packet capture</h2>
+        <span className="muted small">{name}</span>
+        <button className="btn small dialog-close" onClick={() => dialog.current?.close()}>
+          Close
+        </button>
+      </div>
+      <div>
         <QueryState q={q}>
           {(d) => {
             const options = targets(d.networks);
@@ -171,6 +185,6 @@ export function PacketCapture({ mac }: { mac: Mac }) {
           }}
         </QueryState>
       </div>
-    </div>
+    </dialog>
   );
 }

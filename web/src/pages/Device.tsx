@@ -47,7 +47,6 @@ import {
   VapTable,
 } from "../components/DeviceRadios";
 import { DeviceActions } from "../components/Actions";
-import { PacketCapture } from "../components/PacketCapture";
 import { lazyNamed } from "../lazy";
 
 // The AP's settings and their editor are only for those who can edit: load them on demand.
@@ -280,9 +279,6 @@ function DevicePage({ mac }: { mac: string }) {
           </tbody>
         </table>
       </div>
-
-      {/* It sends the AP commands and offers its traffic for download: for those who can edit, in active mode. */}
-      {canEdit && active === true && <PacketCapture mac={mac} />}
 
       <div className="grid2">
         <DeviceEvents mac={mac} />

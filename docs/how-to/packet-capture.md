@@ -16,7 +16,7 @@ capture. It needs apctl in active mode, and a login.
 
 ## Take a capture
 
-1. Open the AP's page and go to **Packet capture**, below its clients.
+1. Open the AP's page and press **Packet capture**, beside **Terminal**.
 2. Choose what to capture:
    - **Wi-Fi, both bands**, **Wi-Fi 2.4 GHz** or **Wi-Fi 5 GHz**: every network of the
      AP on those bands, and the air on those radios.
@@ -28,7 +28,8 @@ capture. It needs apctl in active mode, and a login.
 4. Press **Start**. The AP starts with its next report.
 
 The row follows it: capturing (with the time left), uploading, then done. **Stop** ends
-it early, and the AP uploads what it has. If the page says why an AP cannot capture now
+it early, and the AP uploads what it has. Closing the dialog leaves the capture running;
+open it again to see where it is. If the page says why an AP cannot capture now
 (for example "its firmware cannot capture"), **Start** stays off.
 
 ## Open it
@@ -46,7 +47,7 @@ merge them with `mergecap -w capture.pcapng *.pcap`.
 ## Keep in mind
 
 - A capture holds your clients' traffic. Only someone logged in can start or download
-  one. Without a login (`--no-login`) the section is not shown, and downloads are
+  one. Without a login (`--no-login`) the button is not shown, and downloads are
   withheld.
 - The firmware turns off the AP's packet acceleration while it captures, so the AP may
   forward less traffic until the capture ends.
