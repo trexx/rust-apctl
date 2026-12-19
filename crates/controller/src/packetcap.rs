@@ -136,11 +136,13 @@ pub struct Capture {
     pub reason: Option<String>,
     /// The size of its upload (bytes), and whether it is gzipped.
     pub bytes: Option<u64>,
+    #[serde(default)]
     pub gzip: bool,
     /// Its upload's bearer token (hex): known to apctl and the AP only.
     #[serde(skip, default)]
     pub token: String,
     /// Stop was asked for: the AP ends the capture and uploads what it has.
+    #[serde(default)]
     pub stopping: bool,
     /// Its upload is being received: a second one at once is refused (see [`claim`]).
     #[serde(skip, default)]
@@ -204,6 +206,10 @@ pub fn refusal(live: &Live, mac: &Mac) -> Option<&'static str> {
     }
     if live.captures.capturing(mac) {
         return Some("capturing already");
+    }
+    // A scan takes the radios off their channels (and one stuck applies nothing sent to it).
+    if live.scans.contains_key(mac) || crate::fullscan::scanning(live, mac) || crate::fullscan::under_way(live, mac) || crate::fullscan::stuck(live, mac) {
+        return Some("scanning");
     }
     // Its upgrade's restart would cut the capture short.
     if live.firmware.has(mac) {
@@ -405,7 +411,9 @@ pub fn went_offline(live: &mut Live, mac: &Mac, ts: Ts) -> Option<Event> {
 pub fn check(live: &mut Live, now: Ts) -> Vec<Event> {
     let mut out = Vec::new();
     let mut unsent = Vec::new();
-    for c in live.captures.list.iter_mut().filter(|c| !c.state.over()) {
+    // One whose upload is coming in is left to it (an upload has `UPLOAD_TIME`; one that fails
+    // releases it, and the next check gives it up).
+    for c in live.captures.list.iter_mut().filter(|c| !c.state.over() && !c.receiving) {
         match c.sent {
             None if now - c.asked >= NOT_SENT => {
                 unsent.push((c.mac, c.id));
@@ -462,14 +470,15 @@ pub enum Refused {
     Busy,
 }
 
-/// Takes the upload for this capture, with this token, if it is welcome (its file has not
-/// come yet; one given up for being late is still taken), and no other is being received:
+/// Takes the upload for this capture, with this token, if it is welcome (the capture is under
+/// way: one given up takes none, so that the room counted for captures is theirs, see
+/// [`room_needed`]), and no other is being received:
 /// the most it may hold (see [`upload_cap`]). Until [`uploaded`] or [`release`], a second
 /// upload is refused. The token is compared in constant time.
 pub fn claim(captures: &mut Captures, id: u64, token: &str) -> Result<u64, Refused> {
     let c = captures.get_mut(id).ok_or(Refused::Unknown)?;
     let same = !c.token.is_empty() && c.token.len() == token.len() && c.token.bytes().zip(token.bytes()).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0;
-    if !same || c.state == State::Done {
+    if !same || c.state.over() {
         return Err(Refused::Unknown);
     }
     if c.receiving {
@@ -486,19 +495,19 @@ pub fn release(captures: &mut Captures, id: u64) {
     }
 }
 
-/// The capture's file came (`bytes` long, gzipped or not): it is done, even if it was given
-/// up for being late. Its event, and the capture as it is now.
+/// The capture as it will be once its file came (`bytes` long, gzipped or not), at `ts`: what
+/// is kept beside the file, written before [`uploaded`] makes it so. None if it is over.
+pub fn finished(captures: &Captures, id: u64, ts: Ts, bytes: u64, gzip: bool) -> Option<Capture> {
+    let c = captures.list.iter().find(|c| c.id == id && !c.state.over())?;
+    Some(Capture { state: State::Done, ended: Some(ts), bytes: Some(bytes), gzip, receiving: false, ..c.clone() })
+}
+
+/// The capture's file came (see [`finished`]): it is done. Its event, and the capture as it
+/// is now; None if it is over (or gone) meanwhile.
 pub fn uploaded(captures: &mut Captures, id: u64, ts: Ts, bytes: u64, gzip: bool) -> Option<(Event, Capture)> {
-    let c = captures.get_mut(id).filter(|c| c.state != State::Done)?;
-    c.receiving = false;
-    c.state = State::Done;
-    c.ended = Some(ts);
-    c.bytes = Some(bytes);
-    c.gzip = gzip;
-    // A reason the AP gave for ending early stays; one for giving up goes.
-    if c.reason.as_deref() == Some(LATE) {
-        c.reason = None;
-    }
+    let done = finished(captures, id, ts, bytes, gzip)?;
+    let c = captures.get_mut(id)?;
+    *c = done;
     Some((event(EventKind::ApCaptureDone, ts, c), c.clone()))
 }
 
@@ -531,6 +540,11 @@ pub fn sidecar(dir: &Path, id: u64) -> PathBuf {
     dir.join(format!("{id}.json"))
 }
 
+/// The description as it is written, before it takes [`sidecar`]'s place.
+pub fn sidecar_temp(dir: &Path, id: u64) -> PathBuf {
+    dir.join(format!("{id}.json.tmp"))
+}
+
 /// The file an upload is written to as it comes.
 pub fn partial(dir: &Path, id: u64) -> PathBuf {
     dir.join(format!("{id}.part"))
@@ -538,7 +552,7 @@ pub fn partial(dir: &Path, id: u64) -> PathBuf {
 
 /// Deletes a capture's files.
 pub fn remove_files(dir: &Path, id: u64) {
-    for p in [file(dir, id), sidecar(dir, id), partial(dir, id)] {
+    for p in [file(dir, id), sidecar(dir, id), sidecar_temp(dir, id), partial(dir, id)] {
         if let Err(e) = std::fs::remove_file(&p)
             && e.kind() != std::io::ErrorKind::NotFound
         {
@@ -548,7 +562,9 @@ pub fn remove_files(dir: &Path, id: u64) {
 }
 
 /// The captures whose files came, from `dir` (at start): what else is there (an upload cut
-/// short by the restart, a file without its description) is deleted.
+/// short by the restart, a file without its description) is deleted. A description that
+/// cannot be read keeps its files, unlisted: they are not deleted for a read failing, or a
+/// description written by another version.
 pub fn load(dir: &Path) -> Captures {
     let mut list = Vec::new();
     let mut kept = std::collections::HashSet::new();
@@ -568,7 +584,12 @@ pub fn load(dir: &Path) -> Captures {
                 list.push(c);
             }
             Ok(_) => {}
-            Err(e) => tracing::warn!("cannot read {}: {e:#}", p.display()),
+            Err(e) => {
+                tracing::warn!("cannot read {}, so its capture is not listed (its files are kept): {e:#}", p.display());
+                if let Some(id) = p.file_stem().and_then(|s| s.to_str()).and_then(|s| s.parse::<u64>().ok()) {
+                    kept.insert(id);
+                }
+            }
         }
     }
     for p in &names {
@@ -934,6 +955,47 @@ pub(crate) mod tests {
         assert_eq!(at(Value::Null), "https://unifi:8080", "none reported");
         assert_eq!(at(json!("")), "https://unifi:8080");
         assert_eq!((url_host("fd00::1"), url_host("[fd00::1]"), url_host("unifi")), ("[fd00::1]".into(), "[fd00::1]".into(), "unifi".into()));
+    }
+
+    #[test]
+    fn a_description_that_cannot_be_read_keeps_its_files_and_an_older_one_reads() {
+        let dir = crate::model::tests::TestDir::new("capture-load");
+        for (id, json) in [(1, "{ not json"), (2, &serde_json::to_string(&json!({
+            "id": 2, "mac": "02:00:00:00:00:01", "asked": 1000, "target": { "kind": "uplink" }, "duration": 60, "max_kb": 1024,
+            "interfaces": ["eth0"], "state": "done", "sent": 1001, "ended": 1070, "reason": null, "bytes": 10,
+        })).unwrap())] {
+            std::fs::write(sidecar(&dir, id), json).unwrap();
+            std::fs::write(file(&dir, id), b"tar").unwrap();
+        }
+        std::fs::write(file(&dir, 3), b"no description").unwrap();
+        let loaded = load(&dir);
+        assert_eq!(loaded.list.iter().map(|c| c.id).collect::<Vec<_>>(), [2], "one without the fields added since");
+        assert!(file(&dir, 1).exists() && sidecar(&dir, 1).exists(), "kept, though not listed");
+        assert!(!file(&dir, 3).exists(), "a file without a description goes");
+    }
+
+    #[test]
+    fn a_capture_whose_upload_is_coming_in_is_not_given_up_and_one_given_up_takes_none() {
+        let mut live = live_with(&[mac()]);
+        let c = start(&mut live, mac(), 1000, &req(Target::Uplink), BASE, "x").unwrap();
+        let cmd = crate::actions::next(&mut live, &mac()).unwrap();
+        sent(&mut live, &cmd, 1001);
+        claim(&mut live.captures, c.id, &c.token).unwrap();
+        assert!(check(&mut live, 1001 + 60 + UPLOAD_GRACE).is_empty(), "its upload has time of its own");
+        release(&mut live.captures, c.id);
+        assert_eq!(check(&mut live, 1001 + 60 + UPLOAD_GRACE + 1).len(), 1);
+        assert_eq!(claim(&mut live.captures, c.id, &c.token), Err(Refused::Unknown), "given up: its room is no longer counted");
+    }
+
+    #[test]
+    fn a_scan_and_a_capture_do_not_run_together_and_channel_ai_leaves_a_capturing_ap_alone() {
+        let mut live = live_with(&[mac()]);
+        live.scans.insert(mac(), crate::channelai::Scan { band: "na", started: 1000, seen_scanning: false });
+        assert_eq!(refusal(&live, &mac()), Some("scanning"));
+        live.scans.clear();
+        start(&mut live, mac(), 1000, &req(Target::Uplink), BASE, "x").unwrap();
+        assert_eq!(crate::fullscan::refusal(&live, &mac()), Some("capturing packets"));
+        assert!(crate::channelai::pinned(&live, "na").contains(&mac()), "its channel kept");
     }
 
     #[test]

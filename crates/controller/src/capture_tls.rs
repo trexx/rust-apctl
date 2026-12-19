@@ -171,7 +171,7 @@ async fn upload(State(s): State<UploadState>, UrlPath(id): UrlPath<u64>, headers
     };
     // However this ends (a request dropped with its connection too), one that did not come
     // whole leaves room for another, and no part of it on disk.
-    let mut receiving = Receiving { live: s.live.clone(), id, part: packetcap::partial(&s.dir, id), whole: false };
+    let mut receiving = Receiving { live: s.live.clone(), id, dir: s.dir.clone(), whole: false };
     let result = tokio::time::timeout(UPLOAD_TIME, save(&s, id, cap, multipart)).await;
     receiving.whole = matches!(result, Ok(Ok(Some(_))));
     drop(receiving);
@@ -192,12 +192,12 @@ async fn upload(State(s): State<UploadState>, UrlPath(id): UrlPath<u64>, headers
     }
 }
 
-/// An upload [`packetcap::claim`]ed: unless it came whole, dropping it releases the claim and
-/// deletes what was written of it.
+/// An upload [`packetcap::claim`]ed: unless it came whole (its capture marked done, the last
+/// step), dropping it releases the claim and deletes what was written of it in `dir`.
 struct Receiving {
     live: SharedLive,
     id: u64,
-    part: PathBuf,
+    dir: PathBuf,
     whole: bool,
 }
 
@@ -205,18 +205,25 @@ impl Drop for Receiving {
     fn drop(&mut self) {
         if !self.whole {
             packetcap::release(&mut self.live.write().unwrap().captures, self.id);
-            let _ = std::fs::remove_file(&self.part);
+            packetcap::remove_files(&self.dir, self.id);
         }
     }
 }
 
-/// Writes the upload's `file` field to disk (up to `cap` bytes), then marks the capture done
-/// (and keeps what it is beside the file): its event, or none if the capture ended meanwhile.
+/// A new file only apctl's user may read (the captures hold clients' traffic).
+async fn create_private(path: &Path) -> std::io::Result<tokio::fs::File> {
+    tokio::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path).await
+}
+
+/// Writes the upload's `file` field to disk (up to `cap` bytes), and what the capture is beside
+/// it, then marks the capture done, the last step (what was written of one that fails on the
+/// way is deleted with its claim, see [`Receiving`]): its event, or none if the capture ended
+/// meanwhile.
 async fn save(s: &UploadState, id: u64, cap: u64, mut multipart: Multipart) -> Result<Option<crate::engine::Event>> {
-    tokio::fs::create_dir_all(&s.dir).await?;
+    tokio::fs::DirBuilder::new().recursive(true).mode(0o700).create(&s.dir).await?;
     let part = packetcap::partial(&s.dir, id);
     let result = async {
-        let mut f = tokio::fs::File::create(&part).await?;
+        let mut f = create_private(&part).await?;
         let (mut bytes, mut head) = (0u64, Vec::<u8>::new());
         while let Some(mut field) = multipart.next_field().await? {
             if field.name() != Some("file") {
@@ -236,22 +243,17 @@ async fn save(s: &UploadState, id: u64, cap: u64, mut multipart: Multipart) -> R
         Ok(None)
     }
     .await;
-    let Some((bytes, gzip)) = result.inspect_err(|_| drop(std::fs::remove_file(&part)))? else {
-        let _ = tokio::fs::remove_file(&part).await;
-        anyhow::bail!("no file field");
-    };
-    let file = packetcap::file(&s.dir, id);
-    tokio::fs::rename(&part, &file).await?;
-    let done = {
-        let mut live = s.live.write().unwrap();
-        packetcap::uploaded(&mut live.captures, id, crate::clock::now_ts(), bytes, gzip)
-    };
-    let Some((ev, c)) = done else {
-        let _ = tokio::fs::remove_file(&file).await;
-        return Ok(None);
-    };
-    // What it is, for the next start (the list is in memory).
-    tokio::fs::write(packetcap::sidecar(&s.dir, id), serde_json::to_vec(&c)?).await?;
+    let Some((bytes, gzip)) = result? else { anyhow::bail!("no file field") };
+    tokio::fs::rename(&part, packetcap::file(&s.dir, id)).await?;
+    // What it is, for the next start (the list is in memory): written whole, then put in place.
+    let ts = crate::clock::now_ts();
+    let Some(done) = packetcap::finished(&s.live.read().unwrap().captures, id, ts, bytes, gzip) else { return Ok(None) };
+    let temp = packetcap::sidecar_temp(&s.dir, id);
+    let mut f = create_private(&temp).await?;
+    f.write_all(&serde_json::to_vec(&done)?).await?;
+    f.sync_all().await?;
+    tokio::fs::rename(&temp, packetcap::sidecar(&s.dir, id)).await?;
+    let Some((ev, c)) = packetcap::uploaded(&mut s.live.write().unwrap().captures, id, ts, bytes, gzip) else { return Ok(None) };
     tracing::info!("capture {id} from {}: {bytes} bytes", c.mac);
     Ok(Some(ev))
 }
@@ -327,13 +329,15 @@ mod tests {
         };
         let claim = || packetcap::claim(&mut live.write().unwrap().captures, id, &token);
         assert!(claim().is_ok());
-        let part = packetcap::partial(&dir, id);
-        std::fs::write(&part, b"half").unwrap();
-        // As a request dropped with its connection.
-        drop(Receiving { live: live.clone(), id, part: part.clone(), whole: false });
-        assert!(!part.exists());
+        let written = [packetcap::partial(&dir, id), packetcap::file(&dir, id), packetcap::sidecar_temp(&dir, id), packetcap::sidecar(&dir, id)];
+        for p in &written {
+            std::fs::write(p, b"half").unwrap();
+        }
+        // As a request dropped with its connection, at any step.
+        drop(Receiving { live: live.clone(), id, dir: dir.to_path_buf(), whole: false });
+        assert!(written.iter().all(|p| !p.exists()), "nothing left");
         assert!(claim().is_ok(), "another may come");
-        drop(Receiving { live: live.clone(), id, part, whole: true });
+        drop(Receiving { live: live.clone(), id, dir: dir.to_path_buf(), whole: true });
         assert_eq!(claim(), Err(packetcap::Refused::Busy), "a whole one keeps it (until marked done)");
     }
 
@@ -387,6 +391,14 @@ mod tests {
         let answer = exchange(connect().await, &upload(id, &token, &big)).await;
         assert!(answer.starts_with("HTTP/1.1 400"), "{answer}");
         assert!(std::fs::read_dir(&captures).unwrap().next().is_none(), "nothing kept");
+        // Its description cannot be written (a folder in its way): refused, nothing kept, and
+        // the capture not done.
+        std::fs::create_dir(packetcap::sidecar_temp(&captures, id)).unwrap();
+        let answer = exchange(connect().await, &upload(id, &token, &gz)).await;
+        assert!(answer.starts_with("HTTP/1.1 400"), "{answer}");
+        assert!(!packetcap::file(&captures, id).exists() && !packetcap::sidecar(&captures, id).exists());
+        assert_ne!(live.read().unwrap().captures.list[0].state, packetcap::State::Done);
+        std::fs::remove_dir(packetcap::sidecar_temp(&captures, id)).unwrap();
         // Another token: refused, and nothing kept.
         let answer = exchange(connect().await, &upload(id, &"0".repeat(32), &gz)).await;
         assert!(answer.starts_with("HTTP/1.1 401"), "{answer}");
@@ -395,6 +407,9 @@ mod tests {
         let answer = exchange(connect().await, &upload(id, &token, &gz)).await;
         assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
         assert_eq!(std::fs::read(packetcap::file(&captures, id)).unwrap(), gz);
+        // Readable by apctl's user only: they hold clients' traffic.
+        let mode = |p: &Path| std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(p).unwrap().permissions()) & 0o777;
+        assert_eq!((mode(&captures), mode(&packetcap::file(&captures, id)), mode(&packetcap::sidecar(&captures, id))), (0o700, 0o600, 0o600));
         let c = live.read().unwrap().captures.list[0].clone();
         assert_eq!((c.state, c.bytes, c.gzip), (packetcap::State::Done, Some(gz.len() as u64), true));
         match notes.recv().await {

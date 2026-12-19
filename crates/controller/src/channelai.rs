@@ -181,7 +181,8 @@ pub fn allowed(state: Option<&Value>, band: &str, dfs: bool) -> Option<Vec<i64>>
 /// APs whose channel on `band` a plan must not change: excluded in the
 /// setting, on a wireless uplink (moving them would cut them off), being
 /// upgraded, running a full scan (it applies no config meanwhile, see `fullscan`),
-/// or (2.4 GHz) held on channel 6 by an SSID's IoT channel lock.
+/// capturing packets (see `packetcap`), or (2.4 GHz) held on channel 6 by an SSID's IoT
+/// channel lock.
 pub fn pinned(live: &Live, band: &str) -> HashSet<Mac> {
     let mut out: HashSet<Mac> = settings(live.state.as_deref()).exclude_devices.into_iter().collect();
     if band == "ng" {
@@ -192,6 +193,8 @@ pub fn pinned(live: &Live, band: &str) -> HashSet<Mac> {
         out.insert(j.mac);
     }
     out.extend(live.devices.keys().filter(|m| crate::fullscan::scanning(live, m)).copied());
+    // A packet capture records the channel it is on.
+    out.extend(live.devices.keys().filter(|m| live.captures.capturing(m)).copied());
     out
 }
 
@@ -210,7 +213,7 @@ pub fn start_scans(live: &mut Live, band: &Band, now: Ts) -> Vec<Mac> {
     let eligible: Vec<Mac> = live
         .devices
         .iter()
-        .filter(|(mac, d)| d.online && !live.scans.contains_key(mac) && !crate::fullscan::scanning(live, mac))
+        .filter(|(mac, d)| d.online && !live.scans.contains_key(mac) && !crate::fullscan::scanning(live, mac) && !live.captures.capturing(mac))
         .filter_map(|(mac, _)| {
             let p = live.raw_informs.get(mac)?;
             let caps = p["wifi_caps2"].as_u64().unwrap_or(0);

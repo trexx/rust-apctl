@@ -182,6 +182,10 @@ pub fn refusal(live: &Live, mac: &Mac) -> Option<&'static str> {
         return Some("offline");
     }
     let Some(p) = live.raw_informs.get(mac) else { return Some("no report from it yet") };
+    // Its radios would leave the channels it captures on.
+    if live.captures.capturing(mac) {
+        return Some("capturing packets");
+    }
     if !CHECKED_MODELS.contains(&p["model"].as_str().unwrap_or("")) {
         return Some("not checked on this model");
     }
