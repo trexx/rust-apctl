@@ -98,3 +98,31 @@ test("in shadow mode an AP's packet capture is off", async ({ page }) => {
   await page.goto(`/devices/${demo.aps.livingRoom}`);
   await expect(page.getByRole("button", { name: "Packet capture" })).toBeDisabled();
 });
+
+test("a capture's time left counts down by the second", async ({ page }) => {
+  const mac = demo.aps.livingRoom;
+  const start = Math.floor(Date.now() / 1000);
+  await page.clock.install({ time: start * 1000 });
+  await page.route("**/api/status", async (route) => {
+    const res = await route.fetch();
+    await route.fulfill({ response: res, json: { ...(await res.json()), mode: "active" } });
+  });
+  const capturing = {
+    id: 1, mac, asked: start - 3, target: { kind: "uplink" }, duration: 30, max_kb: 1024, interfaces: ["eth0"], state: "capturing",
+    sent: start - 2, ended: null, reason: null, bytes: null, gzip: false, stopping: false,
+  };
+  await page.route(new RegExp(`/api/devices/${mac}/captures$`), (route) =>
+    route.fulfill({ json: { captures: [capturing], unavailable: "capturing already", networks: [] } }),
+  );
+  await page.goto(`/devices/${mac}`);
+  await page.getByRole("button", { name: "Packet capture" }).click();
+  const row = page.getByRole("dialog", { name: "Packet capture" }).getByRole("row", { name: /Wired uplink/ });
+  const left = async () => Number((await row.textContent())?.match(/capturing, (\d+)s left/)?.[1]);
+  await expect(row).toContainText(/capturing, \d+s left/);
+  const before = await left();
+  expect(before).toBeGreaterThan(20);
+  // Well within the page's minute: the dialog's own clock moves it on (the installed clock
+  // also runs on in real time).
+  await page.clock.runFor(10_000);
+  await expect(async () => expect(await left()).toBeLessThanOrEqual(before - 10)).toPass();
+});

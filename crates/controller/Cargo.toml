@@ -21,6 +21,9 @@ flate2.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
 hex.workspace = true
+# HTTP/1.1 served with a header deadline, which axum::serve leaves out (see serving.rs).
+hyper = { version = "1.13.0", features = ["http1", "server"] }
+hyper-util = { version = "0.1.21", features = ["http1", "server", "tokio"] }
 inform.workspace = true
 # The packet captures' upload certificate: made once, self-signed.
 rcgen = { version = "0.14.12", default-features = false, features = ["pem", "ring"] }
@@ -39,6 +42,7 @@ tar = "0.4.46"
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["tls12"] }
 tokio-util = { version = "0.7.20", features = ["io"] }
+tower = { version = "0.5.3", features = ["util"] }
 tower-http = { version = "0.7.0", features = ["compression-gzip", "set-header"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
@@ -57,5 +61,4 @@ path = "src/main.rs"
 # Traced, so that a test can count the statements a read runs.
 rusqlite = { workspace = true, features = ["trace"] }
 tokio = { workspace = true, features = ["test-util"] }
-tower = { version = "0.5.3", features = ["util"] }
 wire = { workspace = true, features = ["test-util"] }

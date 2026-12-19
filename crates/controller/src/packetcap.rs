@@ -166,10 +166,15 @@ impl Captures {
     }
 }
 
+/// The AP's client networks (VAPs) in an inform: its own and its guest networks, not its mesh links.
+fn client_vaps(inform: &Value) -> impl Iterator<Item = &Value> {
+    inform["vap_table"].as_array().into_iter().flatten().filter(|v| matches!(v["usage"].as_str().unwrap_or("user"), "user" | "guest"))
+}
+
 /// What the firmware names the interfaces apctl asks for: each Wi-Fi network's (its VAP's
 /// `name` in the inform, as `wifi1ap0`; mesh links are left out), and the uplink's.
 pub fn interfaces(inform: &Value, target: &Target) -> Vec<String> {
-    let vaps = inform["vap_table"].as_array().into_iter().flatten().filter(|v| v["usage"].as_str().is_none_or(|u| u == "user"));
+    let vaps = client_vaps(inform);
     let mut out: Vec<String> = match target {
         Target::Wifi { bands } => vaps.filter(|v| v["radio"].as_str().is_some_and(|r| bands.iter().any(|b| b == r))).filter_map(|v| v["name"].as_str().map(str::to_string)).collect(),
         Target::Ssid { essid } => vaps.filter(|v| v["essid"].as_str() == Some(essid)).filter_map(|v| v["name"].as_str().map(str::to_string)).collect(),
@@ -248,8 +253,24 @@ impl Request {
     }
 }
 
-/// A capture asked for at `now`: its command is queued. `base` and `pin` are where its
-/// upload goes. Refused (with why) when the AP cannot, or has nothing of that kind.
+/// A host as it goes in a URL: an IPv6 address in brackets (once).
+pub fn url_host(host: &str) -> String {
+    if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host.to_string() }
+}
+
+/// Where an AP uploads to (`https://host:port`): the host and port of the inform URL it
+/// reports, which reach apctl's inform port from it; `fallback` when it reports none.
+pub fn upload_base(inform: &Value, fallback: &str) -> String {
+    let reported = inform["inform_url"].as_str().and_then(|u| u.parse::<axum::http::Uri>().ok()).and_then(|u| {
+        let host = u.host().filter(|h| !h.is_empty())?;
+        Some(format!("https://{}:{}", url_host(host), u.port_u16().unwrap_or(80)))
+    });
+    reported.unwrap_or_else(|| fallback.to_string())
+}
+
+/// A capture asked for at `now`: its command is queued. Its upload goes where the AP informs
+/// to (see [`upload_base`]; `base` when the AP does not say), its key pinned to `pin`. Refused
+/// (with why) when the AP cannot, or has nothing of that kind.
 pub fn start(live: &mut Live, mac: Mac, now: Ts, req: &Request, base: &str, pin: &str) -> Result<Capture, &'static str> {
     if let Some(why) = refusal(live, &mac) {
         return Err(why);
@@ -265,7 +286,8 @@ pub fn start(live: &mut Live, mac: Mac, now: Ts, req: &Request, base: &str, pin:
     // Numbered by the time, after the last one.
     let id = live.captures.list.back().map_or(0, |c| c.id + 1).max(u64::try_from(now).unwrap_or(0) * 1000);
     let token = token();
-    crate::actions::queue(live, mac, command(req.duration, &upload_url(base, id), &token, &interfaces, req.max_kb, pin));
+    let base = upload_base(&live.raw_informs[&mac], base);
+    crate::actions::queue(live, mac, command(req.duration, &upload_url(&base, id), &token, &interfaces, req.max_kb, pin));
     let c = Capture {
         id, mac, asked: now, target: req.target.clone(), duration: req.duration, max_kb: req.max_kb, interfaces, state: State::Asked,
         sent: None, ended: None, reason: None, bytes: None, gzip: false, token, stopping: false, receiving: false,
@@ -556,7 +578,7 @@ use crate::api::{ApiError, AppState, MacPath};
 /// The Wi-Fi networks an AP has, each with the bands it is on (for the page's choice).
 fn networks(inform: &Value) -> Vec<Value> {
     let mut by_name: std::collections::BTreeMap<&str, Vec<&str>> = Default::default();
-    for v in inform["vap_table"].as_array().into_iter().flatten().filter(|v| v["usage"].as_str().is_none_or(|u| u == "user")) {
+    for v in client_vaps(inform) {
         if let (Some(essid), Some(radio)) = (v["essid"].as_str(), v["radio"].as_str()) {
             let bands = by_name.entry(essid).or_default();
             if !bands.contains(&radio) {
@@ -691,6 +713,7 @@ pub(crate) mod tests {
             "vap_table": [
                 { "name": "wifi1ap1", "radio": "na", "essid": "Home", "usage": "user" },
                 { "name": "wifi0ap0", "radio": "ng", "essid": "IoT", "usage": "user" },
+                { "name": "wifi0ap1", "radio": "ng", "essid": "Guests", "usage": "guest" },
                 { "name": "wifi1ap2", "radio": "na", "essid": "Mesh", "usage": "downlink" },
             ],
         })
@@ -721,7 +744,8 @@ pub(crate) mod tests {
     #[test]
     fn an_aps_interfaces_are_its_networks_and_its_uplink() {
         let p = inform();
-        assert_eq!(interfaces(&p, &Target::Wifi { bands: vec!["na".into(), "ng".into()] }), ["wifi0ap0", "wifi1ap1"]);
+        assert_eq!(interfaces(&p, &Target::Wifi { bands: vec!["na".into(), "ng".into()] }), ["wifi0ap0", "wifi0ap1", "wifi1ap1"], "guest networks too");
+        assert_eq!(interfaces(&p, &Target::Ssid { essid: "Guests".into() }), ["wifi0ap1"]);
         assert_eq!(interfaces(&p, &Target::Wifi { bands: vec!["na".into()] }), ["wifi1ap1"], "a mesh link is not a network");
         assert_eq!(interfaces(&p, &Target::Ssid { essid: "IoT".into() }), ["wifi0ap0"]);
         assert_eq!(interfaces(&p, &Target::Uplink), ["eth0"]);
@@ -856,6 +880,18 @@ pub(crate) mod tests {
         assert_eq!(live.captures.list.len(), KEEP_PER_AP);
         assert_eq!(prune(&mut live.captures, 1600 + KEEP_FOR).len(), KEEP_PER_AP - 1, "the newest is a week old, not more");
         assert_eq!(prune(&mut live.captures, 1601 + KEEP_FOR).len(), 1);
+    }
+
+    #[test]
+    fn an_ap_uploads_to_where_it_informs() {
+        let at = |url: Value| upload_base(&json!({ "inform_url": url }), "https://unifi:8080");
+        assert_eq!(at(json!("http://192.168.1.5:8080/inform")), "https://192.168.1.5:8080");
+        assert_eq!(at(json!("http://ctl.example:9080/inform")), "https://ctl.example:9080");
+        assert_eq!(at(json!("http://[fd00::1]:8080/inform")), "https://[fd00::1]:8080", "brackets once");
+        assert_eq!(at(json!("http://ctl.example/inform")), "https://ctl.example:80");
+        assert_eq!(at(Value::Null), "https://unifi:8080", "none reported");
+        assert_eq!(at(json!("")), "https://unifi:8080");
+        assert_eq!((url_host("fd00::1"), url_host("[fd00::1]"), url_host("unifi")), ("[fd00::1]".into(), "[fd00::1]".into(), "unifi".into()));
     }
 
     #[test]

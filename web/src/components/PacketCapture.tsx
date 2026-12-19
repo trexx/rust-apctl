@@ -39,6 +39,21 @@ function targetText(t: CaptureTarget): string {
   }
 }
 
+/**
+ * The time (Unix seconds): every second while `running` (a capture's countdown), else the
+ * page's minute clock.
+ */
+function useSeconds(running: boolean): number {
+  const minute = useNow();
+  const [second, setSecond] = useState(minute);
+  useEffect(() => {
+    if (!running) return;
+    const timer = window.setInterval(() => setSecond(Math.floor(Date.now() / 1000)), 1000);
+    return () => window.clearInterval(timer);
+  }, [running]);
+  return Math.max(minute, second);
+}
+
 function stateText(c: Capture, now: number): string {
   switch (c.state) {
     case "asked":
@@ -73,7 +88,7 @@ export function PacketCapture({ mac, name, onClose }: { mac: Mac; name: string; 
     return () => d?.close();
   }, []);
   const q = useCaptures(mac);
-  const now = useNow();
+  const now = useSeconds(q.data?.captures.some((c) => !captureOver(c)) ?? false);
   const { busy, msg, run } = useRunner([keys.captures(mac)]);
   const [choice, setChoice] = useState<string | null>(null);
   const [seconds, setSeconds] = useState(60);

@@ -22,6 +22,10 @@ described in the [command line reference](command-line.md#apctl-serve).
   `--syslog-listen` gives an address.
 - On the inform port, a connection that opens with a TLS handshake is an AP uploading a
   [packet capture](../how-to/packet-capture.md); any other is an inform.
+- A connection that sends no complete request headers in time, or stays idle that long
+  between requests, is closed: after 30 s on the inform port, 120 s on the web UI's (longer
+  than reverse proxies keep idle connections). A WebSocket (the live view, a terminal) is
+  not affected once open.
 
 ## Data directory
 

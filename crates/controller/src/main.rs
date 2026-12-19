@@ -28,6 +28,7 @@ mod newsite;
 mod packetcap;
 mod ratelimit;
 mod series;
+mod serving;
 mod settings;
 mod shadow;
 mod site;
@@ -421,9 +422,10 @@ async fn serve(args: ServeArgs) -> Result<u8> {
         engine_loop(in_rx, &closing, &drained, |input| engine.handle(input));
     })?;
 
-    // Where the APs upload their captures: the inform port, as the configs name it, over TLS.
+    // Where the APs upload their captures: the inform port, over TLS, at the address each
+    // reports informing to (this one, as the configs name it, for one that reports none).
     let uploads = capture_tls.as_ref().map(|(_, pin)| {
-        let host = if controller.host.contains(':') { format!("[{}]", controller.host) } else { controller.host.clone() };
+        let host = packetcap::url_host(&controller.host);
         Arc::new(capture_tls::Uploads { dir: captures_dir.clone(), base: format!("https://{host}:{}", controller.inform_port), pin: pin.clone() })
     });
     if let Some(socket) = inform_socket {
@@ -457,7 +459,7 @@ async fn serve(args: ServeArgs) -> Result<u8> {
     // forever: it is given `SHUTDOWN_GRACE` after the signal, then the exit goes
     // on without it. (An upgraded live socket does not hold it up.)
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let serving = axum::serve(listener.tap_io(keep_alive), app.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(async {
+    let serving = serving::serve(listener.tap_io(keep_alive), app, serving::WEB_HEADERS, async {
         let _ = stopped.await;
     });
     let grace = async {
@@ -472,15 +474,11 @@ async fn serve(args: ServeArgs) -> Result<u8> {
         let _ = stop.send(());
         tokio::time::sleep(SHUTDOWN_GRACE).await;
     };
-    let served = tokio::select! {
-        served = serving.into_future() => served,
-        () = grace => {
-            tracing::info!("open connections not closed after {}s: exiting without them", SHUTDOWN_GRACE.as_secs());
-            Ok(())
-        }
-    };
+    tokio::select! {
+        () = serving => {}
+        () = grace => tracing::info!("open connections not closed after {}s: exiting without them", SHUTDOWN_GRACE.as_secs()),
+    }
     finish(writer, drain).await;
-    served.context("serving the web UI")?;
     Ok(state.exit.status().unwrap_or(0))
 }
 
@@ -671,27 +669,13 @@ async fn start_active(
     let inform_app = inform_router(state, BODY_TIMEOUT, BODIES_IN_FLIGHT, INFORMS_IN_FLIGHT);
     tracing::warn!("ACTIVE MODE: answering AP informs on http://{inform_listen}/inform and pushing config");
     let Some((acceptor, uploads)) = tls else {
-        tokio::spawn(async move {
-            if let Err(e) = axum::serve(inform_socket.tap_io(keep_alive), inform_app.into_make_service_with_connect_info::<SocketAddr>()).await {
-                tracing::error!("inform server stopped: {e}");
-            }
-        });
+        tokio::spawn(serving::serve(inform_socket.tap_io(keep_alive), inform_app, serving::AP_HEADERS, std::future::pending()));
         return Ok(());
     };
     let (plain, secure) = capture_tls::split(inform_socket, acceptor, keep_alive)?;
     tracing::info!("packet captures are uploaded on https://{inform_listen}");
-    tokio::spawn(async move {
-        // (`tap_io` is what gives axum the peer's address of a listener of apctl's own.)
-        if let Err(e) = axum::serve(plain.tap_io(|_| {}), inform_app.into_make_service_with_connect_info::<SocketAddr>()).await {
-            tracing::error!("inform server stopped: {e}");
-        }
-    });
-    let upload_app = capture_tls::router(uploads);
-    tokio::spawn(async move {
-        if let Err(e) = axum::serve(secure, upload_app).await {
-            tracing::error!("capture upload server stopped: {e}");
-        }
-    });
+    tokio::spawn(serving::serve(plain, inform_app, serving::AP_HEADERS, std::future::pending()));
+    tokio::spawn(serving::serve(secure, capture_tls::router(uploads), serving::AP_HEADERS, std::future::pending()));
     Ok(())
 }
 

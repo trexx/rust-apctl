@@ -2028,7 +2028,7 @@ pub(crate) mod tests {
         let app = router(state.clone());
         let page = json_of(send(&app, "GET", PATH, None).await.unwrap()).await;
         assert_eq!(page["unavailable"], Value::Null);
-        assert_eq!(page["networks"], json!([{ "essid": "Home", "bands": ["na"] }, { "essid": "IoT", "bands": ["ng"] }]), "not its mesh link");
+        assert_eq!(page["networks"], json!([{ "essid": "Guests", "bands": ["ng"] }, { "essid": "Home", "bands": ["na"] }, { "essid": "IoT", "bands": ["ng"] }]), "its guest network, not its mesh link");
         let mut wrong = ask.clone();
         wrong["duration"] = json!(5);
         assert_eq!(send(&app, "POST", PATH, Some(wrong)).await.unwrap().status(), StatusCode::BAD_REQUEST);

@@ -38,7 +38,8 @@ const UPLOAD_TIME: Duration = Duration::from_secs(300);
 pub struct Uploads {
     /// The folder the uploads are kept in.
     pub dir: PathBuf,
-    /// `https://host:port`, as the APs reach the inform port.
+    /// `https://host:port`, the inform port as the configs name it: where an AP that does not
+    /// report the URL it informs to uploads (see `packetcap::upload_base`).
     pub base: String,
     /// The key's pin, for the firmware's `--pinnedpubkey`: "sha256//" and the base64 SHA-256
     /// of its SubjectPublicKeyInfo.
@@ -168,11 +169,12 @@ async fn upload(State(s): State<UploadState>, UrlPath(id): UrlPath<u64>, headers
         }
         Err(packetcap::Refused::Busy) => return (StatusCode::CONFLICT, "an upload of it is under way"),
     };
+    // However this ends (a request dropped with its connection too), one that did not come
+    // whole leaves room for another, and no part of it on disk.
+    let mut receiving = Receiving { live: s.live.clone(), id, part: packetcap::partial(&s.dir, id), whole: false };
     let result = tokio::time::timeout(UPLOAD_TIME, save(&s, id, cap, multipart)).await;
-    // One that did not come whole leaves room for another.
-    if !matches!(result, Ok(Ok(Some(_)))) {
-        packetcap::release(&mut s.live.write().unwrap().captures, id);
-    }
+    receiving.whole = matches!(result, Ok(Ok(Some(_))));
+    drop(receiving);
     match result {
         Ok(Ok(Some(ev))) => {
             let _ = s.engine.send(Input::Note(ev)).await;
@@ -185,8 +187,25 @@ async fn upload(State(s): State<UploadState>, UrlPath(id): UrlPath<u64>, headers
         }
         Err(_) => {
             tracing::warn!("capture {id}: its upload took too long");
-            let _ = tokio::fs::remove_file(packetcap::partial(&s.dir, id)).await;
             (StatusCode::REQUEST_TIMEOUT, "too slow")
+        }
+    }
+}
+
+/// An upload [`packetcap::claim`]ed: unless it came whole, dropping it releases the claim and
+/// deletes what was written of it.
+struct Receiving {
+    live: SharedLive,
+    id: u64,
+    part: PathBuf,
+    whole: bool,
+}
+
+impl Drop for Receiving {
+    fn drop(&mut self) {
+        if !self.whole {
+            packetcap::release(&mut self.live.write().unwrap().captures, self.id);
+            let _ = std::fs::remove_file(&self.part);
         }
     }
 }
@@ -294,6 +313,30 @@ mod tests {
         req
     }
 
+    #[test]
+    fn an_upload_dropped_halfway_frees_its_capture_for_another_and_leaves_nothing() {
+        let dir = TestDir::new("capture-drop");
+        let mac: inform::Mac = "02:00:00:00:00:01".parse().unwrap();
+        let live: SharedLive = Default::default();
+        let (id, token) = {
+            let mut l = live.write().unwrap();
+            packetcap::tests::heard(&mut l, mac, packetcap::tests::inform());
+            let req = packetcap::Request { target: packetcap::Target::Uplink, duration: 10, max_kb: 1024 };
+            let c = packetcap::start(&mut l, mac, 1000, &req, "https://unifi:8080", "pin").unwrap();
+            (c.id, c.token)
+        };
+        let claim = || packetcap::claim(&mut live.write().unwrap().captures, id, &token);
+        assert!(claim().is_ok());
+        let part = packetcap::partial(&dir, id);
+        std::fs::write(&part, b"half").unwrap();
+        // As a request dropped with its connection.
+        drop(Receiving { live: live.clone(), id, part: part.clone(), whole: false });
+        assert!(!part.exists());
+        assert!(claim().is_ok(), "another may come");
+        drop(Receiving { live: live.clone(), id, part, whole: true });
+        assert_eq!(claim(), Err(packetcap::Refused::Busy), "a whole one keeps it (until marked done)");
+    }
+
     #[tokio::test]
     async fn an_ap_uploads_its_capture_over_tls_on_the_inform_port_beside_plain_informs() {
         let dir = TestDir::new("capture-tls");
@@ -318,11 +361,11 @@ mod tests {
         let addr = socket.local_addr().unwrap();
         let (plain, secure) = split(socket, acceptor, |_| {}).unwrap();
         let informs = Router::new().route("/inform", axum::routing::post(|axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>| async move { format!("inform from {}", peer.ip()) }));
-        tokio::spawn(async move { axum::serve(axum::serve::ListenerExt::tap_io(plain, |_| {}), informs.into_make_service_with_connect_info::<SocketAddr>()).await });
+        tokio::spawn(crate::serving::serve(plain, informs, crate::serving::AP_HEADERS, std::future::pending()));
         let (engine, mut notes) = mpsc::channel(8);
         let captures = dir.join("captures");
         let app = router(UploadState { live: live.clone(), engine, dir: captures.clone() });
-        tokio::spawn(async move { axum::serve(secure, app).await });
+        tokio::spawn(crate::serving::serve(secure, app, crate::serving::AP_HEADERS, std::future::pending()));
 
         // Plain HTTP goes to the informs, as before.
         let answer = exchange(TcpStream::connect(addr).await.unwrap(), b"POST /inform HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
