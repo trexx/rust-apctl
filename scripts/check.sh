@@ -34,7 +34,7 @@ checks=(
   "cargo clippy -p informdump --features mongo --all-targets --locked -- -D warnings"
 )
 
-node_image=docker.io/library/node:26-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe64079911ede70f426a8346818
+node_image=docker.io/library/node:26-slim@sha256:733cc443cf6497f7bbaa3e522c0367f36a806b53713eae68cbc28bfbc5e8849b
 # web/e2e's @playwright/test is this release: the browsers it drives come with the image.
 playwright_image=mcr.microsoft.com/playwright:v1.66.0-noble@sha256:34fd38488e4367bb217f88795119f8f07eb2822ee8684d7f24d3430945319bbe
 
