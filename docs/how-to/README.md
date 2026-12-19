@@ -23,6 +23,10 @@ anything.
 
 - [How to let Channel AI change widths and power](channel-ai.md)
 
+## Looking into a problem
+
+- [How to capture an AP's traffic](packet-capture.md)
+
 ## Keeping it running
 
 - [How to back up and restore apctl](backups.md)

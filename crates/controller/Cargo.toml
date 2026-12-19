@@ -13,7 +13,7 @@ aes-gcm.workspace = true
 anyhow.workspace = true
 apcfg.workspace = true
 argon2 = "0.6.0"
-axum = { version = "0.8.9", features = ["ws"] }
+axum = { version = "0.8.9", features = ["multipart", "ws"] }
 base64 = "0.23"
 cbc.workspace = true
 clap = { workspace = true, features = ["derive", "env"] }
@@ -22,9 +22,13 @@ futures-util.workspace = true
 getrandom.workspace = true
 hex.workspace = true
 inform.workspace = true
+# The packet captures' upload certificate: made once, self-signed.
+rcgen = { version = "0.14.12", default-features = false, features = ["pem", "ring"] }
 regex.workspace = true
 rusqlite.workspace = true
 russh = { version = "0.66", default-features = false, features = ["ring", "rsa"] }
+# HTTPS beside the informs on their port, for the packet captures' uploads (aws-lc, as ureq's).
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rust-embed = { version = "8.13.0", features = ["mime-guess"] }
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_json = { workspace = true, features = ["raw_value"] }
@@ -33,6 +37,7 @@ sha2 = "0.11.1"
 socket2 = "0.6.5"
 tar = "0.4.46"
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["tls12"] }
 tokio-util = { version = "0.7.20", features = ["io"] }
 tower-http = { version = "0.7.0", features = ["compression-gzip", "set-header"] }
 tracing = "0.1.44"

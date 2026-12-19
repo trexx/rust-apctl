@@ -14,6 +14,7 @@ import type {
 } from "../api";
 import {
   band,
+  bytes,
   clock,
   dbm,
   duration,
@@ -616,6 +617,17 @@ const EVENTS: { [K in EventKind]: EventSpec<K> } = {
       `still running${d.seconds != null ? ` after ${duration(d.seconds)}` : ""}: the AP applies no settings until the scan ends; restart it`,
   },
   ap_full_scan_failed: { label: "Full scan didn't start", tone: "warn", describe: () => "the AP neither ran it nor reported results" },
+  ap_capture_requested: {
+    label: "Packet capture requested",
+    tone: "neutral",
+    describe: (d) => parts(d.duration != null && `${duration(d.duration)}`, !!d.interfaces?.length && `on ${d.interfaces.join(", ")}`),
+  },
+  ap_capture_done: {
+    label: "Packet capture finished",
+    tone: "neutral",
+    describe: (d) => parts(d.bytes != null && bytes(d.bytes), d.reason),
+  },
+  ap_capture_failed: { label: "Packet capture failed", tone: "warn", describe: (d) => d.reason ?? "" },
   ap_event: {
     label: "AP event",
     tone: "neutral",

@@ -2548,6 +2548,7 @@ mod tests {
                 active: false, writer: t.writer.clone(), inform_url: None, syslog_listen: None, keys: Default::default(), memo: Default::default(), clock: Default::default(),
                 threats: Default::default(),
                 exit: Default::default(),
+                uploads: None,
             });
             (s, base, t)
         }

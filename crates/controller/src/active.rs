@@ -428,10 +428,10 @@ impl Active {
         // take a command or an upgrade, or to keep a held one's turn open.
         let (queued, force, state, n_devices, upgrade, held, stuck) = {
             let live = self.live.read().unwrap();
-            // An upgrade waits out a full scan under way (its restart would cut it short;
-            // a stuck one it ends), its turn kept open meanwhile (below).
+            // An upgrade waits out a full scan or a packet capture under way (its restart
+            // would cut it short; a stuck scan it ends), its turn kept open meanwhile (below).
             let upgrade = live.firmware.queued_for(&mac);
-            let held = upgrade && crate::fullscan::under_way(&live, &mac);
+            let held = upgrade && (crate::fullscan::under_way(&live, &mac) || live.captures.capturing(&mac));
             // One stuck applies no config until it restarts: its upgrade goes out first.
             let stuck = upgrade && crate::fullscan::stuck(&live, &mac);
             (live.commands.contains_key(&mac), live.reprovision.contains(&mac), live.state.clone(), live.devices.len(), upgrade && !held, held, stuck)
@@ -501,6 +501,7 @@ impl Active {
                 cmd = crate::actions::next(&mut live, &mac)?;
             }
             crate::fullscan::sent(&mut live, &mac, &cmd, ts);
+            crate::packetcap::sent(&mut live, &cmd, ts);
             cmd
         };
         cmd["server_time_in_utc"] = json!(server_time);

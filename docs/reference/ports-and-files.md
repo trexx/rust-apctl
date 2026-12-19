@@ -8,7 +8,7 @@ described in the [command line reference](command-line.md#apctl-serve).
 | Port | Protocol | Used for | Option | Default |
 |---|---|---|---|---|
 | 8090 | TCP | web UI and API | `--listen` | `127.0.0.1:8090`; `0.0.0.0:8090` in the container image |
-| 8080 | TCP | AP informs (active mode) | `--inform-listen` | `0.0.0.0:8080` |
+| 8080 | TCP | AP informs, and over HTTPS the APs' packet captures (active mode) | `--inform-listen` | `0.0.0.0:8080` |
 | 5514 | UDP | AP syslog | `--syslog-listen` | `0.0.0.0:5514` in active mode |
 | 3478 | UDP | STUN (active mode) | `--stun-listen` | `0.0.0.0:3478` |
 
@@ -20,6 +20,8 @@ described in the [command line reference](command-line.md#apctl-serve).
   follow a change of `--syslog-listen` or `--stun-listen`.
 - In shadow mode apctl listens on the web UI's port, and for syslog only when
   `--syslog-listen` gives an address.
+- On the inform port, a connection that opens with a TLS handshake is an AP uploading a
+  [packet capture](../how-to/packet-capture.md); any other is an inform.
 
 ## Data directory
 
@@ -33,6 +35,8 @@ described in the [command line reference](command-line.md#apctl-serve).
 | `accounts` | the account, one `username:argon2-hash` line; not with `--users-file` or `--no-login` |
 | `backups/` | backups (`.apb`), each with a `.json` description |
 | `restore/` | restores staged to be applied at the next start |
+| `capture-key.pem` | the key of the certificate the APs upload packet captures to, made at the first active start; readable by apctl's user only |
+| `captures/` | packet captures (`.tar`), each with a `.json` description; not in backups |
 
 ### Backup files
 

@@ -142,7 +142,8 @@ crate::model::named_enum! {
         ClientUnblocked = "client_unblocked",
         SettingsImported = "settings_imported", SettingsChanged = "settings_changed", ChannelPlan = "channel_plan",
         ApFullScanRequested = "ap_full_scan_requested", ApFullScanDone = "ap_full_scan_done", ApFullScanStuck = "ap_full_scan_stuck",
-        ApFullScanFailed = "ap_full_scan_failed",
+        ApFullScanFailed = "ap_full_scan_failed", ApCaptureRequested = "ap_capture_requested", ApCaptureDone = "ap_capture_done",
+        ApCaptureFailed = "ap_capture_failed",
     }
 }
 
@@ -322,6 +323,8 @@ pub struct Live {
     pub scans: HashMap<Mac, crate::channelai::Scan>,
     /// Each AP's latest full scan, kept after it ends (see `fullscan`).
     pub full_scans: HashMap<Mac, crate::fullscan::FullScan>,
+    /// Packet captures, under way and done (see `packetcap`).
+    pub captures: crate::packetcap::Captures,
     /// APs waiting for adoption, being adopted or being forgotten.
     pub adoption: crate::adopt::Adoption,
     /// Last config pushed to each AP (by the other controller or by apctl),
@@ -398,6 +401,8 @@ impl Live {
         let Live {
             devices, aliases: _, clients: _, connected: _, counters: _, by_hash_id, by_ip, known_devices, state: _, state_imported_at: _, settings_unreadable: _, raw_informs,
             firmware, commands, reprovision, scans, full_scans, adoption, last_config, stun: _, forget_managed: _,
+            // Its captures' files are kept until they are pruned or deleted; one under way is given up in time.
+            captures: _,
         } = self;
         devices.remove(mac);
         // Also what was restored from the database, or it could still be reported offline.
@@ -1573,6 +1578,14 @@ impl Engine {
                         "EVT_AP_AcsTriggerComplete" => EventKind::ApScanDone,
                         // "{proc} exited with code {exit_status} and restarted by {caller}"
                         "EVT_AP_RestartProc" => EventKind::ApProcessRestarted,
+                        // How a packet capture goes: its end is the event (see `packetcap::alert`).
+                        "pcap-start" | "pcap-done" | "pcap-upload" => {
+                            let ev = crate::packetcap::alert(&mut self.live.write().unwrap().captures, &mac, ts, &n);
+                            if let Some(ev) = ev {
+                                self.emit(ev);
+                            }
+                            return;
+                        }
                         "Upgrade" => {
                             // The lock is released at the end of the statement, before the event is emitted.
                             let ev = Self::upgrade_notice(&mut self.live.write().unwrap(), ts, mac, &n);
@@ -2021,6 +2034,8 @@ impl Engine {
         // time the AP's scan ran on (its results are dated by their age, in real time), as
         // for the APs' uptimes.
         live.full_scans.values_mut().for_each(|s| s.shift(step, |t| j.before(t)));
+        // So that a capture is not given up early, or late.
+        crate::packetcap::shift(&mut live.captures, step, |t| j.before(t));
     }
 
     /// Time-based transitions: APs going quiet and clients disappearing.
@@ -2080,7 +2095,10 @@ impl Engine {
         for mac in &offline {
             crate::actions::drop_online_only(&mut live, mac);
             events.extend(crate::fullscan::went_offline(&mut live.full_scans, *mac, now));
+            events.extend(crate::packetcap::went_offline(&mut live.captures, mac, now));
         }
+        // Captures whose command never went out, or whose file never came.
+        events.extend(crate::packetcap::check(&mut live.captures, now));
         // Quick scans that timed out, or whose AP went offline.
         if !live.scans.is_empty() {
             crate::channelai::check_scans(&mut live, now);
@@ -2787,7 +2805,7 @@ mod tests {
                      ap_restart_requested ap_provision_requested ap_terminal_opened client_connected client_disconnected client_connect_failed client_roamed \
                      client_renamed client_kicked client_steered client_wrong_password client_experience client_reconnect_requested client_blocked \
                      client_unblocked settings_imported settings_changed channel_plan ap_full_scan_requested ap_full_scan_done ap_full_scan_stuck \
-                     ap_full_scan_failed";
+                     ap_full_scan_failed ap_capture_requested ap_capture_done ap_capture_failed";
         assert_eq!(names, known.split_whitespace().collect::<Vec<_>>());
         for k in EventKind::ALL {
             assert_eq!(serde_json::to_value(k).unwrap(), k.as_str());
@@ -5520,6 +5538,33 @@ mod tests {
 
     fn notif(ap: &str, reason: &str, payload: Value) -> Value {
         json!({ "mac": ap, "inform_as_notif": true, "notif_reason": reason, "notif_payload": payload, "cfgversion": "abc" })
+    }
+
+    #[test]
+    fn a_packet_capture_moves_on_with_the_aps_alerts_and_is_given_up_without_its_file() {
+        let mut h = harness();
+        h.engine.handle(Input::Inform { ts: 0, payload: inform(AP1, 1000, &[]) });
+        events(&mut h);
+        let ap: Mac = AP1.parse().unwrap();
+        {
+            let mut live = h.live.write().unwrap();
+            Arc::make_mut(live.raw_informs.get_mut(&ap).unwrap())["fw2_caps"] = json!(0x40_0000);
+            let req = crate::packetcap::Request { target: crate::packetcap::Target::Uplink, duration: 60, max_kb: 2048 };
+            crate::packetcap::start(&mut live, ap, 1, &req, "https://unifi:8080", "pin").unwrap();
+            let cmd = crate::actions::next(&mut live, &ap).unwrap();
+            crate::packetcap::sent(&mut live, &cmd, 2);
+        }
+        let alert = |kind: &str, rc: &str, reason: &str| notif(AP1, "event", json!({ "event_string": kind, "rc": rc, "reason": format!("{kind}: {reason}") }));
+        h.engine.handle(Input::Inform { ts: 3, payload: alert("pcap-start", "0", "Capture started") });
+        h.engine.handle(Input::Inform { ts: 63, payload: alert("pcap-done", "0", "Capture finished") });
+        assert_eq!(events(&mut h), vec![], "no event until it ends, and not as AP events");
+        assert_eq!(h.live.read().unwrap().captures.list[0].state, crate::packetcap::State::Uploading);
+        for ts in (30..=180).step_by(30) {
+            h.engine.handle(Input::Inform { ts, payload: inform(AP1, 1000 + ts, &[]) });
+        }
+        h.engine.handle(Input::Tick(2 + 60 + 120));
+        assert_eq!(events(&mut h), vec![("ap_capture_failed", None)]);
+        assert_eq!(h.live.read().unwrap().captures.list[0].reason.as_deref(), Some("no file came"));
     }
 
     #[test]

@@ -22,7 +22,7 @@ so the APs need no changes.
 - SSID, AP and site settings editors with per-AP previews, plus schedules, speed limits
   and SNMP
 - Adoption, firmware upgrades, device and client actions, a browser terminal on the APs
-  (SSH), and backups, encrypted with a key you provide
+  (SSH), packet capture on the APs, and backups, encrypted with a key you provide
 
 Tested with U6-Mesh APs on firmware 8.8, against Network Application 10.6.
 

@@ -44,7 +44,8 @@ ends when the account's line changes, as it does with a new password.
 
 `--no-login` makes the web UI read-only for anyone who reaches it. That still shows the
 whole site, so it withholds the secrets: the Wi-Fi passphrases, the SNMP community,
-backup downloads, and the AP terminals.
+backup downloads, the AP terminals, and packet capture downloads (they hold your
+clients' traffic).
 
 ## Headers from proxies
 

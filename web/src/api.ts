@@ -345,6 +345,11 @@ export interface EventPayloads {
   ap_full_scan_stuck: { asked?: boolean; seconds?: number };
   ap_full_scan_failed: { asked?: boolean; seconds?: number };
   ap_full_scan_requested: object;
+  /** `capture`: its id; what it captures on, for how long (s) and its size cap (KB). */
+  ap_capture_requested: { capture?: number; interfaces?: string[]; duration?: number; max_kb?: number };
+  /** `reason`: why it ended early, as the AP says (as "Capture stopped at low memory"); `bytes`: its upload's size. */
+  ap_capture_done: { capture?: number; reason?: string | null; bytes?: number | null };
+  ap_capture_failed: { capture?: number; reason?: string | null };
   /** Any other AP notification, as it came: `event_string` names it ("EVT_AP_…"). */
   ap_event: { event_string?: string; msg?: string };
   radio_changed: { radio?: string | null; from?: RadioLevels; to?: RadioLevels };
@@ -539,6 +544,7 @@ export const keys = {
   rfSpectrum: family<[band: string]>("rf-spectrum"),
   channelAi: family("channel-ai"),
   adoption: family("adoption"),
+  captures: family<[mac: Mac]>("captures"),
   /** The settings editor's data: `settings("site")`, `settings("device", mac)`, … */
   settings: family<[what: "site" | "wlans" | "device" | "usergroups", mac: Mac]>("settings"),
   settingsPreview: family<[target: SettingsTarget, patch: unknown]>("settings-preview"),
@@ -1266,6 +1272,57 @@ export const createBackup = (days: number) => send<BackupMeta>("POST", "/api/bac
 export const deleteBackup = (name: string) => send("DELETE", `/api/backups/file/${encodeURIComponent(name)}`, {});
 export const restoreBackup = (target: { name?: string; staged?: string }) => send<{ ok: boolean }>("POST", "/api/backups/restore", target);
 
+// ---- Packet capture ----
+
+/** What an AP captures: its Wi-Fi networks of some bands, one network, or its wired uplink (Wi-Fi also records the air on those radios). */
+export type CaptureTarget = { kind: "wifi"; bands: string[] } | { kind: "ssid"; essid: string } | { kind: "uplink" };
+
+export type CaptureState = "asked" | "sent" | "capturing" | "uploading" | "done" | "failed";
+
+export interface Capture {
+  id: number;
+  mac: Mac;
+  asked: number;
+  target: CaptureTarget;
+  duration: number;
+  max_kb: number;
+  /** As the AP names them (wifi1ap0, eth0). */
+  interfaces: string[];
+  state: CaptureState;
+  sent: number | null;
+  ended: number | null;
+  /** Why it failed, or why it ended early (the AP's words). */
+  reason: string | null;
+  bytes: number | null;
+  gzip: boolean;
+  /** Stop was asked for: the AP ends it and uploads what it has. */
+  stopping: boolean;
+}
+
+export interface Captures {
+  /** The AP's, newest first. */
+  captures: Capture[];
+  /** Why it cannot start one now; null when it can. */
+  unavailable: string | null;
+  /** Its Wi-Fi networks, with the bands each is on. */
+  networks: { essid: string; bands: string[] }[];
+}
+
+export const captureOver = (c: Capture) => c.state === "done" || c.state === "failed";
+
+/** An AP's captures: followed every 3 s while one is under way. */
+export const useCaptures = (mac: Mac) =>
+  useQuery({
+    queryKey: keys.captures(mac),
+    queryFn: getting<Captures>(`/api/devices/${mac}/captures`),
+    refetchInterval: (q) => (q.state.data?.captures.some((c) => !captureOver(c)) ? 3_000 : false),
+  });
+
+export const startCapture = (mac: Mac, req: { target: CaptureTarget; duration: number; max_kb: number }) =>
+  send<Capture>("POST", `/api/devices/${mac}/captures`, req);
+export const stopCapture = (id: number) => send("POST", `/api/captures/${id}/stop`, {});
+export const deleteCapture = (id: number) => send("DELETE", `/api/captures/${id}`, {});
+
 /** Uploads a backup file to be checked and staged (not restored yet). */
 export async function uploadBackup(file: File): Promise<{ staged: string; manifest: BackupManifest }> {
   const res = await fetch("/api/backups/upload", {
@@ -1867,6 +1924,7 @@ export function useLiveUpdates(): void {
           }
           if (NAME_EVENTS.has(msg.kind)) invalidate(keys.deviceNames(), 5000);
           if (msg.kind.startsWith("ap_upgrade")) invalidate(keys.firmware());
+          if (msg.kind.startsWith("ap_capture") && msg.device_mac) invalidate(keys.captures(msg.device_mac));
           if (RF_EVENTS.has(msg.kind)) {
             // A plan run or a channel change can change the plan, and what the radios hear.
             for (const key of [keys.rfPlan(), keys.rfRadios(), keys.rfNeighbors(), keys.rfLinks(), keys.rfSpectrum()]) invalidate(key, 5000);

@@ -83,6 +83,8 @@ pub struct AppStateInner {
     pub threats: Arc<crate::threats::ThreatState>,
     /// Ends the process the way a SIGTERM does (e.g. after a restore is staged).
     pub exit: Exit,
+    /// Where packet captures are uploaded (active mode, with its certificate made).
+    pub uploads: Option<Arc<crate::capture_tls::Uploads>>,
 }
 
 /// A request to end the process through its one exit (the engine's queue handled,
@@ -187,6 +189,11 @@ pub fn router(state: AppState) -> Router {
         .route("/api/rf/channel-ai/run", axum::routing::post(crate::channelai::run_now))
         .route("/api/rf/scan", axum::routing::post(crate::channelai::scan))
         .route("/api/rf/full-scan", axum::routing::post(crate::channelai::full_scan))
+        .route("/api/devices/{mac}/captures", get(crate::packetcap::list).post(crate::packetcap::create))
+        .route("/api/captures/{id}/stop", axum::routing::post(crate::packetcap::stop_one))
+        .route("/api/captures/{id}", axum::routing::delete(crate::packetcap::delete))
+        // Packet data: withheld in read-only mode, as secrets are.
+        .route("/api/captures/{id}/file", get(crate::packetcap::download).route_layer(secret.clone()))
         .route("/api/rf/threats", get(crate::threats::list))
         .route("/api/rf/threats/ack", axum::routing::put(crate::threats::ack))
         .route("/api/series/{table}", get(series))
@@ -1425,6 +1432,7 @@ pub(crate) mod tests {
             store, vendors: Default::default(), renderer: crate::dryrun::apcfg_renderer(crate::EMULATE_VERSION.into()), auth, engine, live: Default::default(), tx, started: 0, source: "none".into(),
             active: false, writer, inform_url: None, syslog_listen: None, keys: Default::default(), memo: Default::default(), clock: Default::default(), threats: Default::default(),
             exit: Default::default(),
+            uploads: None,
         });
         (state, engine_rx, dir)
     }
@@ -1869,6 +1877,7 @@ pub(crate) mod tests {
         assert_eq!(get(&app, "/api/status").await.status(), StatusCode::OK);
         assert_eq!(get(&app, "/api/settings/wlans/w1/passphrase").await.status(), StatusCode::FORBIDDEN);
         assert_eq!(get(&app, "/api/backups/file/apctl-0.1.0-20260101-000000.apb").await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(get(&app, "/api/captures/1/file").await.status(), StatusCode::FORBIDDEN, "packet data");
         // With a login they are served (here: there are no settings yet).
         let (state, _engine, cookie, _dir) = logged_in();
         let app = router(state);
@@ -1996,6 +2005,53 @@ pub(crate) mod tests {
     }
 
     /// The app's state with one user, that user's session cookie, and the data directory.
+    #[tokio::test]
+    async fn an_aps_page_starts_stops_and_deletes_its_packet_captures() {
+        let (mut state, mut engine, cookie, dir) = logged_in();
+        const PATH: &str = "/api/devices/02:00:00:00:00:01/captures";
+        let ap: Mac = "02:00:00:00:00:01".parse().unwrap();
+        let send = |app: &Router, method: &str, path: &str, body: Option<Value>| {
+            let req = Request::builder().method(method).uri(path).header(header::COOKIE, &cookie).header("x-requested-with", "apctl").header(header::CONTENT_TYPE, "application/json");
+            app.clone().oneshot(req.body(body.map_or(Body::empty(), |b| Body::from(b.to_string()))).unwrap())
+        };
+        let json_of = |res: Response| async move { serde_json::from_slice::<Value>(&axum::body::to_bytes(res.into_body(), 1 << 16).await.unwrap()).unwrap() };
+        let ask = json!({ "target": { "kind": "uplink" }, "duration": 30, "max_kb": 2048 });
+        // In shadow mode: none.
+        let app = router(state.clone());
+        assert_eq!(json_of(send(&app, "GET", PATH, None).await.unwrap()).await["unavailable"], "needs active mode");
+        assert_eq!(send(&app, "POST", PATH, Some(ask.clone())).await.unwrap().status(), StatusCode::CONFLICT);
+        drop(app);
+        let s = state.get_mut();
+        s.active = true;
+        s.uploads = Some(Arc::new(crate::capture_tls::Uploads { dir: dir.join("captures"), base: "https://unifi:8080".into(), pin: "sha256//x".into() }));
+        crate::packetcap::tests::heard(&mut state.live.write().unwrap(), ap, crate::packetcap::tests::inform());
+        let app = router(state.clone());
+        let page = json_of(send(&app, "GET", PATH, None).await.unwrap()).await;
+        assert_eq!(page["unavailable"], Value::Null);
+        assert_eq!(page["networks"], json!([{ "essid": "Home", "bands": ["na"] }, { "essid": "IoT", "bands": ["ng"] }]), "not its mesh link");
+        let mut wrong = ask.clone();
+        wrong["duration"] = json!(5);
+        assert_eq!(send(&app, "POST", PATH, Some(wrong)).await.unwrap().status(), StatusCode::BAD_REQUEST);
+        let res = send(&app, "POST", PATH, Some(ask.clone())).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let c = json_of(res).await;
+        assert_eq!((c["state"].as_str(), c["interfaces"].clone(), c.get("token")), (Some("asked"), json!(["eth0"]), None), "its token is never shown");
+        match engine.try_recv() {
+            Ok(crate::engine::Input::Note(e)) => assert_eq!(e.kind, crate::engine::EventKind::ApCaptureRequested),
+            _ => panic!("no event"),
+        }
+        let res = send(&app, "POST", PATH, Some(ask)).await.unwrap();
+        assert_eq!((res.status(), json_of(res).await["error"].as_str()), (StatusCode::CONFLICT, Some("the AP cannot capture now: capturing already")));
+        let id = c["id"].as_u64().unwrap();
+        assert_eq!(send(&app, "DELETE", &format!("/api/captures/{id}"), None).await.unwrap().status(), StatusCode::CONFLICT, "under way");
+        assert_eq!(send(&app, "POST", &format!("/api/captures/{id}/stop"), None).await.unwrap().status(), StatusCode::OK);
+        assert_eq!(json_of(send(&app, "GET", PATH, None).await.unwrap()).await["captures"][0]["state"], "failed");
+        assert_eq!(send(&app, "GET", &format!("/api/captures/{id}/file"), None).await.unwrap().status(), StatusCode::NOT_FOUND, "no file came");
+        assert_eq!(send(&app, "DELETE", &format!("/api/captures/{id}"), None).await.unwrap().status(), StatusCode::OK);
+        assert_eq!(json_of(send(&app, "GET", PATH, None).await.unwrap()).await["captures"], json!([]));
+        assert_eq!(send(&app, "POST", &format!("/api/captures/{id}/stop"), None).await.unwrap().status(), StatusCode::NOT_FOUND);
+    }
+
     fn logged_in() -> (AppState, tokio::sync::mpsc::Receiver<crate::engine::Input>, String, TestDir) {
         logged_in_behind(&[])
     }
