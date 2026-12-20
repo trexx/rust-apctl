@@ -55,7 +55,12 @@ share one read.
 
 ## If it can't be read
 
-The panel says why and tries again every 10 s: SSH off in the site's settings, the AP
+When the page can tell that apctl can't log in to the APs (outside active mode, with a
+read-only login, or with SSH off in the site's settings), the button is greyed out and
+says why, with a link to the settings where they are why. The AP page's **Terminal**
+button is greyed out likewise.
+
+Otherwise the panel says why and tries again every 10 s: SSH off in the site's settings, the AP
 offline, a host key apctl doesn't know yet (it learns it from the AP's reports), or a
 login the AP refuses. After a refused login, or a host key other than the one the AP
 reports (also an event), apctl leaves that AP alone for a minute.

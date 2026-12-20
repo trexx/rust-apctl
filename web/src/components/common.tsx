@@ -4,6 +4,7 @@ import { Link, useSearchParams } from "react-router";
 import { useQueryClient } from "@tanstack/react-query";
 import type { QueryKey } from "@tanstack/react-query";
 import { eventData, payload, useDeviceNames } from "../api";
+import type { SshRefusal } from "../api";
 import { ChangeGroups, pushText, summarise } from "./ConfigDiff";
 import type {
   AppEvent,
@@ -269,6 +270,21 @@ export const DFS_INFO = "https://github.com/trexx/rust-apctl/wiki/About-DFS-chan
 
 /** Said of a control in shadow mode, where apctl never talks to the APs. */
 export const SHADOW_NOTE = "No effect in shadow mode.";
+
+/** Why SSH can't be used, with where to change it when the site's settings are why. */
+export function SshNote({ refusal }: { refusal: SshRefusal }) {
+  return (
+    <span className="muted">
+      {refusal.why}
+      {refusal.settings && (
+        <>
+          {" "}
+          <Link to="/settings">Settings</Link> → SSH access to the APs.
+        </>
+      )}
+    </span>
+  );
+}
 
 /** An action's outcome line, or `why` actions are unavailable. */
 export function Outcome({

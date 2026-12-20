@@ -1,5 +1,19 @@
 // A client's link detail, read from its AP over SSH while its panel is open.
+import type { Page } from "@playwright/test";
 import { connectedClient, expect, test } from "./demo";
+
+/** apctl as in active mode (the suite's runs in shadow mode), and the site's SSH settings `mgmt` changed. */
+async function asActive(page: Page, mgmt: object = {}) {
+  await page.route("**/api/status", async (route) => {
+    const res = await route.fetch();
+    await route.fulfill({ response: res, json: { ...(await res.json()), mode: "active" } });
+  });
+  await page.route("**/api/settings/site", async (route) => {
+    const res = await route.fetch();
+    const site = await res.json();
+    await route.fulfill({ response: res, json: { ...site, mgmt: { ...site.mgmt, x_ssh_enabled: true, x_ssh_auth_password_enabled: true, ...mgmt } } });
+  });
+}
 
 const link = (n: number) => ({
   vap: "wifi0ap0",
@@ -41,6 +55,7 @@ test("a client's link detail is read only while open, and shows what changed sin
   let reads = 0;
   // Once reopened: readings 8 s on.
   let reopened = false;
+  await asActive(page);
   await page.route(`**/api/clients/${mac}/link`, (route) => {
     reads += 1;
     // The first read, then one 2 s on (again each time after).
@@ -77,14 +92,60 @@ test("a client's link detail is read only while open, and shows what changed sin
   expect(reads).toBe(stopped + 1);
 });
 
-test("link detail that can't be read says why and where SSH is allowed", async ({ page, problems }) => {
+test("link detail the AP refuses says why and where SSH is allowed", async ({ page, problems }) => {
   const mac = await connectedClient(page.request);
   problems.allow(new RegExp(`/api/clients/${mac}/link`));
+  await asActive(page);
   await page.route(`**/api/clients/${mac}/link`, (route) =>
-    route.fulfill({ status: 409, json: { error: "SSH to the APs is off in the site's settings (SSH access to the APs)" } }),
+    route.fulfill({ status: 409, json: { error: "apctl doesn't know the AP's SSH host key yet: it learns it from the AP's reports" } }),
   );
   await page.goto(`/clients/${mac}`);
   await page.getByRole("button", { name: "Read link detail" }).click();
-  await expect(page.getByText("SSH to the APs is off in the site's settings")).toBeVisible();
+  await expect(page.getByText("apctl doesn't know the AP's SSH host key yet")).toBeVisible();
   await expect(page.getByRole("main").getByRole("link", { name: "Settings" })).toBeVisible();
+});
+
+test("link detail and the terminal can't be opened while SSH can't be used, and say why", async ({ page }) => {
+  const mac = await connectedClient(page.request);
+  let reads = 0;
+  await page.route(`**/api/clients/${mac}/link`, (route) => {
+    reads += 1;
+    return route.abort();
+  });
+  const button = page.getByRole("button", { name: "Read link detail" });
+
+  // Shadow mode, as the suite runs.
+  await page.goto(`/clients/${mac}`);
+  await expect(button).toBeDisabled();
+  await expect(page.getByText("Works in active mode.")).toBeVisible();
+
+  // SSH off in the site's settings: where to turn it on.
+  await asActive(page, { x_ssh_enabled: false });
+  await page.reload();
+  await expect(button).toBeDisabled();
+  await expect(button).toHaveAttribute("title", "SSH to the APs is off in the site's settings.");
+  await expect(page.getByText("SSH to the APs is off in the site's settings.")).toBeVisible();
+  await expect(page.getByRole("main").getByRole("link", { name: "Settings" })).toHaveAttribute("href", "/settings");
+  // The AP's terminal likewise.
+  const ap = (await (await page.request.get("/api/clients?connected=true")).json()) as { sample: { mac: string; ap_mac: string } }[];
+  await page.goto(`/devices/${ap.find((c) => c.sample.mac === mac)!.sample.ap_mac}`);
+  const terminal = page.getByRole("button", { name: "Terminal" });
+  await expect(terminal).toBeDisabled();
+  await expect(terminal).toHaveAttribute("title", "SSH to the APs is off in the site's settings.");
+
+  // Password logins off without apctl's key (the routes added last answer first).
+  await asActive(page, { x_ssh_auth_password_enabled: false, apctl_ssh_key: false });
+  await page.goto(`/clients/${mac}`);
+  await expect(button).toBeDisabled();
+  await expect(page.getByText("Password logins to the APs are off, and apctl's key isn't on, in the site's settings.")).toBeVisible();
+
+  // A read-only login.
+  await page.route("**/api/me", async (route) => {
+    const res = await route.fetch();
+    await route.fulfill({ response: res, json: { ...(await res.json()), read_only: true } });
+  });
+  await page.reload();
+  await expect(button).toBeDisabled();
+  await expect(page.getByText("Needs a login that can change settings.")).toBeVisible();
+  expect(reads, "nothing read").toBe(0);
 });
