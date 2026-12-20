@@ -81,9 +81,9 @@ pub fn parse(out: &str) -> Result<Sweep, String> {
     };
     // Each sample: `S.No bins reset spans`, then per span `id detectors`, then a line per detector.
     let mut rows = out.lines().map(str::split_whitespace).map(|w| w.map(str::parse::<i64>).collect::<Result<Vec<_>, _>>()).filter_map(Result::ok).filter(|r| !r.is_empty());
-    // (start, end, bins) of each detector, by start: one detector, or two for 160 MHz.
-    let mut detectors: Vec<(i64, i64, Vec<Acc>)> = Vec::new();
-    let (mut samples, mut floor, mut floors) = (0u32, 0.0, 0u32);
+    // Each detector's, by start: one, or two for 160 MHz.
+    let mut detectors: Vec<Detector> = Vec::new();
+    let (mut floor, mut floors) = (0.0, 0u32);
     while let Some(head) = rows.next() {
         let [_, _, _, spans] = head[..] else { continue };
         for _ in 0..spans {
@@ -91,18 +91,22 @@ pub fn parse(out: &str) -> Result<Sweep, String> {
             let [_, count] = span[..] else { return Err("the AP's spectral output has a span apctl can't read".into()) };
             for _ in 0..count {
                 let d = rows.next().ok_or("the AP's spectral output ends inside a sample")?;
-                let (start, end, bins, rssi, nf) = detector(&d).ok_or("the AP's spectral output has a detector apctl can't read")?;
-                let at = match detectors.iter().position(|x| x.0 == start) {
+                let line = detector(&d).ok_or("the AP's spectral output has a detector apctl can't read")?;
+                // A sample whose figures are out of range (a value the tool marks as unknown) is left out.
+                let Some(Line { start, end, bins, rssi, nf }) = line else { continue };
+                let at = match detectors.iter().position(|x| x.start == start) {
                     Some(at) => at,
                     None => {
-                        detectors.push((start, end, (0..bins.len()).map(|_| Acc::default()).collect()));
+                        detectors.push(Detector { start, end, acc: (0..bins.len()).map(|_| Acc::default()).collect(), used: 0 });
                         detectors.len() - 1
                     }
                 };
-                let acc = &mut detectors[at].2;
-                if acc.len() != bins.len() {
+                let det = &mut detectors[at];
+                if det.acc.len() != bins.len() {
                     return Err("the AP's spectral samples differ in size".into());
                 }
+                det.used += 1;
+                let acc = &mut det.acc;
                 // The in-band power, shared across the bins by their squares.
                 let total = (nf + rssi) as f64;
                 let squares: f64 = bins.iter().map(|&b| (b * b) as f64).sum();
@@ -117,25 +121,25 @@ pub fn parse(out: &str) -> Result<Sweep, String> {
                 floors += 1;
             }
         }
-        samples += 1;
     }
     if detectors.is_empty() {
-        return Err("the AP's spectral output has no samples".into());
+        return Err("the AP's spectral output has no samples apctl can use".into());
     }
-    detectors.sort_by_key(|d| d.0);
+    detectors.sort_by_key(|d| d.start);
+    let samples = detectors.iter().map(|d| d.used).max().unwrap_or(0);
     let tenth = |v: f64| (v * 10.0).round() / 10.0;
     let bins = detectors
         .iter()
-        .flat_map(|(start, end, acc)| {
-            let step = (end - start) as f64 / acc.len() as f64;
-            acc.iter().enumerate().map(move |(i, a)| Bin {
-                mhz: *start as f64 + (i as f64 + 0.5) * step,
-                avg_dbm: (a.mw > 0.0).then(|| tenth(10.0 * (a.mw / samples as f64).log10())),
+        .flat_map(|d| {
+            let step = (d.end - d.start) as f64 / d.acc.len() as f64;
+            d.acc.iter().enumerate().map(move |(i, a)| Bin {
+                mhz: d.start as f64 + (i as f64 + 0.5) * step,
+                avg_dbm: (a.mw > 0.0).then(|| tenth(10.0 * (a.mw / d.used as f64).log10())),
                 max_dbm: a.max.map(tenth),
             })
         })
         .collect();
-    let (start_mhz, end_mhz) = (detectors[0].0, detectors.iter().map(|d| d.1).max().unwrap_or(detectors[0].1));
+    let (start_mhz, end_mhz) = (detectors[0].start, detectors.iter().map(|d| d.end).max().unwrap_or(detectors[0].end));
     Ok(Sweep {
         primary_mhz,
         centre_mhz,
@@ -147,9 +151,27 @@ pub fn parse(out: &str) -> Result<Sweep, String> {
     })
 }
 
+/// A detector's sums over the samples: its start and end (MHz), each bin's, and the samples summed.
+struct Detector {
+    start: i64,
+    end: i64,
+    acc: Vec<Acc>,
+    used: u32,
+}
+
+/// One sample of a detector: its start and end (MHz), bins, RSSI and noise floor.
+struct Line {
+    start: i64,
+    end: i64,
+    bins: Vec<i64>,
+    rssi: i64,
+    nf: i64,
+}
+
 /// A detector's line: `id start end P [LEB_start] A B Q [REB_start] [P edge bins] bins(A..=B)
-/// [Q edge bins] timestamp RSSI NF ...`: its start and end (MHz), bins, RSSI and noise floor.
-fn detector(f: &[i64]) -> Option<(i64, i64, Vec<i64>, i64, i64)> {
+/// [Q edge bins] timestamp RSSI NF ...`; none when apctl can't read it, `Some(None)` when its
+/// figures are out of range.
+fn detector(f: &[i64]) -> Option<Option<Line>> {
     let (start, end, left) = (*f.get(1)?, *f.get(2)?, *f.get(3)?);
     let mut i = 4 + usize::from(left > 0);
     let (a, b, right) = (*f.get(i)?, *f.get(i + 1)?, *f.get(i + 2)?);
@@ -159,22 +181,38 @@ fn detector(f: &[i64]) -> Option<(i64, i64, Vec<i64>, i64, i64)> {
     i += n + usize::try_from(right).ok()?;
     // After the bins: timestamp, RSSI, noise floor.
     let (rssi, nf) = (*f.get(i + 1)?, *f.get(i + 2)?);
-    let sane = end > start && bins.iter().all(|&b| (0..=255).contains(&b)) && (-130..=-40).contains(&nf) && (-20..=100).contains(&rssi);
-    sane.then_some((start, end, bins, rssi, nf))
+    if end <= start {
+        return None;
+    }
+    let sane = bins.iter().all(|&b| (0..=255).contains(&b)) && (-130..=-40).contains(&nf) && (-20..=100).contains(&rssi);
+    Some(sane.then_some(Line { start, end, bins, rssi, nf }))
+}
+
+/// `cmd` run with its output to `log`, killed if still running after `secs` (from a watcher
+/// that doesn't depend on apctl's session: one apctl gave up on doesn't stay behind), its
+/// exit status in `rc`.
+fn limited(cmd: &str, secs: u32) -> String {
+    // `cmd` alone in the background: a list before it on the line would go with it.
+    format!(
+        "{cmd} </dev/null >log 2>&1 & p=$!; ( sleep {secs}; kill $p ) </dev/null >/dev/null 2>&1 & w=$!; wait $p 2>/dev/null; rc=$?; kill $w 2>/dev/null; \
+         [ $rc -gt 128 ] && echo \"spectraltool didn't finish within {secs} s\" >>log; "
+    )
 }
 
 /// The shell command that reads `samples` FFTs on radio `ifname` (of block `centre` when
 /// given): in `/tmp/apctl`, printing the tool's file (deleted after), or its messages and
-/// a failure.
+/// a failure. Within the runner's 5 s: 1 s to set the block, 3 s to read (50 FFTs take
+/// well under one).
 fn command(ifname: &str, centre: Option<u32>, samples: u32) -> String {
     let agile = match centre {
-        Some(c) => format!("spectraltool -i {ifname} -a frequency {c} > log 2>&1 || {{ cat log; rm -f log; exit 1; }}; "),
+        Some(c) => limited(&format!("spectraltool -i {ifname} -a frequency {c}"), 1) + "if [ $rc -ne 0 ]; then cat log; rm -f log; exit 1; fi; ",
         None => String::new(),
     };
     let a = if centre.is_some() { "-a " } else { "" };
+    let read = limited(&format!("spectraltool -i {ifname} {a}get_samples {samples}"), 3);
     format!(
-        "mkdir -p /tmp/apctl && cd /tmp/apctl && rm -f outFile log && {agile}spectraltool -i {ifname} {a}get_samples {samples} > log 2>&1; \
-         if [ $? -ne 0 ] || [ ! -s outFile ]; then cat log; rm -f outFile log; exit 1; fi; cat outFile; rm -f outFile log"
+        "mkdir -p /tmp/apctl && cd /tmp/apctl && rm -f outFile log || exit 1; {agile}{read}\
+         if [ $rc -ne 0 ] || [ ! -s outFile ]; then cat log; rm -f outFile log; exit 1; fi; cat outFile; rm -f outFile log"
     )
 }
 
@@ -307,12 +345,31 @@ S.No   Num-FFT-Bins  target_reset_count  num_freq_spans(M)
     }
 
     #[test]
-    fn the_command_runs_in_tmp_and_leaves_nothing() {
+    fn the_command_runs_in_tmp_with_time_limits_and_leaves_nothing() {
         let own = command("wifi0", None, 50);
-        assert!(own.starts_with("mkdir -p /tmp/apctl && cd /tmp/apctl && "), "{own}");
-        assert!(own.contains("spectraltool -i wifi0 get_samples 50 > log 2>&1;") && own.ends_with("cat outFile; rm -f outFile log"), "{own}");
+        // The folder first, on its own: what goes in the background is the tool alone.
+        assert!(own.starts_with("mkdir -p /tmp/apctl && cd /tmp/apctl && rm -f outFile log || exit 1; spectraltool -i wifi0 get_samples 50 </dev/null >log 2>&1 & "), "{own}");
+        assert!(own.contains("( sleep 3; kill $p ) </dev/null >/dev/null 2>&1 &"), "a watcher that holds no output of the session: {own}");
+        assert!(own.contains("didn't finish within 3 s") && own.ends_with("cat outFile; rm -f outFile log"), "{own}");
         let agile = command("wifi1", Some(5290), 50);
-        assert!(agile.contains("spectraltool -i wifi1 -a frequency 5290 > log 2>&1 || { cat log; rm -f log; exit 1; }; spectraltool -i wifi1 -a get_samples 50"), "{agile}");
+        let (set, read) = agile.split_once("spectraltool -i wifi1 -a get_samples 50").unwrap();
+        assert!(set.contains("|| exit 1; spectraltool -i wifi1 -a frequency 5290 </dev/null >log 2>&1 & ") && set.contains("( sleep 1; kill $p )"), "{agile}");
+        assert!(set.ends_with("if [ $rc -ne 0 ]; then cat log; rm -f log; exit 1; fi; "), "a block not set reads nothing: {agile}");
+        assert!(read.contains("( sleep 3; kill $p )"), "{agile}");
+    }
+
+    #[test]
+    fn a_sample_with_figures_out_of_range_is_left_out() {
+        // Sample 0's RSSI as the tool marks an unknown one.
+        let odd = SAMPLE.replacen("1509354967   9  -102", "1509354967   -128  -102", 1);
+        let sweep = parse(&odd).unwrap();
+        assert_eq!(sweep.samples, 1, "sample 1 alone");
+        // Sample 1's bins 0 0 1 2 2 0 0 0 (squares 9) at -93 dBm in all: its bin of 2.
+        assert_eq!(sweep.bins[4].avg_dbm, Some(((-93.0 + 20.0 * 2f64.log10() - 10.0 * 9f64.log10()) * 10.0).round() / 10.0));
+        assert_eq!(sweep.bins[7].avg_dbm, None, "sample 0's alone");
+        // None left: an error.
+        let none = odd.replacen("1509355000   9  -102", "1509355000   9  -200", 1);
+        assert!(parse(&none).unwrap_err().contains("no samples apctl can use"));
     }
 
     /// The captures kept outside the repository (APCTL_TESTDATA), when there.

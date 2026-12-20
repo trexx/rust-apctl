@@ -148,18 +148,22 @@ function peaks(history: SpectralRead[]): (number | null)[] {
   );
 }
 
-/** The channel a frequency (MHz) is the centre of, if any. */
-function channelAt(mhz: number, band: "ng" | "na"): number | null {
-  const c = band === "ng" ? (mhz - 2407) / 5 : (mhz - 5000) / 5;
-  return Number.isInteger(c) && c > 0 ? c : null;
+/** Every 20 MHz channel of the band, with its centre (MHz): on 5 GHz 36–144, then 149–177. */
+function channels(band: "ng" | "na"): [number, number][] {
+  const steps = (from: number, to: number, step: number) => Array.from({ length: (to - from) / step + 1 }, (_, i) => from + i * step);
+  return band === "ng" ? steps(1, 13, 1).map((c) => [c, 2407 + 5 * c]) : [...steps(36, 144, 4), ...steps(149, 177, 4)].map((c) => [c, 5000 + 5 * c]);
 }
 
-/** The 20 MHz channels whose centre is inside the block, for the axis. */
-function ticks(s: Sweep, band: "ng" | "na"): number[] {
-  const [first, last, step, base] = band === "ng" ? [1, 13, 1, 2407] : [36, 177, 4, 5000];
-  const out: number[] = [];
-  for (let c = first; c <= last; c += step) if (base + 5 * c >= s.start_mhz && base + 5 * c <= s.end_mhz) out.push(c);
-  return out;
+/** The channel a frequency (MHz) is in: on 2.4 GHz the nearest (they overlap), on 5 GHz the one whose 20 MHz holds it. */
+function channelAt(mhz: number, band: "ng" | "na"): number | null {
+  const all = channels(band);
+  if (band === "ng") return all.reduce((a, b) => (Math.abs(b[1] - mhz) < Math.abs(a[1] - mhz) ? b : a))[0];
+  return all.find(([, f]) => Math.abs(f - mhz) <= 10)?.[0] ?? null;
+}
+
+/** The channels whose centre is inside the block, for the axis. */
+function ticks(s: Sweep, band: "ng" | "na"): [number, number][] {
+  return channels(band).filter(([, f]) => f >= s.start_mhz && f <= s.end_mhz);
 }
 
 function Plot({ band, history }: { band: "ng" | "na"; history: SpectralRead[] }) {
@@ -197,10 +201,10 @@ function Plot({ band, history }: { band: "ng" | "na"; history: SpectralRead[] })
     setHit(i >= 0 && i < s.bins.length && p.y >= pad.t && p.y <= floor ? i : null);
     placeTip(tip.current, at.current.x, at.current.y);
   };
-  const b = hit === null ? null : s.bins[hit];
-  const strongest = hit === null ? null : peak[hit];
-  // On 2.4 GHz the nearest channel (they overlap); on 5 GHz the 20 MHz one it is in.
-  const ch = !b ? null : band === "ng" ? Math.round((b.mhz - 2407) / 5) : b.mhz >= 5735 ? 149 + 4 * Math.floor((b.mhz - 5735) / 20) : 36 + 4 * Math.floor((b.mhz - 5170) / 20);
+  // A read of fewer bins may come in while one is pointed at.
+  const b = hit === null ? null : (s.bins[hit] ?? null);
+  const strongest = b && hit !== null ? peak[hit] : null;
+  const ch = b ? channelAt(b.mhz, band) : null;
   return (
     <div ref={wrap} className="spectrum-wrap">
       <svg
@@ -229,23 +233,20 @@ function Plot({ band, history }: { band: "ng" | "na"; history: SpectralRead[] })
             </text>
           </g>
         ))}
-        {ticks(s, band).map((c) => {
-          const f = band === "ng" ? 2407 + 5 * c : 5000 + 5 * c;
-          return (
-            <text key={c} x={x(f)} y={H - 6} textAnchor="middle" className="spectrum-label">
-              {c}
-            </text>
-          );
-        })}
+        {ticks(s, band).map(([c, f]) => (
+          <text key={c} x={x(f)} y={H - 6} textAnchor="middle" className="spectrum-label">
+            {c}
+          </text>
+        ))}
         <path d={path(peak)} className="spectral-peak" />
         <path d={path(s.bins.map((x) => x.avg_dbm))} className="spectral-now" />
-        {hit !== null && <line x1={x(s.bins[hit]!.mhz)} x2={x(s.bins[hit]!.mhz)} y1={pad.t} y2={floor} className="spectral-cursor" />}
+        {b && <line x1={x(b.mhz)} x2={x(b.mhz)} y1={pad.t} y2={floor} className="spectral-cursor" />}
       </svg>
       {b && (
         <div ref={tip} className="chart-tip">
           <div>
             <b>{b.mhz.toFixed(1)} MHz</b>
-            {ch !== null && ch > 0 && ` · channel ${ch}`}
+            {ch !== null && ` · channel ${ch}`}
           </div>
           <div className="chart-tip-row">
             <span className="swatch" style={{ "--swatch": "var(--accent)" } as CSSProperties} /> latest

@@ -145,15 +145,16 @@ impl Runner {
     }
 }
 
-/// The last good answer of each read (by key), shared by the pages asking for it: one asked
+/// The last answer of each read (by key), shared by the pages asking for it: one asked
 /// within its freshness of the last gets that one, so several pages cost the AP one run.
-/// Failures are not shared: each page asking gets its own try.
+/// A failure is shared likewise: pages waiting on an AP that doesn't answer wait for one
+/// run, not each for its own in turn.
 pub struct Shared<K> {
     reads: Mutex<HashMap<K, Arc<tokio::sync::Mutex<Option<Answer>>>>>,
 }
 
 /// A read's answer, and when it was read.
-type Answer = (Instant, Value);
+type Answer = (Instant, Result<Value, String>);
 
 impl<K> Default for Shared<K> {
     fn default() -> Shared<K> {
@@ -178,11 +179,11 @@ impl<K: Eq + std::hash::Hash + Clone> Shared<K> {
         if let Some((at, answer)) = last.as_ref()
             && at.elapsed() < fresh
         {
-            return Ok(answer.clone());
+            return answer.clone();
         }
-        let answer = read().await?;
+        let answer = read().await;
         *last = Some((Instant::now(), answer.clone()));
-        Ok(answer)
+        answer
     }
 }
 
@@ -215,7 +216,8 @@ async fn close_when_idle(slot: Arc<tokio::sync::Mutex<Slot>>) {
 mod tests {
     use super::*;
     use crate::ssh::tests::{ed25519_key, serve_counting};
-    use std::sync::atomic::Ordering;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn target(port: u16, user: &str) -> Result<ssh::Target, String> {
         let expected = ed25519_key().public_key().fingerprint(russh::keys::HashAlg::Sha256).to_string();
@@ -282,5 +284,28 @@ mod tests {
         // A command the AP refuses is the command's error, run once.
         let refused = runner.run_on(&s, mac, || target(port, "refuses"), "x").await.unwrap_err();
         assert!(refused.contains("refused"), "{refused}");
+    }
+
+    #[tokio::test]
+    async fn pages_waiting_on_one_read_share_its_answer_a_failure_too() {
+        let shared = Shared::<u8>::default();
+        let runs = AtomicUsize::new(0);
+        let read = |answer: Result<Value, String>| {
+            let runs = &runs;
+            move || async move {
+                runs.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                answer
+            }
+        };
+        let fresh = Duration::from_secs(1);
+        let failed = || Err::<Value, String>("the AP didn't finish the command in time".into());
+        let (a, b) = tokio::join!(shared.get(1, fresh, read(failed())), shared.get(1, fresh, read(failed())));
+        assert_eq!((a, b), (failed(), failed()));
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "the second waited for the first's run");
+        // Another key is its own read; once not fresh, read again.
+        assert_eq!(shared.get(2, fresh, read(Ok(json!(2)))).await, Ok(json!(2)));
+        assert_eq!(shared.get(1, Duration::ZERO, read(Ok(json!(1)))).await, Ok(json!(1)));
+        assert_eq!(runs.load(Ordering::SeqCst), 3);
     }
 }
