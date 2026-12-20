@@ -47,8 +47,9 @@ around −115 dBm a slice, and small changes there mean little.
 
 Each read is one run of the AP's `spectraltool`. It writes its measurements to a file in
 `/tmp/apctl` (in RAM, not the AP's flash), which apctl reads and deletes. Clients stay
-connected, including when the radio listens on another 5 GHz block. Its CPU cost has not
-been measured yet. apctl keeps one SSH session per AP open while it reads and closes it
+connected, including when the radio listens on another 5 GHz block. On a U6-Mesh, reading
+100 measurements every second added about 2–3% of the AP's CPU in a test (apctl reads 50),
+with no effect on its clients. apctl keeps one SSH session per AP open while it reads and closes it
 2 minutes after the last read. Several pages open on one radio share one read.
 
 ## If it can't be read
