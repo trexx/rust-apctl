@@ -2363,6 +2363,30 @@ export interface SiteSettings {
 }
 
 export const useSiteSettings = (enabled = true) => useQuery({ queryKey: keys.settings("site"), queryFn: getting<SiteSettings>("/api/settings/site"), enabled });
+
+/** Why apctl can't log in to the APs over SSH now (link detail, the terminal), as far as the page
+ *  can tell: `settings` when the site's settings are why. The server checks the same and more (the
+ *  AP's host key, its answer). */
+export interface SshRefusal {
+  why: string;
+  settings: boolean;
+}
+
+/** Why apctl can't use SSH on the APs now, if the page can tell; null while it doesn't know yet. */
+export function useSshRefusal(): SshRefusal | null {
+  const me = useMe().data;
+  const active = useActive();
+  const site = useSiteSettings(me?.read_only === false).data;
+  if (me?.read_only) return { why: "Needs a login that can change settings.", settings: false };
+  if (active === false) return { why: "Works in active mode.", settings: false };
+  const m = site?.mgmt;
+  if (!m) return null;
+  // As the server reads them (ssh::ssh_refused).
+  if (!m.x_ssh_enabled) return { why: "SSH to the APs is off in the site's settings.", settings: true };
+  if (!m.x_ssh_auth_password_enabled && !(m.apctl_ssh_key && site.ssh_key))
+    return { why: "Password logins to the APs are off, and apctl's key isn't on, in the site's settings.", settings: true };
+  return null;
+}
 export const useWlanSettings = () => useQuery({ queryKey: keys.settings("wlans"), queryFn: getting<WlanSettingsList>("/api/settings/wlans") });
 export const useDeviceSettings = (mac: Mac, enabled = true) =>
   useQuery({ queryKey: keys.settings("device", mac), queryFn: getting<DeviceSettings>(`/api/settings/devices/${mac}`), enabled });

@@ -14,6 +14,7 @@ import {
   useActive,
   useCanEdit,
   useImported,
+  useSshRefusal,
   useUserGroups,
 } from "../api";
 import type { Mac, Names } from "../api";
@@ -54,6 +55,8 @@ export function DeviceActions({
   const { busy, msg, run } = useRunner([keys.device(mac), keys.devices()]);
   const [terminal, setTerminal] = useState(false);
   const [capture, setCapture] = useState(false);
+  // Its other reasons (shadow mode, a read-only login) are `can`'s.
+  const ssh = useSshRefusal();
   const navigate = useNavigate();
   if (!can && !why) return null;
   const off = !can || busy || !online;
@@ -127,8 +130,8 @@ export function DeviceActions({
         <button
           className={`btn small${terminal ? " primary" : ""}`}
           // An open one stays until closed, whatever the AP does.
-          disabled={!can || (!online && !terminal)}
-          title="Open a shell on the AP over SSH, for debugging"
+          disabled={!can || (!terminal && (!online || ssh !== null))}
+          title={(!terminal && ssh?.why) || "Open a shell on the AP over SSH, for debugging"}
           onClick={() => setTerminal((t) => !t)}
         >
           Terminal

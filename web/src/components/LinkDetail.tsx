@@ -1,8 +1,8 @@
 import { useState } from "react";
 import { Link as RouterLink } from "react-router";
-import { useLinkDetail } from "../api";
+import { useLinkDetail, useSshRefusal } from "../api";
 import type { Link, LinkDetail as Detail, LinkRate } from "../api";
-import { ErrorNote, Stat, THead } from "./common";
+import { ErrorNote, SshNote, Stat, THead } from "./common";
 import { ago, dbm, mbps, pct1, useNow } from "../format";
 
 /**
@@ -12,6 +12,7 @@ import { ago, dbm, mbps, pct1, useNow } from "../format";
  */
 export function LinkDetail({ mac, apName }: { mac: string; apName: string }) {
   const [open, setOpen] = useState(false);
+  const refused = useSshRefusal();
   return (
     <>
       <h2>Link detail</h2>
@@ -20,13 +21,17 @@ export function LinkDetail({ mac, apName }: { mac: string; apName: string }) {
           <Reading mac={mac} apName={apName} onStop={() => setOpen(false)} />
         ) : (
           <p>
-            <button type="button" onClick={() => setOpen(true)}>
+            <button type="button" disabled={refused !== null} title={refused?.why} onClick={() => setOpen(true)}>
               Read link detail
             </button>{" "}
-            <span className="muted">
-              The MCS used each way, retries and the signal on each of the AP's
-              antennas, read from {apName} over SSH every 2 s while open.
-            </span>
+            {refused ? (
+              <SshNote refusal={refused} />
+            ) : (
+              <span className="muted">
+                The MCS used each way, retries and the signal on each of the AP's
+                antennas, read from {apName} over SSH every 2 s while open.
+              </span>
+            )}
           </p>
         )}
       </div>
