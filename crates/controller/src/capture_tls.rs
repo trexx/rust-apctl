@@ -75,13 +75,31 @@ pub fn tls(data_dir: &Path) -> Result<(tokio_rustls::TlsAcceptor, String)> {
     Ok((tokio_rustls::TlsAcceptor::from(Arc::new(config)), pin))
 }
 
-/// Writes a new file only its owner may read.
+/// Writes a file only its owner may read, whole or not at all: to `<path>.new` (one left
+/// by a write cut short is replaced), synced, then renamed into place. A key half written
+/// would otherwise be unreadable at every later start.
 pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
-    f.write_all(bytes)?;
-    f.sync_all()
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".new");
+    let tmp = std::path::PathBuf::from(tmp);
+    match std::fs::remove_file(&tmp) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let written = (|| {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written?;
+    // The rename itself, made durable.
+    std::fs::File::open(path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?.sync_all()
 }
 
 /// Connections handed out by [`split`]: a listener axum can serve.
@@ -349,6 +367,7 @@ mod tests {
         assert_eq!(tls(&dir).unwrap().1, pin, "the key is kept");
         let mode = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(dir.join(KEY_FILE)).unwrap().permissions());
         assert_eq!(mode & 0o777, 0o600);
+        assert!(!dir.join(format!("{KEY_FILE}.new")).exists(), "written whole, then renamed");
 
         // An AP capturing.
         let mac: inform::Mac = "02:00:00:00:00:01".parse().unwrap();

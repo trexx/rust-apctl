@@ -499,6 +499,11 @@ fn site_view(state: &Value, secrets: bool) -> Value {
 /// PUT /api/settings/site {patch} (`?preview=true` to see the effect)
 pub async fn put_site(State(s): State<AppState>, Query(q): Query<PreviewQuery>, Json(b): Json<Patch>) -> Result<Json<Value>, ApiError> {
     let m = &b.patch["mgmt"];
+    // Listed while apctl has no key of its own, the APs would get none: with password
+    // logins off, no way in.
+    if m["apctl_ssh_key"] == true && s.ssh_key.is_none() {
+        return Err(ApiError::bad("apctl has no SSH key of its own: it makes one when it starts in active mode"));
+    }
     if q.preview || !s.active || m["x_ssh_password"].is_null() && m["ssh_hash_rounds"].is_null() {
         return crate::settings::change(&s, &q, apply_site, b.patch).await;
     }
@@ -535,6 +540,15 @@ mod tests {
 
     fn edit(s: &mut Value, patch: Value) -> Result<String, String> {
         apply_site(s, &patch)
+    }
+
+    #[tokio::test]
+    async fn apctls_key_is_listed_only_while_apctl_has_one() {
+        let (s, _rx, _dir) = crate::api::tests::state();
+        let patch = Patch { patch: json!({ "mgmt": { "apctl_ssh_key": true, "x_ssh_auth_password_enabled": false } }) };
+        let Err(ApiError(status, why)) = put_site(State(s), Query(PreviewQuery { preview: true }), Json(patch)).await else { panic!("listed without a key") };
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+        assert!(why.contains("no SSH key of its own"), "{why}");
     }
 
     #[test]

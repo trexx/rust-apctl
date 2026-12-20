@@ -39,7 +39,9 @@ only) the first time it starts in active mode. Like the account, it is kept apar
 the settings: backups do not include it. A data directory without it gets a new key,
 and because the APs' config carries the key, the next config apctl sends each AP
 replaces the old key with the new one. That needs no SSH: configs travel with the
-informs.
+informs. A key file apctl cannot read stops active mode from starting, rather than
+take the key off the APs (see
+[How to recover when apctl refuses to start](../how-to/refuses-to-start.md#when-apctls-ssh-key-is-unreadable)).
 
 ## The account
 

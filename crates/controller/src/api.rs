@@ -85,7 +85,7 @@ pub struct AppStateInner {
     pub exit: Exit,
     /// Where packet captures are uploaded (active mode, with its certificate made).
     pub uploads: Option<Arc<crate::capture_tls::Uploads>>,
-    /// apctl's own SSH key (active mode, once it could be made or read).
+    /// apctl's own SSH key (active mode, which does not start without it).
     pub ssh_key: Option<Arc<crate::ssh::OwnKey>>,
 }
 

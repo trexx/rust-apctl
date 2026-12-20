@@ -335,15 +335,14 @@ async fn serve(args: ServeArgs) -> Result<u8> {
     } else {
         None
     };
-    // apctl's own SSH key (active mode), made once: the APs' config lists it when the site says so.
+    // apctl's own SSH key (active mode), made once: the APs' config lists it when the site
+    // says so. Without it, the configs pushed would take it off the APs, which with
+    // password logins off locks apctl out: no start, as without the settings.
     let ssh_key = if active {
-        match ssh::OwnKey::load_or_create(&data_dir) {
-            Ok(k) => Some(Arc::new(k)),
-            Err(e) => {
-                tracing::error!("apctl has no SSH key of its own, so it logs in to the APs with passwords only: {e:#}");
-                None
-            }
-        }
+        let key = ssh::OwnKey::load_or_create(&data_dir).with_context(|| {
+            format!("active mode does not start without its SSH key (the APs' configs would drop it): delete {} for a new one, which the APs get with their next config", data_dir.join(ssh::KEY_FILE).display())
+        })?;
+        Some(Arc::new(key))
     } else {
         None
     };

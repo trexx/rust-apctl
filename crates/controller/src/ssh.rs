@@ -49,7 +49,7 @@ pub fn available(s: &AppState) -> Value {
 }
 
 /// apctl's own SSH key, kept in the data folder.
-const KEY_FILE: &str = "ssh-key";
+pub(crate) const KEY_FILE: &str = "ssh-key";
 
 /// apctl's own SSH key: an Ed25519 key made once and kept in the data folder (`ssh-key`,
 /// in OpenSSH's format, readable by apctl's user only). Backups leave it out: a data
@@ -889,7 +889,11 @@ mod tests {
     fn apctls_own_key_is_made_once_and_kept() {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = crate::model::tests::TestDir::new("ssh-own-key");
+        // What a first write cut short leaves: the half-written file beside the key's name.
+        let tmp = dir.join(format!("{KEY_FILE}.new"));
+        std::fs::write(&tmp, "-----BEGIN OPENSSH PRIV").unwrap();
         let made = OwnKey::load_or_create(&dir).unwrap();
+        assert!(!tmp.exists(), "replaced, then renamed into place");
         let path = dir.join(KEY_FILE);
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         assert!(std::fs::read_to_string(&path).unwrap().starts_with("-----BEGIN OPENSSH PRIVATE KEY-----"));

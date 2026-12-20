@@ -33,6 +33,21 @@ A restart policy only repeats the refusal. This guide gets apctl running again.
      APs must be reset to be adopted again.
 3. Start apctl again without `--active=false`, the way you normally run it.
 
+## When apctl's SSH key is unreadable
+
+apctl also refuses to start in active mode when it cannot read or make its own SSH key
+(`ssh-key` in the data directory, see [About secrets in apctl](../explanation/secrets.md#apctls-ssh-key)),
+rather than push configs that take the key off the APs. Its log then says:
+
+```text
+active mode does not start without its SSH key (the APs' configs would drop it): delete /data/ssh-key for a new one, which the APs get with their next config
+```
+
+followed by the reason. When the file's owner or mode is wrong (after moving the data
+directory, for example), give it back to apctl's user, readable by that user only. When
+the file is damaged, delete it: apctl makes a new key when it starts, and each AP gets
+the new key with its next config, over its informs, with no SSH needed.
+
 ## Related
 
 - Why apctl stops rather than carry on: [About restarts and health checks](../explanation/restarts.md).
