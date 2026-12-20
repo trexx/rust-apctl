@@ -1,19 +1,5 @@
 // A client's link detail, read from its AP over SSH while its panel is open.
-import type { Page } from "@playwright/test";
-import { connectedClient, expect, test } from "./demo";
-
-/** apctl as in active mode (the suite's runs in shadow mode), and the site's SSH settings `mgmt` changed. */
-async function asActive(page: Page, mgmt: object = {}) {
-  await page.route("**/api/status", async (route) => {
-    const res = await route.fetch();
-    await route.fulfill({ response: res, json: { ...(await res.json()), mode: "active" } });
-  });
-  await page.route("**/api/settings/site", async (route) => {
-    const res = await route.fetch();
-    const site = await res.json();
-    await route.fulfill({ response: res, json: { ...site, mgmt: { ...site.mgmt, x_ssh_enabled: true, x_ssh_auth_password_enabled: true, ...mgmt } } });
-  });
-}
+import { asActive, connectedClient, expect, test } from "./demo";
 
 const link = (n: number) => ({
   vap: "wifi0ap0",
