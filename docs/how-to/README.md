@@ -26,6 +26,7 @@ anything.
 ## Looking into a problem
 
 - [How to capture an AP's traffic](packet-capture.md)
+- [How to read a client's link detail](link-detail.md)
 
 ## Keeping it running
 

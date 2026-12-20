@@ -99,6 +99,50 @@ impl OwnKey {
     }
 }
 
+/// Where and how apctl logs in to an AP it knows (for a terminal, or a command of its
+/// own). No Debug: it holds passwords.
+pub(crate) struct Target {
+    pub ip: String,
+    pub port: u16,
+    /// The host key's fingerprint: always known. No password goes to, and no command runs
+    /// on, a host taken on trust.
+    pub expected: String,
+    pub logins: Vec<Login>,
+}
+
+/// Whether apctl can log in to the AP for `what` (as "a terminal needs"), and how: in
+/// active mode, to an AP online, with a known host key, on a site that lets it in.
+pub(crate) fn target(s: &AppState, mac: &Mac, what: &str) -> Result<Target, String> {
+    crate::api::require_active(s, what).map_err(|e| e.1)?;
+    let live = s.live.read().unwrap();
+    let d = live.devices.get(mac).ok_or("unknown AP (or it hasn't reported since apctl started)")?;
+    if !d.online {
+        return Err("the AP is offline".into());
+    }
+    let ip = d.snapshot.ap.ip.clone().ok_or("the AP hasn't reported its address")?;
+    let state = live.state.as_deref();
+    let own = s.ssh_key.as_deref();
+    if let Some(why) = ssh_refused(state.map_or(&Value::Null, |st| crate::settings::setting(st, "mgmt")), own) {
+        return Err(why.into());
+    }
+    let expected = expected_host_key(&live, state.unwrap_or(&Value::Null), mac)
+        .ok_or("apctl doesn't know the AP's SSH host key yet: it learns it from the AP's reports")?;
+    Ok(Target { ip, port: 22, expected, logins: logins(state, None, own) })
+}
+
+/// Why the site's `mgmt` settings keep apctl's SSH off its APs, read as the APs'
+/// config is rendered: SSH off (sshd then listens on the AP itself only), or password
+/// logins off without apctl's own key listed (see [`own_key_on`]).
+pub(crate) fn ssh_refused(mgmt: &Value, own: Option<&OwnKey>) -> Option<&'static str> {
+    if !apcfg::flag(mgmt, "x_ssh_enabled", true) {
+        return Some("SSH to the APs is off in the site's settings (SSH access to the APs)");
+    }
+    if !apcfg::flag(mgmt, "x_ssh_auth_password_enabled", true) && !own_key_on(mgmt, own) {
+        return Some("password logins to the APs are off, and apctl's own key isn't on, in the site's settings (SSH access to the APs)");
+    }
+    None
+}
+
 /// Whether apctl logs in to the site's APs with its own key: the site has it on
 /// (`mgmt.apctl_ssh_key`) and apctl has a key.
 pub(crate) fn own_key_on(mgmt: &Value, own: Option<&OwnKey>) -> bool {
@@ -217,6 +261,12 @@ fn command_config() -> russh::client::Config {
     russh::client::Config { inactivity_timeout: Some(Duration::from_secs(20)), ..Default::default() }
 }
 
+/// For apctl's own commands ([`crate::sshrun`]): kept open between them (the runner closes
+/// it when idle); keepalives notice an AP that went away.
+pub(crate) fn runner_config() -> russh::client::Config {
+    shell_config()
+}
+
 /// For a shell: kept open while nothing is typed; keepalives notice an AP that went away.
 pub(crate) fn shell_config() -> russh::client::Config {
     russh::client::Config { keepalive_interval: Some(Duration::from_secs(30)), keepalive_max: 3, ..Default::default() }
@@ -307,12 +357,13 @@ impl Session {
     /// Runs a command and returns what it printed; an error if the AP refused
     /// it (a forced command, a restricted login), or it exited non-zero, was
     /// killed by a signal or didn't finish in time.
-    async fn run(&self, cmd: &str) -> Result<String, Failure> {
+    pub(crate) async fn run(&self, cmd: &str) -> Result<String, Failure> {
         // What it printed on stdout and on stderr, together at most MAX_OUTPUT.
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let mut exit = None;
         let run = async {
-            let mut ch = self.handle.channel_open_session().await.map_err(|e| Failure::Command(e.to_string()))?;
+            // Refused here, the session is gone (the AP ended it, or went away).
+            let mut ch = self.handle.channel_open_session().await.map_err(|e| Failure::Unreachable(e.to_string()))?;
             ch.exec(true, cmd).await.map_err(|e| Failure::Command(e.to_string()))?;
             // The exit status comes after the end of the output, so read until the channel closes.
             while let Some(msg) = ch.wait().await {
@@ -360,6 +411,11 @@ impl Session {
             Ok(ch)
         };
         tokio::time::timeout(SHELL_TIMEOUT, start).await.unwrap_or_else(|_| Err(Failure::Shell("timed out".into())))
+    }
+
+    /// Whether the session has ended (the AP closed it, or it went away).
+    pub(crate) fn is_closed(&self) -> bool {
+        self.handle.is_closed()
     }
 
     /// Ends the session, telling the AP (unless it takes too long to listen).
@@ -658,7 +714,7 @@ pub fn sha512_crypt(password: &str, rounds: u32) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[test]
     fn ssh_password_hashes_are_standard_sha512_crypt() {
         use sha_crypt::{PasswordVerifier, ShaCrypt};
@@ -785,7 +841,19 @@ mod tests {
             Ok(())
         }
 
-        async fn exec_request(&mut self, ch: russh::ChannelId, _: &[u8], session: &mut russh::server::Session) -> Result<(), Self::Error> {
+        async fn exec_request(&mut self, ch: russh::ChannelId, cmd: &[u8], session: &mut russh::server::Session) -> Result<(), Self::Error> {
+            // "runs" and "drops" run it (saying what they ran); "drops" then ends the session,
+            // as an AP restarting its SSH server does.
+            if matches!(self.user.as_str(), "runs" | "drops") {
+                session.channel_success(ch)?;
+                session.data(ch, format!("ran {}", String::from_utf8_lossy(cmd)).into_bytes())?;
+                session.exit_status_request(ch, 0)?;
+                session.close(ch)?;
+                if self.user == "drops" {
+                    session.disconnect(russh::Disconnect::ByApplication, "restarting", "en")?;
+                }
+                return Ok(());
+            }
             session.channel_failure(ch)?;
             if self.user == "closes" { session.close(ch) } else { Ok(()) }
         }
@@ -796,7 +864,7 @@ mod tests {
         serve_refusing(vec![ed25519_key()]).await
     }
 
-    fn ed25519_key() -> russh::keys::PrivateKey {
+    pub(crate) fn ed25519_key() -> russh::keys::PrivateKey {
         russh::keys::PrivateKey::from(russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[7; 32]))
     }
 
@@ -829,12 +897,20 @@ mod tests {
 
     /// A [`Refusing`] server with `keys` as its host keys, taking only `key_only` when given, on localhost.
     async fn serve(keys: Vec<russh::keys::PrivateKey>, key_only: Option<russh::keys::PublicKey>) -> u16 {
+        serve_counting(keys, key_only).await.0
+    }
+
+    /// [`serve`], and how many connections it took.
+    pub(crate) async fn serve_counting(keys: Vec<russh::keys::PrivateKey>, key_only: Option<russh::keys::PublicKey>) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
         let config = Arc::new(russh::server::Config { keys, ..Default::default() });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        let taken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = taken.clone();
         tokio::spawn(async move {
             loop {
                 let (tcp, _) = listener.accept().await.unwrap();
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let (config, key_only) = (config.clone(), key_only.clone());
                 tokio::spawn(async move {
                     if let Ok(session) = russh::server::run_stream(config, tcp, Refusing { user: String::new(), key_only }).await {
@@ -843,7 +919,7 @@ mod tests {
                 });
             }
         });
-        port
+        (port, taken)
     }
 
     #[tokio::test]
@@ -883,6 +959,21 @@ mod tests {
         let off = json!({ "devices": [{ "site_id": "s1" }], "setting": [{ "key": "mgmt", "site_id": "s1", "x_ssh_username": "admin", "x_ssh_password": "pw" }] });
         let refused = connect(command_config, "127.0.0.1", port, &logins(Some(&off), None, Some(&own)), None).await;
         assert_eq!(refused.err(), Some(Failure::Login));
+    }
+
+    #[test]
+    fn the_site_may_keep_terminals_off_its_aps() {
+        assert_eq!(ssh_refused(&Value::Null, None), None, "both on unless set");
+        assert_eq!(ssh_refused(&json!({ "x_ssh_enabled": true, "x_ssh_auth_password_enabled": "true" }), None), None);
+        assert!(ssh_refused(&json!({ "x_ssh_enabled": "false" }), None).unwrap().starts_with("SSH to the APs is off"));
+        assert!(ssh_refused(&json!({ "x_ssh_auth_password_enabled": false }), None).unwrap().starts_with("password logins"));
+        // With password logins off, apctl's own key, listed and made, still logs in.
+        let dir = crate::model::tests::TestDir::new("terminal-own-key");
+        let own = OwnKey::load_or_create(&dir).unwrap();
+        let keyed = json!({ "x_ssh_auth_password_enabled": false, "apctl_ssh_key": true });
+        assert_eq!(ssh_refused(&keyed, Some(&own)), None);
+        assert!(ssh_refused(&keyed, None).is_some(), "listed, but apctl has no key");
+        assert!(ssh_refused(&json!({ "x_ssh_enabled": false, "apctl_ssh_key": true }), Some(&own)).is_some(), "SSH off");
     }
 
     #[test]

@@ -1489,6 +1489,65 @@ export const useClientNames = (): Names =>
 export const useClient = (mac: Mac) =>
   useQuery({ queryKey: keys.client(mac), queryFn: getting<ClientDetail>(`/api/clients/${mac}`) });
 
+/** A rate a client's frames used, with how many (a running total). */
+export interface LinkRate {
+  /** "HE MCS 9", "CCK 1 Mbps Long", "OFDM 6 Mbps". */
+  rate: string;
+  /** "256-QAM 5/6", for an MCS. */
+  modulation: string | null;
+  count: number;
+}
+
+/** A client's link as its AP's driver counts it (`apstats`): totals since it joined, and current values. */
+export interface Link {
+  /** The AP's interface it is on. */
+  vap: string;
+  tx_packets: number | null;
+  tx_bytes: number | null;
+  rx_packets: number | null;
+  rx_bytes: number | null;
+  tx_mpdu_tried: number | null;
+  tx_mpdu_ok: number | null;
+  /** Every resend of an MPDU to the client. */
+  tx_mpdu_retries: number | null;
+  /** Frames the AP gave up on. */
+  tx_failed: number | null;
+  rx_mpdu: number | null;
+  /** MPDUs the client sent again. */
+  rx_retries: number | null;
+  /** The rates used to the client (down) and by it (up): those used at all. */
+  tx_rates: LinkRate[];
+  rx_rates: LinkRate[];
+  avg_tx_kbps: number | null;
+  avg_rx_kbps: number | null;
+  last_tx_kbps: number | null;
+  last_rx_kbps: number | null;
+  /** The last period's packet error rate, percent. */
+  per: number | null;
+  /** The client's signal on each of the AP's antennas. */
+  chains: { chain: number; rssi: number; snr: number }[];
+  /** MHz. */
+  width: number | null;
+}
+
+export interface LinkDetail {
+  ap_mac: Mac;
+  /** When it was read, seconds since the epoch. */
+  at: number;
+  link: Link;
+}
+
+/** A client's link detail, read from its AP over SSH every 2 s while `enabled` (every 10 s while it can't be). */
+export const useLinkDetail = (mac: Mac, enabled: boolean) =>
+  useQuery({
+    queryKey: ["link-detail", mac],
+    queryFn: getting<LinkDetail>(`/api/clients/${mac}/link`),
+    enabled,
+    retry: false,
+    refetchInterval: (q) => (q.state.status === "error" ? 10_000 : 2_000),
+    refetchIntervalInBackground: false,
+  });
+
 /** A client's block, lock and own speed limit, from the settings. */
 export type ClientControls = Pick<ClientDetail, "blocked" | "locked_to" | "usergroup_id">;
 

@@ -2550,6 +2550,8 @@ mod tests {
                 exit: Default::default(),
                 uploads: None,
                 ssh_key: None,
+                ssh_runner: Default::default(),
+                link_reads: Default::default(),
             });
             (s, base, t)
         }

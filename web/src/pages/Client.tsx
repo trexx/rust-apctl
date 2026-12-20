@@ -47,6 +47,7 @@ import {
 import { mcastLabel, serviceNames } from "../components/insights/Multicast";
 import { ConnectionLog } from "../components/Connections";
 import { ClientActions } from "../components/Actions";
+import { LinkDetail } from "../components/LinkDetail";
 import type { GroupMember, Multicast } from "../api";
 
 /**
@@ -369,6 +370,13 @@ function ClientPage({ mac }: { mac: string }) {
           </div>
         )}
       </QueryState>
+
+      {c?.connected && (
+        <LinkDetail
+          mac={mac}
+          apName={names[c.sample.ap_mac] ?? c.sample.ap_mac}
+        />
+      )}
 
       {c?.sample.multicast && (
         <ClientMulticast m={c.sample.multicast} peers={c.peers} />

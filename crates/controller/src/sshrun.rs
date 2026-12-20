@@ -1,0 +1,208 @@
+//! Commands apctl runs on the APs for features of its own (a client's link detail), over
+//! SSH: one session per AP, opened when a command needs it and closed after [`IDLE`]
+//! without one, running one command at a time.
+//!
+//! The way in is the terminal's ([`ssh::target`]): active mode, the site's SSH on, a
+//! login apctl has (its own key first) and the AP's host key known from its reports.
+//! Each command checks that again, so a session is never used once the site turns SSH
+//! off. A session the AP ended (a config that changes its SSH restarts the server) is
+//! opened again for the next command.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use inform::Mac;
+use tokio::time::Instant;
+
+use crate::api::AppState;
+use crate::ssh::{self, Failure, Session};
+
+/// How long a session is kept open after its last command.
+pub const IDLE: Duration = Duration::from_secs(120);
+/// How long an AP that refused apctl's logins, or showed another host key, is not tried
+/// again: a page asking every few seconds would log a failed login (and an event) each time.
+const HOLD_OFF: Duration = Duration::from_secs(60);
+
+/// The sessions open, per AP.
+#[derive(Default)]
+pub struct Runner {
+    aps: Mutex<HashMap<Mac, Arc<tokio::sync::Mutex<Slot>>>>,
+}
+
+#[derive(Default)]
+struct Slot {
+    open: Option<Open>,
+    /// Whether a task closes it once idle ([`close_when_idle`]).
+    watched: bool,
+    /// The last refusal (host key or logins): when, to which address and host key, and why.
+    refused: Option<(Instant, String, String, String)>,
+}
+
+/// A session, where it goes and when it last ran a command.
+struct Open {
+    session: Session,
+    ip: String,
+    expected: String,
+    used: Instant,
+}
+
+impl Runner {
+    /// Runs `cmd` on the AP and returns what it printed. `what` names the feature in a
+    /// refusal ("link detail needs"). The error is for the page: why it could not run.
+    pub async fn run(&self, s: &AppState, mac: Mac, what: &str, cmd: &str) -> Result<String, String> {
+        self.run_on(s, mac, || ssh::target(s, &mac, what), cmd).await
+    }
+
+    /// [`run`](Self::run) on the target `target` gives, read with the AP's slot held.
+    async fn run_on(&self, s: &AppState, mac: Mac, target: impl FnOnce() -> Result<ssh::Target, String>, cmd: &str) -> Result<String, String> {
+        let held = self.aps.lock().unwrap().entry(mac).or_default().clone();
+        let mut slot = held.lock().await;
+        // Checked with the slot held: a refusal closes what is open.
+        let target = match target() {
+            Ok(t) => t,
+            Err(why) => {
+                if let Some(open) = slot.open.take() {
+                    open.session.close().await;
+                }
+                return Err(why);
+            }
+        };
+        // Kept only while it goes to the same AP, as the same host, and is open.
+        if let Some(open) = slot.open.take_if(|o| o.ip != target.ip || o.expected != target.expected || o.session.is_closed()) {
+            open.session.close().await;
+        }
+        if let Some(open) = &mut slot.open {
+            open.used = Instant::now();
+            match open.session.run(cmd).await {
+                Ok(out) => return Ok(out),
+                // Ended under it: once more on a new one.
+                Err(Failure::Unreachable(_)) => {
+                    if let Some(open) = slot.open.take() {
+                        open.session.close().await;
+                    }
+                }
+                Err(f) => return Err(f.to_string()),
+            }
+        }
+        if let Some((at, ip, expected, why)) = &slot.refused
+            && at.elapsed() < HOLD_OFF
+            && *ip == target.ip
+            && *expected == target.expected
+        {
+            return Err(why.clone());
+        }
+        let session = match ssh::connect(ssh::runner_config, &target.ip, target.port, &target.logins, Some(target.expected.clone())).await {
+            Ok(session) => session,
+            Err(f) => {
+                let f = if f == Failure::HostKey { ssh::host_key_mismatch(s, mac, &target.ip).await } else { f };
+                if matches!(f, Failure::HostKey | Failure::Login) {
+                    slot.refused = Some((Instant::now(), target.ip, target.expected, f.to_string()));
+                }
+                return Err(f.to_string());
+            }
+        };
+        slot.refused = None;
+        let out = session.run(cmd).await.map_err(|f| f.to_string());
+        slot.open = Some(Open { session, ip: target.ip, expected: target.expected, used: Instant::now() });
+        if !slot.watched {
+            slot.watched = true;
+            tokio::spawn(close_when_idle(held.clone()));
+        }
+        out
+    }
+
+    /// Whether a session to the AP is open.
+    #[cfg(test)]
+    async fn is_open(&self, mac: &Mac) -> bool {
+        let Some(slot) = self.aps.lock().unwrap().get(mac).cloned() else { return false };
+        slot.lock().await.open.is_some()
+    }
+}
+
+/// Closes the slot's session once it has run nothing for [`IDLE`], or ends when it is gone.
+async fn close_when_idle(slot: Arc<tokio::sync::Mutex<Slot>>) {
+    loop {
+        let due = {
+            let mut held = slot.lock().await;
+            match &held.open {
+                Some(open) => open.used + IDLE,
+                None => {
+                    held.watched = false;
+                    return;
+                }
+            }
+        };
+        tokio::time::sleep_until(due).await;
+        let mut held = slot.lock().await;
+        if held.open.as_ref().is_some_and(|o| o.used + IDLE <= Instant::now()) {
+            held.watched = false;
+            if let Some(open) = held.open.take() {
+                open.session.close().await;
+            }
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ssh::tests::{ed25519_key, serve_counting};
+    use std::sync::atomic::Ordering;
+
+    fn target(port: u16, user: &str) -> Result<ssh::Target, String> {
+        let expected = ed25519_key().public_key().fingerprint(russh::keys::HashAlg::Sha256).to_string();
+        Ok(ssh::Target { ip: "127.0.0.1".into(), port, expected, logins: vec![ssh::Login::Password(user.into(), "pw".into())] })
+    }
+
+    #[tokio::test]
+    async fn commands_share_one_session_per_ap_until_it_idles_or_ssh_is_refused() {
+        let (s, _rx, _dir) = crate::api::tests::state();
+        let (port, connections) = serve_counting(vec![ed25519_key()], None).await;
+        let (runner, mac): (Runner, Mac) = (Runner::default(), "02:00:00:00:00:01".parse().unwrap());
+        for _ in 0..3 {
+            assert_eq!(runner.run_on(&s, mac, || target(port, "runs"), "apstats -s -m x").await.unwrap(), "ran apstats -s -m x");
+        }
+        assert_eq!(connections.load(Ordering::Relaxed), 1, "one session");
+        // The site turning SSH off: refused, and the session closed.
+        assert_eq!(runner.run_on(&s, mac, || Err("SSH to the APs is off".into()), "x").await.unwrap_err(), "SSH to the APs is off");
+        assert!(!runner.is_open(&mac).await);
+        runner.run_on(&s, mac, || target(port, "runs"), "x").await.unwrap();
+        assert_eq!(connections.load(Ordering::Relaxed), 2, "a new one");
+        // Idle for long enough: closed.
+        tokio::time::pause();
+        tokio::time::advance(IDLE + Duration::from_secs(1)).await;
+        tokio::time::resume();
+        for _ in 0..50 {
+            if !runner.is_open(&mac).await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!runner.is_open(&mac).await, "closed when idle");
+    }
+
+    #[tokio::test]
+    async fn a_session_the_ap_ended_is_opened_again() {
+        let (s, _rx, _dir) = crate::api::tests::state();
+        let (port, connections) = serve_counting(vec![ed25519_key()], None).await;
+        let (runner, mac): (Runner, Mac) = (Runner::default(), "02:00:00:00:00:01".parse().unwrap());
+        // Each command is followed by the AP ending the session: the next runs on a new one.
+        for n in 1..=3 {
+            assert_eq!(runner.run_on(&s, mac, || target(port, "drops"), "x").await.unwrap(), "ran x");
+            assert_eq!(connections.load(Ordering::Relaxed), n);
+        }
+        // A login the AP refuses: not tried again for a while.
+        let (strict, tries) = serve_counting(vec![ed25519_key()], Some(ed25519_key().public_key().clone())).await;
+        let other: Mac = "02:00:00:00:00:02".parse().unwrap();
+        for _ in 0..3 {
+            let refused = runner.run_on(&s, other, || target(strict, "runs"), "x").await.unwrap_err();
+            assert!(refused.contains("refused the logins"), "{refused}");
+        }
+        assert_eq!(tries.load(Ordering::Relaxed), 1, "held off");
+        // A command the AP refuses is the command's error, run once.
+        let refused = runner.run_on(&s, mac, || target(port, "refuses"), "x").await.unwrap_err();
+        assert!(refused.contains("refused"), "{refused}");
+    }
+}

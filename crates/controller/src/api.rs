@@ -87,6 +87,10 @@ pub struct AppStateInner {
     pub uploads: Option<Arc<crate::capture_tls::Uploads>>,
     /// apctl's own SSH key (active mode, which does not start without it).
     pub ssh_key: Option<Arc<crate::ssh::OwnKey>>,
+    /// The SSH sessions apctl's own commands on the APs run on.
+    pub ssh_runner: crate::sshrun::Runner,
+    /// Clients' last link-detail reads, shared by the pages asking for them.
+    pub link_reads: crate::linkdetail::Reads,
 }
 
 /// A request to end the process through its one exit (the engine's queue handled,
@@ -131,6 +135,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/clients/names", get(client_names))
         .route("/api/clients/{mac}", get(client))
         .route("/api/clients/{mac}/controls", get(client_controls))
+        .route("/api/clients/{mac}/link", get(crate::linkdetail::get))
         .route("/api/clients/{mac}/alias", axum::routing::put(set_alias))
         .route("/api/devices/pending", get(crate::adopt::pending))
         .route("/api/devices/adopt-ssh", axum::routing::post(crate::ssh::adopt))
@@ -1436,6 +1441,8 @@ pub(crate) mod tests {
             exit: Default::default(),
             uploads: None,
             ssh_key: None,
+            ssh_runner: Default::default(),
+            link_reads: Default::default(),
         });
         (state, engine_rx, dir)
     }

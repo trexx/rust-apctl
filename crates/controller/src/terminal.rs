@@ -22,7 +22,7 @@ use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use inform::Mac;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::api::{ApiError, AppState, MacPath, Query, UNANSWERED, ping, send};
 use crate::auth::SessionId;
@@ -100,46 +100,6 @@ fn limited(upgrade: WebSocketUpgrade) -> WebSocketUpgrade {
     upgrade.read_buffer_size(READ_BUFFER).max_frame_size(MAX_FRAME).max_message_size(MAX_FRAME)
 }
 
-/// Where and how to log in to an AP for its terminal. No Debug: it holds passwords.
-struct Target {
-    ip: String,
-    port: u16,
-    /// The host key's fingerprint: always known (see the module's doc).
-    expected: String,
-    logins: Vec<ssh::Login>,
-}
-
-/// Whether a terminal can be opened on the AP, and how.
-fn target(s: &AppState, mac: &Mac) -> Result<Target, String> {
-    crate::api::require_active(s, "a terminal needs").map_err(|e| e.1)?;
-    let live = s.live.read().unwrap();
-    let d = live.devices.get(mac).ok_or("unknown AP (or it hasn't reported since apctl started)")?;
-    if !d.online {
-        return Err("the AP is offline".into());
-    }
-    let ip = d.snapshot.ap.ip.clone().ok_or("the AP hasn't reported its address")?;
-    let state = live.state.as_deref();
-    let own = s.ssh_key.as_deref();
-    if let Some(why) = ssh_refused(state.map_or(&Value::Null, |st| crate::settings::setting(st, "mgmt")), own) {
-        return Err(why.into());
-    }
-    let expected = crate::ssh::expected_host_key(&live, state.unwrap_or(&Value::Null), mac)
-        .ok_or("apctl doesn't know the AP's SSH host key yet: it learns it from the AP's reports")?;
-    Ok(Target { ip, port: 22, expected, logins: crate::ssh::logins(state, None, own) })
-}
-
-/// Why the site's `mgmt` settings keep apctl's SSH off its APs, read as the APs'
-/// config is rendered: SSH off (sshd then listens on the AP itself only), or password
-/// logins off without apctl's own key listed (see [`ssh::own_key_on`]).
-pub(crate) fn ssh_refused(mgmt: &Value, own: Option<&ssh::OwnKey>) -> Option<&'static str> {
-    if !apcfg::flag(mgmt, "x_ssh_enabled", true) {
-        return Some("SSH to the APs is off in the site's settings (SSH access to the APs)");
-    }
-    if !apcfg::flag(mgmt, "x_ssh_auth_password_enabled", true) && !ssh::own_key_on(mgmt, own) {
-        return Some("password logins to the APs are off, and apctl's own key isn't on, in the site's settings (SSH access to the APs)");
-    }
-    None
-}
 
 /// What ended a terminal.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -157,7 +117,7 @@ enum End {
 
 /// Runs a terminal, then tells the page why it ended.
 async fn terminal(mut socket: WebSocket, s: AppState, mac: Mac, size: Size, session: SessionId) {
-    let end = match (OPEN.try_acquire(), target(&s, &mac)) {
+    let end = match (OPEN.try_acquire(), ssh::target(&s, &mac, "a terminal needs")) {
         (Err(_), _) => Err("too many terminals are open: close one first".into()),
         (Ok(_open), Ok(t)) => bridge(&mut socket, &s, mac, t, &size, &session, &PACE).await,
         (Ok(_), Err(e)) => Err(e),
@@ -209,7 +169,7 @@ async fn to_ap(input: russh::ChannelWriteHalf<russh::client::Msg>, mut queue: to
 /// ends it. Nothing in the loop waits on the AP taking input in, nor on the
 /// page for longer than [`SEND_TIMEOUT`](crate::api::SEND_TIMEOUT), so it always sees a logout, the idle
 /// limit and the page's end.
-async fn bridge(socket: &mut WebSocket, s: &AppState, mac: Mac, t: Target, size: &Size, session: &SessionId, pace: &Pace) -> Result<End, String> {
+async fn bridge(socket: &mut WebSocket, s: &AppState, mac: Mac, t: ssh::Target, size: &Size, session: &SessionId, pace: &Pace) -> Result<End, String> {
     let ended = crate::api::session_ends(&s.auth, Some(&session.hash));
     tokio::pin!(ended);
     let (cols, rows) = size.clamped();
@@ -323,20 +283,6 @@ mod tests {
         assert!(serde_json::from_str::<Size>(r#"{"cols":-1}"#).is_err());
     }
 
-    #[test]
-    fn the_site_may_keep_terminals_off_its_aps() {
-        assert_eq!(ssh_refused(&Value::Null, None), None, "both on unless set");
-        assert_eq!(ssh_refused(&json!({ "x_ssh_enabled": true, "x_ssh_auth_password_enabled": "true" }), None), None);
-        assert!(ssh_refused(&json!({ "x_ssh_enabled": "false" }), None).unwrap().starts_with("SSH to the APs is off"));
-        assert!(ssh_refused(&json!({ "x_ssh_auth_password_enabled": false }), None).unwrap().starts_with("password logins"));
-        // With password logins off, apctl's own key, listed and made, still logs in.
-        let dir = crate::model::tests::TestDir::new("terminal-own-key");
-        let own = ssh::OwnKey::load_or_create(&dir).unwrap();
-        let keyed = json!({ "x_ssh_auth_password_enabled": false, "apctl_ssh_key": true });
-        assert_eq!(ssh_refused(&keyed, Some(&own)), None);
-        assert!(ssh_refused(&keyed, None).is_some(), "listed, but apctl has no key");
-        assert!(ssh_refused(&json!({ "x_ssh_enabled": false, "apctl_ssh_key": true }), Some(&own)).is_some(), "SSH off");
-    }
 
     /// An AP's SSH server, as far as a terminal needs one: the password `ubnt`
     /// logs in, the shell echoes what is typed in capitals and exits at `exit`,
@@ -496,7 +442,7 @@ mod tests {
                 let expected = if user == "changed" { "SHA256:other".into() } else { fingerprint };
                 // A wrong password first, as when the site's login is not the AP's.
                 let logins = vec![ssh::Login::Password(user.clone(), "wrong".to_string()), ssh::Login::Password(user, "ubnt".to_string())];
-                let t = Target { ip: "127.0.0.1".into(), port, expected, logins };
+                let t = ssh::Target { ip: "127.0.0.1".into(), port, expected, logins };
                 let session = s.auth.session_of(&q.token).unwrap();
                 let pace = Pace { idle: q.idle_ms.map_or(PACE.idle, Duration::from_millis), ping: q.ping_ms.map_or(PACE.ping, Duration::from_millis) };
                 limited(upgrade).on_upgrade(move |mut socket| async move {
