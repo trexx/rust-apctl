@@ -43,6 +43,14 @@ the import, answers them and pushes them its configs.
 On the Overview, each AP shows as connected within a minute or so, and its clients
 appear on the Clients page.
 
+## Going back to the Network Application
+
+The Network Application does not list apctl's own SSH key on the APs. If password logins
+are off and apctl's key is the only key in **Site settings → SSH access to the APs**,
+first turn password logins back on, or add a key of your own, and wait for each AP's next
+inform. Otherwise the Network Application's next config leaves the APs with password
+logins off and no keys, and no one can log in to them over SSH.
+
 ## Related
 
 - What an import brings over and what it replaces:

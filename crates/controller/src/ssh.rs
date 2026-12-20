@@ -65,7 +65,7 @@ impl OwnKey {
     pub fn load_or_create(data_dir: &Path) -> anyhow::Result<OwnKey> {
         use russh::keys::ssh_key::LineEnding;
         let path = data_dir.join(KEY_FILE);
-        let key = match std::fs::read_to_string(&path) {
+        let key = match crate::capture_tls::read_private(&path) {
             Ok(text) => russh::keys::PrivateKey::from_openssh(text.as_bytes()).with_context(|| format!("reading {}", path.display()))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let seed = crate::random_bytes::<32>();
@@ -904,6 +904,10 @@ mod tests {
         // Read back the next time, not made again.
         let again = OwnKey::load_or_create(&dir).unwrap();
         assert_eq!((again.public(), again.fingerprint()), (made.public(), made.fingerprint()));
+        // Copied in readable by others: made apctl's only again.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(OwnKey::load_or_create(&dir).unwrap().public(), made.public());
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         // A file that isn't a key stops apctl's own SSH rather than being replaced.
         std::fs::write(&path, "not a key").unwrap();
         assert!(OwnKey::load_or_create(&dir).is_err());

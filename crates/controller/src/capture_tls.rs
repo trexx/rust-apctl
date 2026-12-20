@@ -53,7 +53,7 @@ pub fn tls(data_dir: &Path) -> Result<(tokio_rustls::TlsAcceptor, String)> {
     use rcgen::PublicKeyData as _;
     use sha2::Digest as _;
     let path = data_dir.join(KEY_FILE);
-    let key = match std::fs::read_to_string(&path) {
+    let key = match read_private(&path) {
         Ok(pem) => rcgen::KeyPair::from_pem(&pem).with_context(|| format!("reading {}", path.display()))?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
@@ -73,6 +73,24 @@ pub fn tls(data_dir: &Path) -> Result<(tokio_rustls::TlsAcceptor, String)> {
     // The upload server speaks HTTP/1.1 only.
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok((tokio_rustls::TlsAcceptor::from(Arc::new(config)), pin))
+}
+
+/// Reads a file only its owner should read (a key): one others may read too (copied or
+/// restored under a loose umask) is made the owner's only again, with a warning.
+pub(crate) fn read_private(path: &Path) -> std::io::Result<String> {
+    use std::io::Read as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut f = std::fs::File::open(path)?;
+    let mode = f.metadata()?.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        match f.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+            Ok(()) => tracing::warn!("{} could be read by others (mode {mode:o}): made readable by apctl's user only", path.display()),
+            Err(e) => tracing::warn!("{} can be read by others (mode {mode:o}), and could not be changed: {e}", path.display()),
+        }
+    }
+    let mut text = String::new();
+    f.read_to_string(&mut text)?;
+    Ok(text)
 }
 
 /// Writes a file only its owner may read, whole or not at all: to `<path>.new` (one left
@@ -368,6 +386,11 @@ mod tests {
         let mode = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(dir.join(KEY_FILE)).unwrap().permissions());
         assert_eq!(mode & 0o777, 0o600);
         assert!(!dir.join(format!("{KEY_FILE}.new")).exists(), "written whole, then renamed");
+        // One others may read is made apctl's only again.
+        std::fs::set_permissions(dir.join(KEY_FILE), std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+        assert_eq!(tls(&dir).unwrap().1, pin);
+        let mode = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(dir.join(KEY_FILE)).unwrap().permissions());
+        assert_eq!(mode & 0o777, 0o600);
 
         // An AP capturing.
         let mac: inform::Mac = "02:00:00:00:00:01".parse().unwrap();
