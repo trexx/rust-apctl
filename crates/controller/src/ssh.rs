@@ -179,6 +179,8 @@ pub(crate) enum Failure {
     Login,
     HostKey,
     Command(String),
+    /// A command that didn't finish in its time: the AP, or the way to it, may be gone.
+    TimedOut,
     Shell(String),
 }
 
@@ -189,6 +191,7 @@ impl std::fmt::Display for Failure {
             Failure::Login => write!(f, "the AP refused the logins apctl tried"),
             Failure::HostKey => write!(f, "the AP's SSH host key isn't the one apctl knows for it"),
             Failure::Command(e) => write!(f, "the command failed on the AP: {e}"),
+            Failure::TimedOut => write!(f, "the AP didn't finish the command in time"),
             Failure::Shell(e) => write!(f, "could not start a shell on the AP: {e}"),
         }
     }
@@ -358,6 +361,11 @@ impl Session {
     /// it (a forced command, a restricted login), or it exited non-zero, was
     /// killed by a signal or didn't finish in time.
     pub(crate) async fn run(&self, cmd: &str) -> Result<String, Failure> {
+        self.run_within(cmd, STEP_TIMEOUT).await
+    }
+
+    /// [`run`](Self::run), given `limit` to finish in.
+    pub(crate) async fn run_within(&self, cmd: &str, limit: Duration) -> Result<String, Failure> {
         // What it printed on stdout and on stderr, together at most MAX_OUTPUT.
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let mut exit = None;
@@ -394,7 +402,7 @@ impl Session {
             }
             Ok(())
         };
-        tokio::time::timeout(STEP_TIMEOUT, run).await.map_err(|_| Failure::Command("timed out".into()))??;
+        tokio::time::timeout(limit, run).await.map_err(|_| Failure::TimedOut)??;
         outcome(&out, &err, exit)
     }
 
@@ -843,7 +851,10 @@ pub(crate) mod tests {
 
         async fn exec_request(&mut self, ch: russh::ChannelId, cmd: &[u8], session: &mut russh::server::Session) -> Result<(), Self::Error> {
             // "runs" and "drops" run it (saying what they ran); "drops" then ends the session,
-            // as an AP restarting its SSH server does.
+            // as an AP restarting its SSH server does. "hangs", or a command "hang", starts and never ends.
+            if self.user == "hangs" || cmd == b"hang" {
+                return session.channel_success(ch);
+            }
             if matches!(self.user.as_str(), "runs" | "drops") {
                 session.channel_success(ch)?;
                 session.data(ch, format!("ran {}", String::from_utf8_lossy(cmd)).into_bytes())?;

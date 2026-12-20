@@ -24,10 +24,21 @@ pub const IDLE: Duration = Duration::from_secs(120);
 /// again: a page asking every few seconds would log a failed login (and an event) each time.
 const HOLD_OFF: Duration = Duration::from_secs(60);
 
+/// How long a command may take: those apctl runs take well under a second, so one that
+/// takes longer most likely went to an AP that is gone.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// The sessions open, per AP.
-#[derive(Default)]
 pub struct Runner {
     aps: Mutex<HashMap<Mac, Arc<tokio::sync::Mutex<Slot>>>>,
+    /// [`COMMAND_TIMEOUT`] (shorter in tests).
+    timeout: Duration,
+}
+
+impl Default for Runner {
+    fn default() -> Runner {
+        Runner { aps: Default::default(), timeout: COMMAND_TIMEOUT }
+    }
 }
 
 #[derive(Default)]
@@ -74,13 +85,20 @@ impl Runner {
         }
         if let Some(open) = &mut slot.open {
             open.used = Instant::now();
-            match open.session.run(cmd).await {
+            match open.session.run_within(cmd, self.timeout).await {
                 Ok(out) => return Ok(out),
                 // Ended under it: once more on a new one.
                 Err(Failure::Unreachable(_)) => {
                     if let Some(open) = slot.open.take() {
                         open.session.close().await;
                     }
+                }
+                // Not kept: the next command finds out on a new one whether the AP is there.
+                Err(Failure::TimedOut) => {
+                    if let Some(open) = slot.open.take() {
+                        open.session.close().await;
+                    }
+                    return Err(Failure::TimedOut.to_string());
                 }
                 Err(f) => return Err(f.to_string()),
             }
@@ -103,7 +121,12 @@ impl Runner {
             }
         };
         slot.refused = None;
-        let out = session.run(cmd).await.map_err(|f| f.to_string());
+        let out = session.run_within(cmd, self.timeout).await;
+        if out == Err(Failure::TimedOut) {
+            session.close().await;
+            return Err(Failure::TimedOut.to_string());
+        }
+        let out = out.map_err(|f| f.to_string());
         slot.open = Some(Open { session, ip: target.ip, expected: target.expected, used: Instant::now() });
         if !slot.watched {
             slot.watched = true;
@@ -201,6 +224,15 @@ mod tests {
             assert!(refused.contains("refused the logins"), "{refused}");
         }
         assert_eq!(tries.load(Ordering::Relaxed), 1, "held off");
+        // A command that doesn't finish: its session isn't kept.
+        let quick = Runner { timeout: Duration::from_millis(300), ..Runner::default() };
+        let hung = quick.run_on(&s, mac, || target(port, "hangs"), "x").await.unwrap_err();
+        assert!(hung.contains("in time"), "{hung}");
+        assert!(!quick.is_open(&mac).await);
+        quick.run_on(&s, mac, || target(port, "runs"), "x").await.unwrap();
+        assert!(quick.is_open(&mac).await);
+        assert!(quick.run_on(&s, mac, || target(port, "runs"), "hang").await.unwrap_err().contains("in time"), "on a kept session too");
+        assert!(!quick.is_open(&mac).await);
         // A command the AP refuses is the command's error, run once.
         let refused = runner.run_on(&s, mac, || target(port, "refuses"), "x").await.unwrap_err();
         assert!(refused.contains("refused"), "{refused}");

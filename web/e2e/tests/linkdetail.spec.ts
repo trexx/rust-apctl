@@ -39,10 +39,12 @@ test("a client's link detail is read only while open, and shows what changed sin
   const { mac, ap_mac } = client!.sample;
   const now = Math.floor(Date.now() / 1000);
   let reads = 0;
+  // Once reopened: readings 8 s on.
+  let reopened = false;
   await page.route(`**/api/clients/${mac}/link`, (route) => {
     reads += 1;
     // The first read, then one 2 s on (again each time after).
-    const n = Math.min(reads - 1, 1);
+    const n = reopened ? 5 : Math.min(reads - 1, 1);
     return route.fulfill({ json: { ap_mac, at: now + 2 * n, link: link(n) } });
   });
   await page.goto(`/clients/${mac}`);
@@ -67,6 +69,12 @@ test("a client's link detail is read only while open, and shows what changed sin
   const stopped = reads;
   await page.waitForTimeout(2_500);
   expect(reads, "no reads once stopped").toBe(stopped);
+
+  // Opened again: counted from then, not from the first opening (40 frames in 8 s).
+  reopened = true;
+  await page.getByRole("button", { name: "Read link detail" }).click();
+  await expect(page.getByText(/of 0 frames in 0 s/), "down and up").toHaveCount(2);
+  expect(reads).toBe(stopped + 1);
 });
 
 test("link detail that can't be read says why and where SSH is allowed", async ({ page, problems }) => {

@@ -52,8 +52,10 @@ function Reading({ mac, apName, onStop }: { mac: string; apName: string; onStop:
   const q = useLinkDetail(mac, true);
   const now = useNow();
   const [readings, setReadings] = useState<Readings | null>(null);
+  // Not one kept from an earlier opening: the counts since opened start now.
+  const [opened] = useState(() => Date.now());
   // A new reading moves `last`; one that doesn't continue the baseline starts it again.
-  const d = q.data;
+  const d = q.dataUpdatedAt >= opened ? q.data : undefined;
   if (d && d !== readings?.last) {
     setReadings(readings && continues(readings.first, d) ? { first: readings.first, last: d } : { first: d, last: d });
   }

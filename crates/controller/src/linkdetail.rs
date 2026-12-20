@@ -204,7 +204,8 @@ pub async fn get(State(s): State<AppState>, MacPath(mac): MacPath) -> Result<Jso
     let answer = match fresh {
         Some(r) => r.answer.clone(),
         None => {
-            let answer = s.ssh_runner.run(&s, ap, "link detail needs", &format!("apstats -s -m {mac}")).await.and_then(|out| {
+            // Its errors with its output: one (a client the AP doesn't list) exits 0.
+            let answer = s.ssh_runner.run(&s, ap, "link detail needs", &format!("apstats -s -m {mac} 2>&1")).await.and_then(|out| {
                 let link = parse(&out)?;
                 Ok(json!({ "ap_mac": ap, "at": crate::clock::now_ts(), "link": link }))
             });

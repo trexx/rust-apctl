@@ -135,7 +135,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/clients/names", get(client_names))
         .route("/api/clients/{mac}", get(client))
         .route("/api/clients/{mac}/controls", get(client_controls))
-        .route("/api/clients/{mac}/link", get(crate::linkdetail::get))
+        // A read over SSH with the site's login: withheld in read-only mode, as the terminal is.
+        .route("/api/clients/{mac}/link", get(crate::linkdetail::get).route_layer(secret.clone()))
         .route("/api/clients/{mac}/alias", axum::routing::put(set_alias))
         .route("/api/devices/pending", get(crate::adopt::pending))
         .route("/api/devices/adopt-ssh", axum::routing::post(crate::ssh::adopt))
@@ -1888,6 +1889,7 @@ pub(crate) mod tests {
         assert_eq!(get(&app, "/api/settings/wlans/w1/passphrase").await.status(), StatusCode::FORBIDDEN);
         assert_eq!(get(&app, "/api/backups/file/apctl-0.1.0-20260101-000000.apb").await.status(), StatusCode::FORBIDDEN);
         assert_eq!(get(&app, "/api/captures/1/file").await.status(), StatusCode::FORBIDDEN, "packet data");
+        assert_eq!(get(&app, "/api/clients/00:11:22:33:44:01/link").await.status(), StatusCode::FORBIDDEN, "an SSH login to an AP");
         // With a login they are served (here: there are no settings yet).
         let (state, _engine, cookie, _dir) = logged_in();
         let app = router(state);
