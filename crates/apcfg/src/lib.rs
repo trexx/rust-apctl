@@ -91,13 +91,16 @@ pub struct Controller {
     pub version: String,
     /// Anonymous controller id (`unifi.anonymous_controller_id` and `unifi.reporterid`).
     pub reporter_uuid: String,
+    /// The controller's own SSH public key, its type and key (`ssh-ed25519 AAAA…`): listed
+    /// after the site's keys, as `apctl`, while the site's `mgmt.apctl_ssh_key` is on.
+    pub ssh_key: Option<String>,
 }
 
 impl Default for Controller {
     /// The official controller's default ports, on the host name `unifi` (the one APs
-    /// look for on a fresh network), with no version or id.
+    /// look for on a fresh network), with no version, id or SSH key.
     fn default() -> Controller {
-        Controller { host: "unifi".into(), inform_port: 8080, https_port: 8443, stun_port: 3478, syslog_port: 5514, version: String::new(), reporter_uuid: String::new() }
+        Controller { host: "unifi".into(), inform_port: 8080, https_port: 8443, stun_port: 3478, syslog_port: 5514, version: String::new(), reporter_uuid: String::new(), ssh_key: None }
     }
 }
 

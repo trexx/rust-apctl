@@ -9,10 +9,11 @@
 //! the socket as dead). What went wrong goes over the
 //! socket rather than as an HTTP status, which a browser hides from the page.
 //!
-//! The login is the site's device one, else the factory ones, as for adoption
-//! over SSH. Unlike adoption, the AP's host key must be known already (from its
-//! informs or its record): no password goes to, and no root shell is opened
-//! on, a host taken on trust. Each terminal opened is an event naming the user.
+//! The login is apctl's own key when the site lists it, then the site's device
+//! password, else the factory ones, as for adoption over SSH. Unlike adoption, the AP's
+//! host key must be known already (from its informs or its record): no password goes
+//! to, and no root shell is opened on, a host taken on trust. Each terminal opened is
+//! an event naming the user.
 
 use std::time::Duration;
 
@@ -105,7 +106,7 @@ struct Target {
     port: u16,
     /// The host key's fingerprint: always known (see the module's doc).
     expected: String,
-    logins: Vec<(String, String)>,
+    logins: Vec<ssh::Login>,
 }
 
 /// Whether a terminal can be opened on the AP, and how.
@@ -118,23 +119,24 @@ fn target(s: &AppState, mac: &Mac) -> Result<Target, String> {
     }
     let ip = d.snapshot.ap.ip.clone().ok_or("the AP hasn't reported its address")?;
     let state = live.state.as_deref();
-    if let Some(why) = ssh_refused(state.map_or(&Value::Null, |st| crate::settings::setting(st, "mgmt"))) {
+    let own = s.ssh_key.as_deref();
+    if let Some(why) = ssh_refused(state.map_or(&Value::Null, |st| crate::settings::setting(st, "mgmt")), own) {
         return Err(why.into());
     }
     let expected = crate::ssh::expected_host_key(&live, state.unwrap_or(&Value::Null), mac)
         .ok_or("apctl doesn't know the AP's SSH host key yet: it learns it from the AP's reports")?;
-    Ok(Target { ip, port: 22, expected, logins: crate::ssh::logins(state, None) })
+    Ok(Target { ip, port: 22, expected, logins: crate::ssh::logins(state, None, own) })
 }
 
-/// Why the site's `mgmt` settings keep a terminal off its APs, read as the
-/// APs' config is rendered: SSH off (sshd then listens on the AP itself only),
-/// or password logins off (a terminal logs in with passwords only).
-fn ssh_refused(mgmt: &Value) -> Option<&'static str> {
+/// Why the site's `mgmt` settings keep apctl's SSH off its APs, read as the APs'
+/// config is rendered: SSH off (sshd then listens on the AP itself only), or password
+/// logins off without apctl's own key listed (see [`ssh::own_key_on`]).
+pub(crate) fn ssh_refused(mgmt: &Value, own: Option<&ssh::OwnKey>) -> Option<&'static str> {
     if !apcfg::flag(mgmt, "x_ssh_enabled", true) {
         return Some("SSH to the APs is off in the site's settings (SSH access to the APs)");
     }
-    if !apcfg::flag(mgmt, "x_ssh_auth_password_enabled", true) {
-        return Some("password logins to the APs are off in the site's settings (SSH access to the APs)");
+    if !apcfg::flag(mgmt, "x_ssh_auth_password_enabled", true) && !ssh::own_key_on(mgmt, own) {
+        return Some("password logins to the APs are off, and apctl's own key isn't on, in the site's settings (SSH access to the APs)");
     }
     None
 }
@@ -323,10 +325,17 @@ mod tests {
 
     #[test]
     fn the_site_may_keep_terminals_off_its_aps() {
-        assert_eq!(ssh_refused(&Value::Null), None, "both on unless set");
-        assert_eq!(ssh_refused(&json!({ "x_ssh_enabled": true, "x_ssh_auth_password_enabled": "true" })), None);
-        assert!(ssh_refused(&json!({ "x_ssh_enabled": "false" })).unwrap().starts_with("SSH to the APs is off"));
-        assert!(ssh_refused(&json!({ "x_ssh_auth_password_enabled": false })).unwrap().starts_with("password logins"));
+        assert_eq!(ssh_refused(&Value::Null, None), None, "both on unless set");
+        assert_eq!(ssh_refused(&json!({ "x_ssh_enabled": true, "x_ssh_auth_password_enabled": "true" }), None), None);
+        assert!(ssh_refused(&json!({ "x_ssh_enabled": "false" }), None).unwrap().starts_with("SSH to the APs is off"));
+        assert!(ssh_refused(&json!({ "x_ssh_auth_password_enabled": false }), None).unwrap().starts_with("password logins"));
+        // With password logins off, apctl's own key, listed and made, still logs in.
+        let dir = crate::model::tests::TestDir::new("terminal-own-key");
+        let own = ssh::OwnKey::load_or_create(&dir).unwrap();
+        let keyed = json!({ "x_ssh_auth_password_enabled": false, "apctl_ssh_key": true });
+        assert_eq!(ssh_refused(&keyed, Some(&own)), None);
+        assert!(ssh_refused(&keyed, None).is_some(), "listed, but apctl has no key");
+        assert!(ssh_refused(&json!({ "x_ssh_enabled": false, "apctl_ssh_key": true }), Some(&own)).is_some(), "SSH off");
     }
 
     /// An AP's SSH server, as far as a terminal needs one: the password `ubnt`
@@ -486,7 +495,7 @@ mod tests {
             let page = move |State(s): State<AppState>, Path(user): Path<String>, Query(q): Query<Page>, upgrade: WebSocketUpgrade| async move {
                 let expected = if user == "changed" { "SHA256:other".into() } else { fingerprint };
                 // A wrong password first, as when the site's login is not the AP's.
-                let logins = vec![(user.clone(), "wrong".to_string()), (user, "ubnt".to_string())];
+                let logins = vec![ssh::Login::Password(user.clone(), "wrong".to_string()), ssh::Login::Password(user, "ubnt".to_string())];
                 let t = Target { ip: "127.0.0.1".into(), port, expected, logins };
                 let session = s.auth.session_of(&q.token).unwrap();
                 let pace = Pace { idle: q.idle_ms.map_or(PACE.idle, Duration::from_millis), ping: q.ping_ms.map_or(PACE.ping, Duration::from_millis) };

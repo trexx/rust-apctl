@@ -76,7 +76,7 @@ pub fn tls(data_dir: &Path) -> Result<(tokio_rustls::TlsAcceptor, String)> {
 }
 
 /// Writes a new file only its owner may read.
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;

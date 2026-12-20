@@ -19,6 +19,8 @@ export type MgmtForm = {
   x_ssh_keys: string[];
   /** The password hash's rounds; sent only when changed (then apctl hashes the password again). */
   ssh_hash_rounds: number;
+  /** Whether the APs list apctl's own SSH key. */
+  apctl_ssh_key: boolean;
 };
 
 /** The rounds apctl gives a new password's hash, and the range it takes. */
@@ -35,6 +37,7 @@ export const mgmtForm = ({ mgmt }: SiteSettings): MgmtForm => ({
   x_ssh_auth_password_enabled: mgmt.x_ssh_auth_password_enabled,
   x_ssh_keys: (mgmt.x_ssh_keys ?? []).map(keyLine),
   ssh_hash_rounds: mgmt.ssh_hash_rounds ?? SSH_HASH_ROUNDS.default,
+  apctl_ssh_key: mgmt.apctl_ssh_key,
 });
 
 export type AnalyticsForm = { enable_analytics: boolean };

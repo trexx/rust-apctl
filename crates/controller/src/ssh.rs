@@ -12,10 +12,16 @@
 //! address, the key it expects ([`expected_host_key`]) is checked before any
 //! password is sent. That fingerprint is of the AP's RSA host key, so apctl asks
 //! for RSA first, and tries the AP's other host keys before calling it a mismatch.
+//!
+//! apctl has an SSH key of its own ([`OwnKey`]): with the site's `apctl_ssh_key` on, the
+//! APs' config lists it beside the site's keys, and apctl logs in with it before any
+//! password, so its SSH works with password logins off.
 
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use anyhow::Context as _;
 use axum::extract::State;
 use axum::http::StatusCode;
 use inform::Mac;
@@ -40,6 +46,63 @@ pub fn inform_url(s: &AppState) -> Option<String> {
 /// learns from /api/status).
 pub fn available(s: &AppState) -> Value {
     json!({ "inform_url": inform_url(s) })
+}
+
+/// apctl's own SSH key, kept in the data folder.
+const KEY_FILE: &str = "ssh-key";
+
+/// apctl's own SSH key: an Ed25519 key made once and kept in the data folder (`ssh-key`,
+/// in OpenSSH's format, readable by apctl's user only). Backups leave it out: a data
+/// folder without it gets a new one, and the next config pushed to each AP lists that.
+pub struct OwnKey {
+    key: Arc<russh::keys::PrivateKey>,
+    /// The public key as the APs' config lists it: its type and key (`ssh-ed25519 AAAA…`).
+    public: String,
+}
+
+impl OwnKey {
+    /// The key in `data_dir`, made there now if there is none.
+    pub fn load_or_create(data_dir: &Path) -> anyhow::Result<OwnKey> {
+        use russh::keys::ssh_key::LineEnding;
+        let path = data_dir.join(KEY_FILE);
+        let key = match std::fs::read_to_string(&path) {
+            Ok(text) => russh::keys::PrivateKey::from_openssh(text.as_bytes()).with_context(|| format!("reading {}", path.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let seed = crate::random_bytes::<32>();
+                let mut key = russh::keys::PrivateKey::from(russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&seed));
+                key.set_comment("apctl");
+                let text = key.to_openssh(LineEnding::LF).context("encoding apctl's SSH key")?;
+                crate::capture_tls::write_private(&path, text.as_bytes()).with_context(|| format!("writing {}", path.display()))?;
+                tracing::info!("made apctl's own SSH key ({})", path.display());
+                key
+            }
+            Err(e) => return Err(anyhow::Error::new(e).context(format!("reading {}", path.display()))),
+        };
+        Self::from_key(key)
+    }
+
+    fn from_key(key: russh::keys::PrivateKey) -> anyhow::Result<OwnKey> {
+        let line = key.public_key().to_openssh().context("encoding apctl's SSH public key")?;
+        // Its comment is the config's own line (see `apcfg::Controller::ssh_key`).
+        let public = line.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
+        Ok(OwnKey { key: Arc::new(key), public })
+    }
+
+    /// The public key: its type and key, as the APs' config lists it.
+    pub fn public(&self) -> &str {
+        &self.public
+    }
+
+    /// The public key's SHA-256 fingerprint, as `ssh-keygen -l` shows it.
+    pub fn fingerprint(&self) -> String {
+        self.key.public_key().fingerprint(russh::keys::HashAlg::Sha256).to_string()
+    }
+}
+
+/// Whether apctl logs in to the site's APs with its own key: the site has it on
+/// (`mgmt.apctl_ssh_key`) and apctl has a key.
+pub(crate) fn own_key_on(mgmt: &Value, own: Option<&OwnKey>) -> bool {
+    own.is_some() && apcfg::flag(mgmt, "apctl_ssh_key", false)
 }
 
 struct Client {
@@ -79,7 +142,7 @@ impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Failure::Unreachable(e) => write!(f, "could not reach the AP over SSH: {e}"),
-            Failure::Login => write!(f, "the AP refused the username and password"),
+            Failure::Login => write!(f, "the AP refused the logins apctl tried"),
             Failure::HostKey => write!(f, "the AP's SSH host key isn't the one apctl knows for it"),
             Failure::Command(e) => write!(f, "the command failed on the AP: {e}"),
             Failure::Shell(e) => write!(f, "could not start a shell on the AP: {e}"),
@@ -166,11 +229,26 @@ pub(crate) async fn host_key_mismatch(s: &AppState, mac: Mac, ip: &str) -> Failu
     Failure::HostKey
 }
 
-/// Logs in with each username and password in turn, on one connection while
-/// the AP keeps it open after a refusal (a new one when it doesn't).
-pub(crate) async fn connect(config: fn() -> russh::client::Config, ip: &str, port: u16, logins: &[(String, String)], expected: Option<String>) -> Result<Session, Failure> {
-    let login = |(mut handle, seen): Conn, user: String, pass: String| async move {
-        let r = match tokio::time::timeout(STEP_TIMEOUT, handle.authenticate_password(user, pass)).await {
+/// A way to log in to an AP: a user name with a password, or with apctl's own key.
+/// No Debug: it holds a password.
+#[derive(Clone)]
+pub(crate) enum Login {
+    Password(String, String),
+    Key(String, Arc<russh::keys::PrivateKey>),
+}
+
+/// Logs in with each login in turn, on one connection while the AP keeps it open
+/// after a refusal (a new one when it doesn't).
+pub(crate) async fn connect(config: fn() -> russh::client::Config, ip: &str, port: u16, logins: &[Login], expected: Option<String>) -> Result<Session, Failure> {
+    let login = |(mut handle, seen): Conn, login: Login| async move {
+        let attempt = async {
+            match login {
+                Login::Password(user, pass) => handle.authenticate_password(user, pass).await,
+                // Ed25519: no hash to choose.
+                Login::Key(user, key) => handle.authenticate_publickey(user, russh::keys::PrivateKeyWithHashAlg::new(key, None)).await,
+            }
+        };
+        let r = match tokio::time::timeout(STEP_TIMEOUT, attempt).await {
             Ok(Ok(r)) => Ok(r.success()),
             Ok(Err(e)) => Err(Failure::Unreachable(e.to_string())),
             Err(_) => Err(Failure::Unreachable("timed out".into())),
@@ -186,21 +264,21 @@ pub(crate) async fn connect(config: fn() -> russh::client::Config, ip: &str, por
 /// stays open. One that fails on a connection already used (the AP may have
 /// closed it after a refusal) is tried once more on a new one, so a refusal is
 /// not reported as an AP that cannot be reached.
-async fn try_logins<C, O, L>(logins: &[(String, String)], mut open: impl FnMut() -> O, mut login: impl FnMut(C, String, String) -> L) -> Result<C, Failure>
+async fn try_logins<C, T: Clone, O, L>(logins: &[T], mut open: impl FnMut() -> O, mut login: impl FnMut(C, T) -> L) -> Result<C, Failure>
 where
     O: Future<Output = Result<C, Failure>>,
     L: Future<Output = (C, Result<bool, Failure>)>,
 {
     let mut last = Failure::Login;
     let mut conn = None;
-    for (user, pass) in logins {
+    for each in logins {
         let mut reused = conn.is_some();
         loop {
             let c = match conn.take() {
                 Some(c) => c,
                 None => open().await?,
             };
-            match login(c, user.clone(), pass.clone()).await {
+            match login(c, each.clone()).await {
                 (c, Ok(true)) => return Ok(c),
                 (c, Ok(false)) => {
                     last = Failure::Login;
@@ -375,25 +453,31 @@ fn given_login(username: Option<String>, password: Option<String>) -> Result<Opt
     }
 }
 
-/// The usernames and passwords to try: the ones given, else the site's device
-/// login (its password, with the user the APs get: [`apcfg::ssh_username`]),
-/// then the factory ones.
-pub(crate) fn logins(state: Option<&Value>, given: Option<(String, String)>) -> Vec<(String, String)> {
-    if let Some(g) = given {
-        return vec![g];
+/// The logins to try: the user name and password given, else apctl's own key when the
+/// site lists it ([`own_key_on`]), then the site's device login (its password), each
+/// with the user the APs get ([`apcfg::ssh_username`]), then the factory ones.
+pub(crate) fn logins(state: Option<&Value>, given: Option<(String, String)>, own: Option<&OwnKey>) -> Vec<Login> {
+    if let Some((u, p)) = given {
+        return vec![Login::Password(u, p)];
     }
-    let mut out: Vec<(String, String)> = Vec::new();
-    let site = state.map(|st| crate::settings::setting(st, "mgmt")).and_then(|m| Some((apcfg::ssh_username(m), m["x_ssh_password"].as_str()?)));
+    let mut out = Vec::new();
+    let mgmt = state.map_or(&Value::Null, |st| crate::settings::setting(st, "mgmt"));
     // A stored empty user name reaches the APs as it is, but no SSH login has it.
-    if let Some((u, p)) = site.filter(|(u, _)| !u.is_empty()) {
-        out.push((u.to_string(), p.to_string()));
+    let user = Some(apcfg::ssh_username(mgmt)).filter(|u| !u.is_empty());
+    if let (Some(u), Some(k)) = (user, own.filter(|k| own_key_on(mgmt, Some(k)))) {
+        out.push(Login::Key(u.to_string(), k.key.clone()));
+    }
+    let mut passwords: Vec<(String, String)> = Vec::new();
+    if let (Some(u), Some(p)) = (user, mgmt["x_ssh_password"].as_str()) {
+        passwords.push((u.to_string(), p.to_string()));
     }
     for (u, p) in [("ubnt", "ubnt"), ("ui", "ui")] {
         let login = (u.to_string(), p.to_string());
-        if !out.contains(&login) {
-            out.push(login);
+        if !passwords.contains(&login) {
+            passwords.push(login);
         }
     }
+    out.extend(passwords.into_iter().map(|(u, p)| Login::Password(u, p)));
     out
 }
 
@@ -470,7 +554,7 @@ async fn adopt_over_ssh(s: AppState, b: AdoptBody) -> Result<Json<Value>, ApiErr
     let bad = |f: Failure| ApiError(StatusCode::BAD_GATEWAY, f.to_string());
     // A known AP keeps its host key, checked before any password is sent; a new one is trusted the first time.
     let expected = known_host_key(&s.live.read().unwrap(), &ip);
-    let connected = connect(command_config, &ip, b.port.unwrap_or(22), &logins(Some(&state), given), expected.as_ref().map(|e| e.1.clone())).await;
+    let connected = connect(command_config, &ip, b.port.unwrap_or(22), &logins(Some(&state), given, s.ssh_key.as_deref()), expected.as_ref().map(|e| e.1.clone())).await;
     let session = match (connected, &expected) {
         (Err(Failure::HostKey), Some((mac, _))) => return Err(bad(host_key_mismatch(&s, *mac, &ip).await)),
         (r, _) => r.map_err(bad)?,
@@ -593,20 +677,35 @@ mod tests {
 
     use super::*;
 
+    /// A login as `user:password`, or `user:key` for a key.
+    fn said(l: &Login) -> String {
+        match l {
+            Login::Password(u, p) => format!("{u}:{p}"),
+            Login::Key(u, _) => format!("{u}:key"),
+        }
+    }
+
     #[test]
     fn credentials_are_tried_given_then_site_then_factory() {
         let state = json!({ "devices": [{ "site_id": "s1" }], "setting": [{ "key": "mgmt", "site_id": "s1", "x_ssh_username": "admin", "x_ssh_password": "pw" }] });
-        assert_eq!(logins(Some(&state), Some(("me".into(), "mine".into()))), vec![("me".to_string(), "mine".to_string())], "given: only that");
-        let users: Vec<String> = logins(Some(&state), None).into_iter().map(|x| x.0).collect();
-        assert_eq!(users, ["admin", "ubnt", "ui"]);
-        assert_eq!(logins(None, None).len(), 2);
+        let own = OwnKey::from_key(ed25519_key()).unwrap();
+        let given = logins(Some(&state), Some(("me".into(), "mine".into())), Some(&own));
+        assert_eq!(given.iter().map(said).collect::<Vec<_>>(), ["me:mine"], "given: only that");
+        let users: Vec<String> = logins(Some(&state), None, None).iter().map(said).collect();
+        assert_eq!(users, ["admin:pw", "ubnt:ubnt", "ui:ui"]);
+        assert_eq!(logins(None, None, None).len(), 2);
         // The site's login may be a factory one: each is tried once.
         let state = json!({ "devices": [{ "site_id": "s1" }], "setting": [{ "key": "mgmt", "site_id": "s1", "x_ssh_username": "ui", "x_ssh_password": "ui" }] });
-        let users: Vec<String> = logins(Some(&state), None).into_iter().map(|x| x.0).collect();
-        assert_eq!(users, ["ui", "ubnt"]);
+        let users: Vec<String> = logins(Some(&state), None, None).iter().map(said).collect();
+        assert_eq!(users, ["ui:ui", "ubnt:ubnt"]);
         // A site with only a password set: the APs' user is ubnt, with that password.
         let state = json!({ "devices": [{ "site_id": "s1" }], "setting": [{ "key": "mgmt", "site_id": "s1", "x_ssh_password": "pw" }] });
-        assert_eq!(logins(Some(&state), None)[..2], [("ubnt".to_string(), "pw".to_string()), ("ubnt".to_string(), "ubnt".to_string())]);
+        assert_eq!(logins(Some(&state), None, None)[..2].iter().map(said).collect::<Vec<_>>(), ["ubnt:pw", "ubnt:ubnt"]);
+        // apctl's own key goes first, as the site's user, once the site lists it; not while it doesn't.
+        assert_eq!(logins(Some(&state), None, Some(&own)).iter().map(said).collect::<Vec<_>>(), ["ubnt:pw", "ubnt:ubnt", "ui:ui"]);
+        let state = json!({ "devices": [{ "site_id": "s1" }], "setting": [{ "key": "mgmt", "site_id": "s1", "x_ssh_username": "admin", "apctl_ssh_key": true, "x_ssh_auth_password_enabled": false }] });
+        assert_eq!(logins(Some(&state), None, Some(&own)).iter().map(said).collect::<Vec<_>>(), ["admin:key", "ubnt:ubnt", "ui:ui"]);
+        assert_eq!(logins(Some(&state), None, None).iter().map(said).collect::<Vec<_>>(), ["ubnt:ubnt", "ui:ui"], "on, but apctl has no key");
         // The form's login: both or neither; half of one is refused, not replaced by the others.
         let some = |x: &str| Some(x.to_string());
         assert_eq!(given_login(some("me"), some("mine")), Ok(Some(("me".into(), "mine".into()))));
@@ -629,7 +728,7 @@ mod tests {
             conns.borrow_mut().push(0);
             Ok::<usize, Failure>(conns.borrow().len() - 1)
         };
-        let login = move |c: usize, _user: String, pass: String| async move {
+        let login = move |c: usize, (_user, pass): (String, String)| async move {
             let mut conns = conns.borrow_mut();
             if conns[c] >= refusals {
                 return (c, Err(Failure::Unreachable("disconnected".into())));
@@ -658,14 +757,27 @@ mod tests {
     /// leaves the channel open (for the user `closes`, closes it).
     struct Refusing {
         user: String,
+        /// The one key it takes, refusing every password; none: any password, no key.
+        key_only: Option<russh::keys::PublicKey>,
     }
 
     impl russh::server::Handler for Refusing {
         type Error = russh::Error;
 
         async fn auth_password(&mut self, user: &str, _: &str) -> Result<russh::server::Auth, Self::Error> {
+            if self.key_only.is_some() {
+                return Ok(russh::server::Auth::reject());
+            }
             self.user = user.to_string();
             Ok(russh::server::Auth::Accept)
+        }
+
+        async fn auth_publickey(&mut self, user: &str, key: russh::server::VerifiedPublicKey<'_>) -> Result<russh::server::Auth, Self::Error> {
+            if self.key_only.as_ref().is_some_and(|k| k.key_data() == key.public_key.key_data()) {
+                self.user = user.to_string();
+                return Ok(russh::server::Auth::Accept);
+            }
+            Ok(russh::server::Auth::reject())
         }
 
         async fn channel_open_session(&mut self, _: russh::Channel<russh::server::Msg>, reply: russh::server::ChannelOpenHandle, _: &mut russh::server::Session) -> Result<(), Self::Error> {
@@ -712,15 +824,20 @@ mod tests {
 
     /// A [`Refusing`] server with `keys` as its host keys, on localhost.
     async fn serve_refusing(keys: Vec<russh::keys::PrivateKey>) -> u16 {
+        serve(keys, None).await
+    }
+
+    /// A [`Refusing`] server with `keys` as its host keys, taking only `key_only` when given, on localhost.
+    async fn serve(keys: Vec<russh::keys::PrivateKey>, key_only: Option<russh::keys::PublicKey>) -> u16 {
         let config = Arc::new(russh::server::Config { keys, ..Default::default() });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
             loop {
                 let (tcp, _) = listener.accept().await.unwrap();
-                let config = config.clone();
+                let (config, key_only) = (config.clone(), key_only.clone());
                 tokio::spawn(async move {
-                    if let Ok(session) = russh::server::run_stream(config, tcp, Refusing { user: String::new() }).await {
+                    if let Ok(session) = russh::server::run_stream(config, tcp, Refusing { user: String::new(), key_only }).await {
                         let _ = session.await;
                     }
                 });
@@ -736,7 +853,7 @@ mod tests {
         let fp = |k: &russh::keys::PrivateKey| k.public_key().fingerprint(russh::keys::HashAlg::Sha256).to_string();
         let (rsa_fp, ed_fp) = (fp(&rsa), fp(&ed25519_key()));
         let both = serve_refusing(vec![ed25519_key(), rsa.clone()]).await;
-        let login = [("ubnt".to_string(), "ubnt".to_string())];
+        let login = [Login::Password("ubnt".to_string(), "ubnt".to_string())];
         for expected in [&rsa_fp, &ed_fp] {
             let ssh = connect(command_config, "127.0.0.1", both, &login, Some(expected.clone())).await.unwrap_or_else(|e| panic!("{expected}: {e}"));
             assert_eq!(ssh.fingerprint.as_ref(), Some(expected));
@@ -754,11 +871,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn apctl_logs_in_with_its_own_key_before_any_password() {
+        let dir = crate::model::tests::TestDir::new("ssh-own-key-login");
+        let own = OwnKey::load_or_create(&dir).unwrap();
+        // As an AP with password logins off and apctl's key listed.
+        let port = serve(vec![ed25519_key()], Some(own.key.public_key().clone())).await;
+        let state = json!({ "devices": [{ "site_id": "s1" }], "setting": [{ "key": "mgmt", "site_id": "s1", "x_ssh_username": "admin", "x_ssh_password": "pw", "apctl_ssh_key": true }] });
+        let ssh = connect(command_config, "127.0.0.1", port, &logins(Some(&state), None, Some(&own)), None).await;
+        assert!(ssh.is_ok(), "the key, first");
+        // Without it, every password is refused.
+        let off = json!({ "devices": [{ "site_id": "s1" }], "setting": [{ "key": "mgmt", "site_id": "s1", "x_ssh_username": "admin", "x_ssh_password": "pw" }] });
+        let refused = connect(command_config, "127.0.0.1", port, &logins(Some(&off), None, Some(&own)), None).await;
+        assert_eq!(refused.err(), Some(Failure::Login));
+    }
+
+    #[test]
+    fn apctls_own_key_is_made_once_and_kept() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = crate::model::tests::TestDir::new("ssh-own-key");
+        let made = OwnKey::load_or_create(&dir).unwrap();
+        let path = dir.join(KEY_FILE);
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(std::fs::read_to_string(&path).unwrap().starts_with("-----BEGIN OPENSSH PRIVATE KEY-----"));
+        // Its public half as the APs' config lists it: type and key, no comment.
+        let parts: Vec<&str> = made.public().split(' ').collect();
+        assert_eq!((parts.len(), parts[0]), (2, "ssh-ed25519"), "{}", made.public());
+        assert!(made.fingerprint().starts_with("SHA256:"));
+        // Read back the next time, not made again.
+        let again = OwnKey::load_or_create(&dir).unwrap();
+        assert_eq!((again.public(), again.fingerprint()), (made.public(), made.fingerprint()));
+        // A file that isn't a key stops apctl's own SSH rather than being replaced.
+        std::fs::write(&path, "not a key").unwrap();
+        assert!(OwnKey::load_or_create(&dir).is_err());
+    }
+
+    #[tokio::test]
     async fn a_refused_command_fails_at_once() {
         let port = refusing().await;
         // Neither waits out the step's time, nor counts as done (as a channel closed after set-adopt does).
         for user in ["ubnt", "closes"] {
-            let ssh = connect(command_config, "127.0.0.1", port, &[(user.to_string(), "ubnt".to_string())], None).await.unwrap();
+            let ssh = connect(command_config, "127.0.0.1", port, &[Login::Password(user.to_string(), "ubnt".to_string())], None).await.unwrap();
             let run = tokio::time::timeout(Duration::from_secs(2), ssh.run("cat /etc/board.info")).await.expect("at once");
             assert_eq!(run, Err(Failure::Command("the AP refused to run it".into())), "{user}");
         }

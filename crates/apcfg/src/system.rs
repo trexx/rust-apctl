@@ -443,12 +443,22 @@ fn sshd(c: &mut Cfg, ctx: &Ctx) {
     }
     c.set("sshd.status", "enabled");
     c.set("sshd.auth.passwd", on_off(flag(mgmt, "x_ssh_auth_password_enabled", true)));
-    for (i, key) in arr(mgmt, "x_ssh_keys").iter().enumerate() {
+    let keys = arr(mgmt, "x_ssh_keys");
+    for (i, key) in keys.iter().enumerate() {
         let k = Prefix::new("sshd.auth.key", i + 1);
         c.set(k.at("status"), "enabled");
         c.opt(k.at("value"), str_of(key, "key"));
         c.opt(k.at("type"), str_of(key, "type"));
         c.opt(k.at("comment"), str_of(key, "comment").or(str_of(key, "name")));
+    }
+    // The controller's own key (apctl's: the official controller has none), last.
+    let own = ctx.controller.ssh_key.as_deref().filter(|_| flag(mgmt, "apctl_ssh_key", false)).and_then(|k| k.split_once(' '));
+    if let Some((kind, key)) = own {
+        let k = Prefix::new("sshd.auth.key", keys.len() + 1);
+        c.set(k.at("status"), "enabled");
+        c.set(k.at("value"), key);
+        c.set(k.at("type"), kind);
+        c.set(k.at("comment"), "apctl");
     }
     if !flag(mgmt, "x_ssh_bind_wildcard", false) {
         c.set("sshd.1.status", "enabled");
@@ -872,6 +882,41 @@ mod tests {
         let mut c = Cfg::default();
         syslog(&mut c, &ctx);
         c.finish()
+    }
+
+    fn sshd_lines(mgmt: Value, controller: &Controller) -> String {
+        let mac = "02:00:00:00:00:01";
+        let mut mgmt = mgmt;
+        mgmt["key"] = json!("mgmt");
+        let state = json!({ "sites": [{ "_id": "s" }], "setting": [mgmt], "devices": [{ "mac": mac, "site_id": "s", "type": "uap" }] });
+        let ctx = Ctx::new(&Input { state: &state, device_mac: mac, inform: None, cfgversion: "1", controller }).unwrap();
+        let mut c = Cfg::default();
+        sshd(&mut c, &ctx);
+        c.finish()
+    }
+
+    /// The controller's own SSH key is listed after the site's keys while the site has
+    /// `apctl_ssh_key` on, and only then; never while SSH is off.
+    #[test]
+    fn the_controllers_own_ssh_key_follows_the_sites_keys() {
+        let own = Controller { ssh_key: Some("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOwn".into()), ..Default::default() };
+        let site_key = json!([{ "name": "me", "type": "ssh-rsa", "key": "AAAAB3NzaC1yc2EAAAADAQAB", "comment": "me@laptop" }]);
+        let on = sshd_lines(json!({ "x_ssh_enabled": true, "x_ssh_auth_password_enabled": false, "x_ssh_keys": site_key, "apctl_ssh_key": true }), &own);
+        let expected = "sshd.auth.key.1.status=enabled\nsshd.auth.key.1.value=AAAAB3NzaC1yc2EAAAADAQAB\nsshd.auth.key.1.type=ssh-rsa\nsshd.auth.key.1.comment=me@laptop\n\
+                        sshd.auth.key.2.status=enabled\nsshd.auth.key.2.value=AAAAC3NzaC1lZDI1NTE5AAAAIOwn\nsshd.auth.key.2.type=ssh-ed25519\nsshd.auth.key.2.comment=apctl\n";
+        assert!(on.contains("sshd.auth.passwd=disabled\n") && on.contains(expected), "{on}");
+        // Alone, it is the first.
+        let alone = sshd_lines(json!({ "apctl_ssh_key": true }), &own);
+        assert!(alone.contains("sshd.auth.key.1.comment=apctl\n") && !alone.contains("sshd.auth.key.2"), "{alone}");
+        // Off, or without a key of the controller's own, or with SSH off: not listed.
+        for (mgmt, controller) in [
+            (json!({ "x_ssh_keys": site_key }), &own),
+            (json!({ "apctl_ssh_key": true }), &Controller::default()),
+            (json!({ "x_ssh_enabled": false, "apctl_ssh_key": true }), &own),
+        ] {
+            let lines = sshd_lines(mgmt.clone(), controller);
+            assert!(!lines.contains("comment=apctl"), "{mgmt}: {lines}");
+        }
     }
 
     /// Remote syslog switched off keeps its "this controller" choice stored, but sends

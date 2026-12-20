@@ -153,6 +153,25 @@ export function Ssh({
           format={onePerLine}
         />
       </Row>
+      <Row
+        label="apctl's key"
+        hint={
+          d.ssh_key
+            ? "apctl logs in to the APs with a key of its own, before any password, so its terminal works with password logins off. The key is kept in apctl's data folder, not in backups: a new one reaches the APs with their next config."
+            : "apctl makes a key of its own in active mode"
+        }
+      >
+        <Toggle
+          {...bind("apctl_ssh_key")}
+          label="Listed on the APs"
+          disabled={!d.ssh_key}
+        />
+        {d.ssh_key && (
+          <span className="muted small mono" title={d.ssh_key.public}>
+            {d.ssh_key.fingerprint}
+          </span>
+        )}
+      </Row>
     </details>
   );
 }

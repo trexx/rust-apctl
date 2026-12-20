@@ -40,6 +40,7 @@ described in the [command line reference](command-line.md#apctl-serve).
 | `backups/` | backups (`.apb`), each with a `.json` description |
 | `restore/` | restores staged to be applied at the next start |
 | `capture-key.pem` | the key of the certificate the APs upload packet captures to, made at the first active start; readable by apctl's user only |
+| `ssh-key` | apctl's own SSH key (Ed25519, OpenSSH format), made at the first active start; readable by apctl's user only; not in backups |
 | `captures/` | packet captures (`.tar`), each with a `.json` description; not in backups |
 
 ### Backup files
@@ -48,7 +49,7 @@ A backup (`.apb`) is a gzip-compressed tar of `manifest.json` and snapshots of
 `config.db`, and, with history, of `metrics.db` and `logs.db`. It starts with
 `APCTLBK1` and a flags byte (bit 0: encrypted). An encrypted backup is sealed with
 AES-256-GCM in 1 MiB chunks under the key from `--backup-key`. Backups do not hold the
-`accounts` file.
+`accounts` file or apctl's keys (`capture-key.pem`, `ssh-key`).
 
 ## HTTP endpoints
 

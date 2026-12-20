@@ -12,6 +12,9 @@ them.
 - **The Wi-Fi passphrases**, and the SNMP community.
 - **The site's SSH login** for the APs, which apctl uses to adopt APs by IP and for the
   terminal.
+- **apctl's own SSH key**, which the APs accept while the site settings list it (SSH
+  access to the APs, apctl's key). apctl then logs in with it before any password, so
+  its terminal works with password logins off.
 - **apctl's own account.**
 
 ## Where they are
@@ -28,6 +31,15 @@ for every installation, so they hide nothing from whoever has the file. apctl's 
 a key you provide (`--backup-key`), and are written in clear without one. Treat each of
 these files as you would the passphrases themselves. Once apctl has a key, it restores
 only backups sealed with that key.
+
+## apctl's SSH key
+
+apctl makes an Ed25519 key in its data directory (`ssh-key`, readable by apctl's user
+only) the first time it starts in active mode. Like the account, it is kept apart from
+the settings: backups do not include it. A data directory without it gets a new key,
+and because the APs' config carries the key, the next config apctl sends each AP
+replaces the old key with the new one. That needs no SSH: configs travel with the
+informs.
 
 ## The account
 

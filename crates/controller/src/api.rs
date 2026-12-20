@@ -85,6 +85,8 @@ pub struct AppStateInner {
     pub exit: Exit,
     /// Where packet captures are uploaded (active mode, with its certificate made).
     pub uploads: Option<Arc<crate::capture_tls::Uploads>>,
+    /// apctl's own SSH key (active mode, once it could be made or read).
+    pub ssh_key: Option<Arc<crate::ssh::OwnKey>>,
 }
 
 /// A request to end the process through its one exit (the engine's queue handled,
@@ -1433,6 +1435,7 @@ pub(crate) mod tests {
             active: false, writer, inform_url: None, syslog_listen: None, keys: Default::default(), memo: Default::default(), clock: Default::default(), threats: Default::default(),
             exit: Default::default(),
             uploads: None,
+            ssh_key: None,
         });
         (state, engine_rx, dir)
     }

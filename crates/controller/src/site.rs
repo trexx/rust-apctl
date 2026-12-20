@@ -116,16 +116,22 @@ fn changed_settings(before: &[Value; SITE_KEYS.len()], state: &Value) -> Vec<Str
     for (key, old) in SITE_KEYS.iter().zip(before) {
         for (k, v) in setting(state, key).as_object().into_iter().flatten() {
             if old[k] != *v && !SECRETS.contains(&k.as_str()) && !matches!(k.as_str(), "key" | "site_id") {
-                changed.push(if k == "x_ssh_keys" { "SSH keys".to_string() } else { format!("{key}.{k}") });
+                changed.push(match k.as_str() {
+                    "x_ssh_keys" => "SSH keys".to_string(),
+                    "apctl_ssh_key" => "apctl's SSH key".to_string(),
+                    _ => format!("{key}.{k}"),
+                });
             }
         }
     }
     changed
 }
 
-/// LEDs, the outdoor default and the APs' SSH access (`mgmt`).
+/// LEDs, the outdoor default and the APs' SSH access (`mgmt`). `apctl_ssh_key` is
+/// apctl's own: whether the APs list apctl's SSH key (see `ssh::OwnKey`).
 fn site_mgmt(doc: &mut Value, m: &Value, notes: &mut Vec<String>, hash: Hasher) -> Result<(), String> {
-    copy_fields(m, doc, &[("led_enabled", Bool), ("outdoor_mode_enabled", Bool), ("x_ssh_enabled", Bool), ("x_ssh_auth_password_enabled", Bool), ("x_ssh_bind_wildcard", Bool)])?;
+    let flags = [("led_enabled", Bool), ("outdoor_mode_enabled", Bool), ("x_ssh_enabled", Bool), ("x_ssh_auth_password_enabled", Bool), ("x_ssh_bind_wildcard", Bool), ("apctl_ssh_key", Bool)];
+    copy_fields(m, doc, &flags)?;
     // The official controller turns this on with every save of these settings; the
     // features it gates (band steering, minimum signal and more) need it.
     doc["advanced_feature_enabled"] = json!(true);
@@ -161,8 +167,9 @@ fn site_mgmt(doc: &mut Value, m: &Value, notes: &mut Vec<String>, hash: Hasher) 
         let keys = ssh_keys(&m["x_ssh_keys"], &doc["x_ssh_keys"])?;
         doc["x_ssh_keys"] = json!(keys);
     }
-    if flag(doc, "x_ssh_enabled", true) && !flag(doc, "x_ssh_auth_password_enabled", true) && doc["x_ssh_keys"].as_array().is_none_or(Vec::is_empty) {
-        return Err("with password logins off, SSH needs at least one key".into());
+    let keys = doc["x_ssh_keys"].as_array().is_some_and(|k| !k.is_empty()) || flag(doc, "apctl_ssh_key", false);
+    if flag(doc, "x_ssh_enabled", true) && !flag(doc, "x_ssh_auth_password_enabled", true) && !keys {
+        return Err("with password logins off, SSH needs at least one key, or apctl's own".into());
     }
     Ok(())
 }
@@ -428,6 +435,9 @@ pub struct SiteView {
     countries: &'static Value,
     timezones: &'static Value,
     syslog_port: Option<u16>,
+    /// apctl's own SSH key, which `mgmt.apctl_ssh_key` lists on the APs: `{public,
+    /// fingerprint}`, `null` while apctl has none (not in active mode).
+    ssh_key: Option<Value>,
 }
 
 /// GET /api/settings/site. Read-only mode (no users) leaves out the SNMP
@@ -435,7 +445,8 @@ pub struct SiteView {
 pub async fn get_site(State(s): State<AppState>) -> Result<Json<SiteView>, ApiError> {
     let state = crate::api::current_state(&s)?;
     let (countries, timezones) = region_choices();
-    Ok(Json(SiteView { settings: site_view(&state, s.auth.enabled()), countries, timezones, syslog_port: s.syslog_listen }))
+    let ssh_key = s.ssh_key.as_ref().map(|k| json!({ "public": format!("{} apctl", k.public()), "fingerprint": k.fingerprint() }));
+    Ok(Json(SiteView { settings: site_view(&state, s.auth.enabled()), countries, timezones, syslog_port: s.syslog_listen, ssh_key }))
 }
 
 /// The countries (`{code, name}`) and time zones a site may have. They never change:
@@ -455,7 +466,7 @@ fn site_view(state: &Value, secrets: bool) -> Value {
         "x_ssh_enabled": flag(m, "x_ssh_enabled", true), "x_ssh_username": apcfg::ssh_username(m),
         "x_ssh_auth_password_enabled": flag(m, "x_ssh_auth_password_enabled", true), "x_ssh_bind_wildcard": flag(m, "x_ssh_bind_wildcard", false),
         "x_ssh_keys": m["x_ssh_keys"], "has_ssh_password": m["x_ssh_password"].as_str().is_some_and(|p| !p.is_empty()),
-        "ssh_hash_rounds": hash_rounds(m),
+        "ssh_hash_rounds": hash_rounds(m), "apctl_ssh_key": flag(m, "apctl_ssh_key", false),
     });
     // Off when unset, as the render (and the official controller) reads it.
     let super_mgmt = json!({ "enable_analytics": flag(setting(state, "super_mgmt"), "enable_analytics", false) });
@@ -589,6 +600,13 @@ mod tests {
         assert!(edit(&mut s, json!({ "mgmt": { "x_ssh_password": "Aa1!".repeat(33) } })).unwrap_err().contains("at most 128"));
         assert!(edit(&mut s, json!({ "mgmt": { "x_ssh_username": "root" } })).is_err());
         assert!(edit(&mut s, json!({ "mgmt": { "x_ssh_auth_password_enabled": false } })).unwrap_err().contains("key"));
+        // apctl's own key counts as one; taking it away again needs another.
+        let what = edit(&mut s, json!({ "mgmt": { "apctl_ssh_key": true, "x_ssh_auth_password_enabled": false } })).unwrap();
+        assert!(what.contains("apctl's SSH key"), "{what}");
+        assert_eq!(site_view(&s, true)["mgmt"]["apctl_ssh_key"], true);
+        assert!(edit(&mut s, json!({ "mgmt": { "apctl_ssh_key": false } })).unwrap_err().contains("key"));
+        edit(&mut s, json!({ "mgmt": { "apctl_ssh_key": false, "x_ssh_auth_password_enabled": true } })).unwrap();
+        assert_eq!(site_view(&s, true)["mgmt"]["apctl_ssh_key"], false);
         let line = format!("ssh-ed25519 {} me@laptop", "A".repeat(68));
         edit(&mut s, json!({ "mgmt": { "x_ssh_keys": [line], "x_ssh_auth_password_enabled": false } })).unwrap();
         assert_eq!(setting(&s, "mgmt")["x_ssh_keys"][0]["name"], "me@laptop");

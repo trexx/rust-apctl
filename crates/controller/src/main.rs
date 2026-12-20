@@ -335,6 +335,18 @@ async fn serve(args: ServeArgs) -> Result<u8> {
     } else {
         None
     };
+    // apctl's own SSH key (active mode), made once: the APs' config lists it when the site says so.
+    let ssh_key = if active {
+        match ssh::OwnKey::load_or_create(&data_dir) {
+            Ok(k) => Some(Arc::new(k)),
+            Err(e) => {
+                tracing::error!("apctl has no SSH key of its own, so it logs in to the APs with passwords only: {e:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let (live_tx, _) = broadcast::channel(4096);
     let (in_tx, in_rx) = mpsc::channel::<Input>(10_000);
 
@@ -376,7 +388,8 @@ async fn serve(args: ServeArgs) -> Result<u8> {
         let official = dryrun::controller(emulate_version, reporter_id(&store)?);
         // Syslog "to this controller" goes where apctl listens (active mode always does).
         let syslog_port = syslog_listen.map_or(official.syslog_port, |a| a.port());
-        apcfg::Controller { host, inform_port, stun_port: stun_listen.port(), syslog_port, ..official }
+        let ssh_key = ssh_key.as_ref().map(|k| k.public().to_string());
+        apcfg::Controller { host, inform_port, stun_port: stun_listen.port(), syslog_port, ssh_key, ..official }
     } else {
         dryrun::controller(emulate_version, String::new())
     };
@@ -446,7 +459,7 @@ async fn serve(args: ServeArgs) -> Result<u8> {
     let state = api::AppState::new(api::AppStateInner {
         backups, active, writer: writer.clone(), store, vendors, renderer, auth, engine: in_tx.clone(), live, tx: api::live_json(&live_tx), started: clock::now_ts(),
         source: source_desc, inform_url, syslog_listen: syslog_listen.map(|a| a.port()), keys, memo: Default::default(), clock: api_clock, threats: threat_state,
-        exit: Default::default(), uploads,
+        exit: Default::default(), uploads, ssh_key,
     });
     channelai::schedule(state.clone());
     packetcap::spawn_prune(state.clone());

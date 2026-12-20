@@ -2238,7 +2238,11 @@ export interface SiteSettings {
     x_ssh_keys: SshKey[] | null;
     /** The rounds of the SSH password's SHA-512 hash (5000 for the official controller's); null without one. */
     ssh_hash_rounds: number | null;
+    /** apctl's own: whether the APs list apctl's SSH key (`ssh_key`), which apctl then logs in with first. */
+    apctl_ssh_key: boolean;
   };
+  /** apctl's own SSH key, as the APs list it; null while apctl has none (not in active mode). */
+  ssh_key: { public: string; fingerprint: string } | null;
   /** Controller-wide: whether the APs send Ubiquiti reports of reboots, faults and crashes (off when unset). */
   super_mgmt: { enable_analytics: boolean };
   /** `debug` and `netconsole_enabled` as the APs are given them, as `mgmt`'s flags. */

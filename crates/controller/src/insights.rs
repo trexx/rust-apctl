@@ -2549,6 +2549,7 @@ mod tests {
                 threats: Default::default(),
                 exit: Default::default(),
                 uploads: None,
+                ssh_key: None,
             });
             (s, base, t)
         }
