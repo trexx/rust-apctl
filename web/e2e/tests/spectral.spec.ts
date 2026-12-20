@@ -1,5 +1,5 @@
 // The spectrum analyser: an AP radio's spectrum, read over SSH only while it is open.
-import { expect, test } from "./demo";
+import { asActive, expect, test } from "./demo";
 
 /** A read of the 80 MHz block from `start`, with a signal in its last 20 MHz. */
 const sweep = (start: number) => ({
@@ -27,6 +27,7 @@ test("the spectrum analyser reads only while open, and of the block picked", asy
     const centre = Number(url.searchParams.get("centre") ?? 5210);
     return route.fulfill({ json: { ap_mac: url.pathname.split("/")[3], band: "na", at: now, sweep: sweep(centre - 40) } });
   });
+  await asActive(page);
   await page.goto("/radios");
   await page.getByRole("button", { name: "Environment", exact: true }).click();
   const panel = page.locator(".panel").filter({ hasText: "Spectrum analyser" });
@@ -65,5 +66,15 @@ test("the spectrum analyser reads only while open, and of the block picked", asy
   problems.allow(/\/api\/devices\/[^/]+\/spectral/);
   await panel.getByRole("button", { name: "Start" }).click();
   await expect(panel.getByText("SSH access to the APs is off in the site's settings")).toBeVisible();
+  await expect(panel.getByRole("link", { name: "Settings" })).toBeVisible();
+});
+
+test("the spectrum analyser can't be started while SSH can't be used, and says why", async ({ page }) => {
+  await asActive(page, { x_ssh_enabled: false });
+  await page.goto("/radios");
+  await page.getByRole("button", { name: "Environment", exact: true }).click();
+  const panel = page.locator(".panel").filter({ hasText: "Spectrum analyser" });
+  await expect(panel.getByRole("button", { name: "Start" })).toBeDisabled();
+  await expect(panel.getByText("SSH to the APs is off in the site's settings.")).toBeVisible();
   await expect(panel.getByRole("link", { name: "Settings" })).toBeVisible();
 });

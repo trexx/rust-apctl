@@ -1,9 +1,9 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { CSSProperties, PointerEvent } from "react";
 import { Link as RouterLink } from "react-router";
-import { useSpectral } from "../../api";
+import { useSpectral, useSshRefusal } from "../../api";
 import type { RadioOverview, SpectralRead, Sweep } from "../../api";
-import { ErrorNote } from "../common";
+import { ErrorNote, SshNote } from "../common";
 import { ago, dbm, useNow } from "../../format";
 import { useDarkMode } from "../../theme";
 import { placeTip } from "../tip";
@@ -28,6 +28,7 @@ export function SpectrumAnalyser({ band, radios }: { band: "ng" | "na"; radios: 
   const [picked, setPicked] = useState<string | null>(null);
   const [block, setBlock] = useState<number | null>(null);
   const [open, setOpen] = useState(false);
+  const refused = useSshRefusal();
   const ap = on.find((r) => r.mac === picked) ?? on[0];
   const centre = band === "na" ? block : null;
   return (
@@ -64,13 +65,17 @@ export function SpectrumAnalyser({ band, radios }: { band: "ng" | "na"; radios: 
         <Reading key={`${ap.mac} ${band} ${centre}`} ap={ap} band={band} centre={centre} onStop={() => setOpen(false)} />
       ) : (
         <p>
-          <button type="button" onClick={() => setOpen(true)}>
+          <button type="button" disabled={refused !== null} title={refused?.why} onClick={() => setOpen(true)}>
             Start
           </button>{" "}
-          <span className="muted">
-            The radio's own measurement of the power on each frequency, read from {ap.name ?? ap.mac} over SSH every
-            second while open. Clients stay connected.
-          </span>
+          {refused ? (
+            <SshNote refusal={refused} />
+          ) : (
+            <span className="muted">
+              The radio's own measurement of the power on each frequency, read from {ap.name ?? ap.mac} over SSH every
+              second while open. Clients stay connected.
+            </span>
+          )}
         </p>
       )}
     </div>

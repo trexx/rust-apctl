@@ -54,6 +54,8 @@ with no effect on its clients. apctl keeps one SSH session per AP open while it 
 
 ## If it can't be read
 
-The panel says why and tries again every 10 s. Besides the reasons
+When the page can tell that apctl can't log in to the APs (outside active mode, with a
+read-only login, or with SSH off in the site's settings), **Start** is greyed out and
+says why. Otherwise the panel says why and tries again every 10 s. Besides the reasons
 [link detail](link-detail.md#if-it-cant-be-read) gives, apctl doesn't read a radio
 that is off, or an AP that is scanning, capturing packets or updating its firmware.
