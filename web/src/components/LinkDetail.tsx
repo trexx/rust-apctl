@@ -102,7 +102,10 @@ function Figures({ first, last }: { first: Detail; last: Detail }) {
   const chains = l.chains.length ? unitOnce(l.chains.map((c) => dbm(c.rssi)), "dBm") : "—";
   const snrs = l.chains.length ? unitOnce(l.chains.map((c) => `${c.snr} dB`), "dB") : "";
   const both = (down: number | null, up: number | null) => unitOnce([down === null ? "—" : mbps(down), up === null ? "—" : mbps(up)], "Mbps");
-  const triedNow = grew(l.tx_mpdu_tried, a.tx_mpdu_tried);
+  // Down: every send of a frame, the first and each resend (a frame sent three times
+  // counts three, two of them resends). Up: the frames received, resends among them.
+  const sent = (k: Link) => (k.tx_mpdu_tried === null ? null : k.tx_mpdu_tried + (k.tx_mpdu_retries ?? 0));
+  const sentNow = grew(sent(l), sent(a));
   const rxNow = grew(l.rx_mpdu, a.rx_mpdu);
   return (
     <>
@@ -112,13 +115,13 @@ function Figures({ first, last }: { first: Detail; last: Detail }) {
         <Stat label="Width" value={l.width === null ? "—" : `${l.width} MHz`} sub={`on ${l.vap}`} />
         <Stat
           label="Resends down"
-          value={pct1(share(grew(l.tx_mpdu_retries, a.tx_mpdu_retries), triedNow))}
-          sub={`of ${triedNow ?? "—"} frames in ${secs} s · ${pct1(share(l.tx_mpdu_retries, l.tx_mpdu_tried))} since it joined`}
+          value={pct1(share(grew(l.tx_mpdu_retries, a.tx_mpdu_retries), sentNow))}
+          sub={`of ${sentNow ?? "—"} sends in ${secs} s · ${pct1(share(l.tx_mpdu_retries, sent(l)))} since it joined`}
         />
         <Stat
           label="Resends up"
           value={pct1(share(grew(l.rx_retries, a.rx_retries), rxNow))}
-          sub={`of ${rxNow ?? "—"} frames in ${secs} s · ${pct1(share(l.rx_retries, l.rx_mpdu))} since it joined`}
+          sub={`of ${rxNow ?? "—"} sends in ${secs} s · ${pct1(share(l.rx_retries, l.rx_mpdu))} since it joined`}
         />
         <Stat label="Given up (down)" value={grew(l.tx_failed, a.tx_failed) ?? "—"} sub={`in ${secs} s · ${l.tx_failed ?? "—"} since it joined`} />
       </div>
