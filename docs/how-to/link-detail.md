@@ -36,8 +36,10 @@ in to its AP.
 - **Last rate** and **average**: the PHY rates the AP last sent and received at, down
   (to the client) and up.
 - **Width**: the channel width the client uses.
-- **Resends down** and **up**: the share of frames sent again, since the panel opened
-  and since the client joined. Frames the AP gave up on count under **Given up**.
+- **Resends down** and **up**: the share of sends that were resends, since the panel
+  opened and since the client joined. A frame sent three times counts as three sends, two
+  of them resends, so a poor link shows a high share. Frames the AP gave up on count
+  under **Given up**.
 - **The rates table**: how many frames used each rate since the panel opened, their
   share, and the share since the client joined. A client that sends at the lowest
   rates (1 Mbps, MCS 0–2) while its signal is weak is near the edge of its AP's range.

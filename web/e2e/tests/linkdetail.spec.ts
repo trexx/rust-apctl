@@ -61,7 +61,7 @@ test("a client's link detail is read only while open, and shows what changed sin
   await expect(row).toContainText("256-QAM 5/6");
   await expect(row.getByRole("cell").nth(2)).toHaveText("8", { timeout: 5_000 });
   await expect(row.getByRole("cell").nth(3)).toHaveText("80.0%");
-  await expect(page.getByText(/of 10 frames in 2 s/)).toBeVisible();
+  await expect(page.getByText(/of 12 sends in 2 s/)).toBeVisible();
   // Legacy rates first, then by MCS, whichever way they were used.
   await expect(page.getByRole("table").filter({ has: page.getByRole("columnheader", { name: "Modulation" }) }).getByRole("row")).toHaveText([/^Rate/, /^CCK 1 Mbps Long/, /^HE MCS 7/, /^HE MCS 8/, /^HE MCS 9/]);
   await page.locator(".panel", { has: page.getByRole("button", { name: "Stop" }) }).screenshot({ path: "test-results/link-detail.png" });
@@ -71,11 +71,25 @@ test("a client's link detail is read only while open, and shows what changed sin
   await page.waitForTimeout(2_500);
   expect(reads, "no reads once stopped").toBe(stopped);
 
-  // Opened again: counted from then, not from the first opening (40 frames in 8 s).
+  // Opened again: counted from then, not from the first opening (48 sends in 8 s).
   reopened = true;
   await page.getByRole("button", { name: "Read link detail" }).click();
-  await expect(page.getByText(/of 0 frames in 0 s/), "down and up").toHaveCount(2);
+  await expect(page.getByText(/of 0 sends in 0 s/), "down and up").toHaveCount(2);
   expect(reads).toBe(stopped + 1);
+});
+
+test("resends are a share of every send, under 100% on a poor link", async ({ page }) => {
+  const [client] = (await (await page.request.get("/api/clients?connected=true")).json()) as { sample: { mac: string; ap_mac: string } }[];
+  const { mac, ap_mac } = client!.sample;
+  await asActive(page);
+  // A weak HT client as a U6-Mesh counted it: 631 frames sent, resent 1534 times in all.
+  const weak = { ...link(0), tx_mpdu_tried: 631, tx_mpdu_ok: 628, tx_mpdu_retries: 1534, tx_failed: 9, rx_mpdu: 9015, rx_retries: 85 };
+  await page.route(`**/api/clients/${mac}/link`, (route) => route.fulfill({ json: { ap_mac, at: Math.floor(Date.now() / 1000), link: weak } }));
+  await page.goto(`/clients/${mac}`);
+  await page.getByRole("button", { name: "Read link detail" }).click();
+  // 1534 of 631 + 1534 sends; up, 85 of 9015.
+  await expect(page.getByText(/^of 0 sends in 0 s · 70\.9% since it joined$/)).toBeVisible();
+  await expect(page.getByText(/^of 0 sends in 0 s · 0\.9% since it joined$/)).toBeVisible();
 });
 
 test("link detail the AP refuses says why and where SSH is allowed", async ({ page, problems }) => {
