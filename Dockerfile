@@ -17,7 +17,7 @@ FROM ghcr.io/trexx/rust-apctl-oui:latest@sha256:faebb826e38cc8b51ab7824f1ce194fd
 # The dependencies build from the manifests alone, every crate's own source replaced by
 # an empty one: that stage does not wait for the web UI, and a code change leaves it
 # cached. The skeleton stage runs on every change but makes the same files.
-FROM docker.io/library/rust:1.100-bookworm@sha256:06c6f058ead65e977c85a8efe6896e543d0785db44c185831733b58ec74084cd AS skeleton
+FROM docker.io/library/rust:1.100-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS skeleton
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
@@ -39,7 +39,7 @@ RUN for c in crates/*; do \
 # CARGO_BUILD_JOBS limits cargo on a machine short of memory (--build-arg).
 # cargo auditable embeds the list of crates in the binary, where the image scan
 # (.github/workflows/trivy.yml) reads it: the scan covers exactly the crates that ship.
-FROM docker.io/library/rust:1.100-bookworm@sha256:06c6f058ead65e977c85a8efe6896e543d0785db44c185831733b58ec74084cd AS deps
+FROM docker.io/library/rust:1.100-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS deps
 RUN cargo install --locked cargo-auditable@0.7.6
 WORKDIR /src
 COPY --from=skeleton /src ./
