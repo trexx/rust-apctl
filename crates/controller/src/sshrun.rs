@@ -85,7 +85,7 @@ impl Runner {
         }
         if let Some(open) = &mut slot.open {
             open.used = Instant::now();
-            match open.session.run_within(cmd, self.timeout).await {
+            match open.session.run_finished(cmd, self.timeout).await {
                 Ok(out) => return Ok(out),
                 // Ended under it: once more on a new one.
                 Err(Failure::Unreachable(_)) => {
@@ -121,10 +121,11 @@ impl Runner {
             }
         };
         slot.refused = None;
-        let out = session.run_within(cmd, self.timeout).await;
-        if out == Err(Failure::TimedOut) {
+        let out = session.run_finished(cmd, self.timeout).await;
+        // Not kept: a session that timed out or ended under the command.
+        if let Err(f @ (Failure::TimedOut | Failure::Unreachable(_))) = out {
             session.close().await;
-            return Err(Failure::TimedOut.to_string());
+            return Err(f.to_string());
         }
         let out = out.map_err(|f| f.to_string());
         slot.open = Some(Open { session, ip: target.ip, expected: target.expected, used: Instant::now() });
@@ -233,6 +234,9 @@ mod tests {
         assert!(quick.is_open(&mac).await);
         assert!(quick.run_on(&s, mac, || target(port, "runs"), "hang").await.unwrap_err().contains("in time"), "on a kept session too");
         assert!(!quick.is_open(&mac).await);
+        // Output cut short: not a result (and on a kept session, tried once more on a new one).
+        let cut = runner.run_on(&s, mac, || target(port, "cuts"), "x").await.unwrap_err();
+        assert!(cut.contains("ended before the command did"), "{cut}");
         // A command the AP refuses is the command's error, run once.
         let refused = runner.run_on(&s, mac, || target(port, "refuses"), "x").await.unwrap_err();
         assert!(refused.contains("refused"), "{refused}");

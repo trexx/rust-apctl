@@ -361,11 +361,23 @@ impl Session {
     /// it (a forced command, a restricted login), or it exited non-zero, was
     /// killed by a signal or didn't finish in time.
     pub(crate) async fn run(&self, cmd: &str) -> Result<String, Failure> {
-        self.run_within(cmd, STEP_TIMEOUT).await
+        let (out, err, exit) = self.exec(cmd, STEP_TIMEOUT).await?;
+        outcome(&out, &err, exit)
     }
 
-    /// [`run`](Self::run), given `limit` to finish in.
-    pub(crate) async fn run_within(&self, cmd: &str, limit: Duration) -> Result<String, Failure> {
+    /// [`run`](Self::run), given `limit` to finish in, and done only once the AP says how it
+    /// ended: output cut short by the session ending (its server restarted, the link lost)
+    /// is the session's failure, not a result.
+    pub(crate) async fn run_finished(&self, cmd: &str, limit: Duration) -> Result<String, Failure> {
+        let (out, err, exit) = self.exec(cmd, limit).await?;
+        if exit.is_none() {
+            return Err(Failure::Unreachable("the session ended before the command did".into()));
+        }
+        outcome(&out, &err, exit)
+    }
+
+    /// Runs a command: what it printed on stdout and stderr, and how it ended, if the AP said.
+    async fn exec(&self, cmd: &str, limit: Duration) -> Result<(Vec<u8>, Vec<u8>, Option<Exit>), Failure> {
         // What it printed on stdout and on stderr, together at most MAX_OUTPUT.
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let mut exit = None;
@@ -403,7 +415,7 @@ impl Session {
             Ok(())
         };
         tokio::time::timeout(limit, run).await.map_err(|_| Failure::TimedOut)??;
-        outcome(&out, &err, exit)
+        Ok((out, err, exit))
     }
 
     /// Starts a shell in an `xterm-256color` PTY of this size, once the AP has
@@ -854,6 +866,12 @@ pub(crate) mod tests {
             // as an AP restarting its SSH server does. "hangs", or a command "hang", starts and never ends.
             if self.user == "hangs" || cmd == b"hang" {
                 return session.channel_success(ch);
+            }
+            // "cuts" prints half and closes, saying nothing of how it ended.
+            if self.user == "cuts" {
+                session.channel_success(ch)?;
+                session.data(ch, b"Node Level Stats: 02:00".to_vec())?;
+                return session.close(ch);
             }
             if matches!(self.user.as_str(), "runs" | "drops") {
                 session.channel_success(ch)?;

@@ -101,7 +101,8 @@ pub fn parse(out: &str) -> Result<Link, String> {
         match line.trim() {
             "TX MCS Stats" => section = In::Tx,
             "RX MCS Stats" => section = In::Rx,
-            "TX OFDMA Stats" => section = In::Other,
+            // Another histogram (OFDMA units, and any a firmware adds): not rates.
+            other if other.ends_with("Stats") || other.ends_with(':') => section = In::Other,
             _ => {}
         }
         if let Some((key, value)) = line.split_once(" = ") {
@@ -145,6 +146,7 @@ pub fn parse(out: &str) -> Result<Link, String> {
             _ => continue,
         };
         if let Some((name, count)) = line.rsplit_once(':')
+            && RATE_FAMILIES.iter().any(|f| name.starts_with(f))
             && let Ok(count) = count.trim().parse::<u64>()
             && count > 0
         {
@@ -158,6 +160,9 @@ pub fn parse(out: &str) -> Result<Link, String> {
     }
     Ok(link)
 }
+
+/// How the names of rates begin, legacy to Wi-Fi 7.
+const RATE_FAMILIES: [&str; 6] = ["CCK ", "OFDM ", "HT ", "VHT ", "HE ", "EHT "];
 
 /// `Ack RSSI chain 1: RSSI -65 \t SNR 32`.
 fn ack_chain(line: &str) -> Option<Chain> {
@@ -299,6 +304,16 @@ Percentage of RX pkt in TWT session = 0
             chains: vec![Chain { chain: 1, rssi: -65, snr: 32 }, Chain { chain: 2, rssi: -67, snr: 30 }],
             width: Some(20),
         });
+    }
+
+    #[test]
+    fn only_rates_are_read_as_rates() {
+        // A histogram of other things right after the rates (as another firmware may print),
+        // and a line in the rates that isn't one.
+        let out = SAMPLE.replace("Tx Success Unicast Data Bytes", "RX OFDMA Stats\nRU_26: 40\nNSS 1: 7\nTx Success Unicast Data Bytes").replace("HE MCS 7 (64-QAM 5/6)   : 2756", "HE MCS 7 (64-QAM 5/6)   : 2756\nMU-MIMO: 3");
+        let link = parse(&out).unwrap();
+        assert_eq!(link.rx_rates.iter().map(|r| r.rate.as_str()).collect::<Vec<_>>(), ["CCK 1 Mbps Long", "HE MCS 7"]);
+        assert_eq!(link.tx_rates.len(), 4);
     }
 
     #[test]
