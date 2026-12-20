@@ -91,6 +91,8 @@ pub struct AppStateInner {
     pub ssh_runner: crate::sshrun::Runner,
     /// Clients' last link-detail reads, shared by the pages asking for them.
     pub link_reads: crate::linkdetail::Reads,
+    /// Spectrum analyser reads, shared likewise.
+    pub spectral_reads: crate::spectral::Reads,
 }
 
 /// A request to end the process through its one exit (the engine's queue handled,
@@ -198,6 +200,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/rf/scan", axum::routing::post(crate::channelai::scan))
         .route("/api/rf/full-scan", axum::routing::post(crate::channelai::full_scan))
         .route("/api/devices/{mac}/captures", get(crate::packetcap::list).post(crate::packetcap::create))
+        // An SSH login to the AP, as the link detail's.
+        .route("/api/devices/{mac}/spectral", get(crate::spectral::get).route_layer(secret.clone()))
         .route("/api/captures/{id}/stop", axum::routing::post(crate::packetcap::stop_one))
         .route("/api/captures/{id}", axum::routing::delete(crate::packetcap::delete))
         // Packet data: withheld in read-only mode, as secrets are.
@@ -1444,6 +1448,7 @@ pub(crate) mod tests {
             ssh_key: None,
             ssh_runner: Default::default(),
             link_reads: Default::default(),
+            spectral_reads: Default::default(),
         });
         (state, engine_rx, dir)
     }
@@ -1890,6 +1895,7 @@ pub(crate) mod tests {
         assert_eq!(get(&app, "/api/backups/file/apctl-0.1.0-20260101-000000.apb").await.status(), StatusCode::FORBIDDEN);
         assert_eq!(get(&app, "/api/captures/1/file").await.status(), StatusCode::FORBIDDEN, "packet data");
         assert_eq!(get(&app, "/api/clients/00:11:22:33:44:01/link").await.status(), StatusCode::FORBIDDEN, "an SSH login to an AP");
+        assert_eq!(get(&app, "/api/devices/02:00:00:00:00:01/spectral?band=na").await.status(), StatusCode::FORBIDDEN, "likewise");
         // With a login they are served (here: there are no settings yet).
         let (state, _engine, cookie, _dir) = logged_in();
         let app = router(state);

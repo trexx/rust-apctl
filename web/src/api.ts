@@ -1548,6 +1548,42 @@ export const useLinkDetail = (mac: Mac, enabled: boolean) =>
     refetchIntervalInBackground: false,
   });
 
+/** One bin of a spectrum read: its centre, and the power in it (dBm) averaged over the read's FFTs and the strongest; null when it read nothing. */
+export interface SpectralBin {
+  mhz: number;
+  avg_dbm: number | null;
+  max_dbm: number | null;
+}
+
+/** One read of an AP radio's spectrum: the block measured (MHz) and its bins. */
+export interface Sweep {
+  primary_mhz: number;
+  centre_mhz: number;
+  start_mhz: number;
+  end_mhz: number;
+  samples: number;
+  noise_floor: number | null;
+  bins: SpectralBin[];
+}
+
+export interface SpectralRead {
+  ap_mac: Mac;
+  band: string;
+  at: number;
+  sweep: Sweep;
+}
+
+/** An AP radio's spectrum, read over SSH every second while `enabled` (every 10 s while it can't be); on 5 GHz of another 80 MHz block when `centre` is given. */
+export const useSpectral = (mac: Mac, band: string, centre: number | null, enabled: boolean) =>
+  useQuery({
+    queryKey: ["spectral", mac, band, centre],
+    queryFn: getting<SpectralRead>(`/api/devices/${mac}/spectral?band=${band}${centre === null ? "" : `&centre=${centre}`}`),
+    enabled,
+    retry: false,
+    refetchInterval: (q) => (q.state.status === "error" ? 10_000 : 1_000),
+    refetchIntervalInBackground: false,
+  });
+
 /** A client's block, lock and own speed limit, from the settings. */
 export type ClientControls = Pick<ClientDetail, "blocked" | "locked_to" | "usergroup_id">;
 

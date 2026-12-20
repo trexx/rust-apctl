@@ -27,6 +27,7 @@ anything.
 
 - [How to capture an AP's traffic](packet-capture.md)
 - [How to read a client's link detail](link-detail.md)
+- [How to watch a radio's spectrum](spectrum-analyser.md)
 
 ## Keeping it running
 

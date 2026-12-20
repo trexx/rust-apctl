@@ -1,0 +1,58 @@
+# How to watch a radio's spectrum
+
+The channel scan shows how busy each channel was when an AP last scanned it. The spectrum
+analyser shows what one AP's radio hears right now, across its channels: Wi-Fi from
+your own and neighbouring networks, and other things on the band, such as a microwave
+oven, a video sender or a baby monitor. This guide watches one radio. It needs apctl in
+active mode, and a login. It has been checked on the U6-Mesh only; other models say so.
+
+## Before you start
+
+apctl reads the spectrum over SSH, as it reads [a client's link detail](link-detail.md).
+In **Settings → Site → SSH access to the APs**:
+
+- **SSH** must be on.
+- apctl logs in with its own key when **apctl's key** is on, else with the site's SSH
+  password, so password logins must be on unless apctl's key is.
+
+## Watch it
+
+1. Open **Radios → Environment** and pick the band.
+2. In **Spectrum analyser**, pick the AP. On 5 GHz, pick **Its own channels** for the
+   80 MHz block the radio serves, or another 80 MHz block to listen on.
+3. Press **Start**. The chart fills within a few seconds and is read again every second
+   while it stays open.
+4. Press **Stop**, or leave the page, when you are done.
+
+Nothing is read until you press **Start**: opening the page alone does not log in to the AP.
+
+## What it shows
+
+The radio measures the power in 64 slices of its block: 20 MHz on 2.4 GHz (its channel),
+80 MHz on 5 GHz. Each read is 50 of these measurements.
+
+- **The chart**: each slice's power in dBm, in the latest read (solid) and the strongest
+  since you pressed Start (dashed). On 5 GHz the radio's own 20 MHz channel is shaded.
+  A slice holds part of a signal's power, so a network heard at −60 dBm reads lower in
+  each slice it covers.
+- **The waterfall** under it: each read one row, newest at the top, more strongly
+  coloured where stronger. A signal that comes and goes (a microwave oven, a device that
+  sends now and then) shows as a broken column; a steady one as a solid column.
+- **The noise floor**: what the radio reports for the whole block.
+
+The radio's measurement is coarse. A quiet band reads near the bottom of its range,
+around −115 dBm a slice, and small changes there mean little.
+
+## What it costs the AP
+
+Each read is one run of the AP's `spectraltool`. It writes its measurements to a file in
+`/tmp/apctl` (in RAM, not the AP's flash), which apctl reads and deletes. Clients stay
+connected, including when the radio listens on another 5 GHz block. Its CPU cost has not
+been measured yet. apctl keeps one SSH session per AP open while it reads and closes it
+2 minutes after the last read. Several pages open on one radio share one read.
+
+## If it can't be read
+
+The panel says why and tries again every 10 s. Besides the reasons
+[link detail](link-detail.md#if-it-cant-be-read) gives, apctl doesn't read a radio
+that is off, or an AP that is scanning, capturing packets or updating its firmware.

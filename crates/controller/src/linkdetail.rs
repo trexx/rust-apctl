@@ -7,22 +7,17 @@
 //! reads of one client are shared: one within [`FRESH`] of the last gets that one, so
 //! several pages open on a client cost the AP one read.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::State;
 use inform::Mac;
 use serde::Serialize;
 use serde_json::{Value, json};
-use tokio::time::Instant;
 
 use crate::api::{ApiError, AppState, Json, MacPath};
 
 /// How long one read answers for: the driver's figures move about once a second.
 const FRESH: Duration = Duration::from_millis(1500);
-/// How long a client's last read is kept with no page asking for it.
-const KEPT: Duration = Duration::from_secs(60);
 
 /// A client's link as `apstats` reads it. Totals count from when the driver began
 /// counting the client (its association); the rest are current values.
@@ -174,17 +169,8 @@ fn ack_chain(line: &str) -> Option<Chain> {
     Some(Chain { chain: chain.trim().parse().ok()?, rssi, snr })
 }
 
-/// The last read of each client, shared by the pages asking for it.
-#[derive(Default)]
-pub struct Reads {
-    clients: Mutex<HashMap<Mac, Arc<tokio::sync::Mutex<Option<Read>>>>>,
-}
-
-#[derive(Clone)]
-struct Read {
-    at: Instant,
-    answer: Result<Value, String>,
-}
+/// The last read of each client on its AP, shared by the pages asking for it.
+pub type Reads = crate::sshrun::Shared<(Mac, Mac)>;
 
 /// GET /api/clients/{mac}/link: the client's link detail from its AP, as `{ ap_mac, at, link }`
 /// (`at` in seconds since the epoch); 409 with why when it can't be read (SSH off on
@@ -198,26 +184,15 @@ pub async fn get(State(s): State<AppState>, MacPath(mac): MacPath) -> Result<Jso
         }
         view.sample.ap_mac
     };
-    let slot = {
-        let mut clients = s.link_reads.clients.lock().unwrap();
-        // Those no page asked for in a while go (one being read is held elsewhere too).
-        clients.retain(|m, r| *m == mac || Arc::strong_count(r) > 1 || r.try_lock().is_ok_and(|r| r.as_ref().is_some_and(|r| r.at.elapsed() < KEPT)));
-        clients.entry(mac).or_default().clone()
-    };
-    let mut last = slot.lock().await;
-    let fresh = last.as_ref().filter(|r| r.at.elapsed() < FRESH && r.answer.as_ref().is_ok_and(|v| v["ap_mac"] == json!(ap)));
-    let answer = match fresh {
-        Some(r) => r.answer.clone(),
-        None => {
+    let answer = s
+        .link_reads
+        .get((mac, ap), FRESH, || async {
             // Its errors with its output: one (a client the AP doesn't list) exits 0.
-            let answer = s.ssh_runner.run(&s, ap, "link detail needs", &format!("apstats -s -m {mac} 2>&1")).await.and_then(|out| {
-                let link = parse(&out)?;
-                Ok(json!({ "ap_mac": ap, "at": crate::clock::now_ts(), "link": link }))
-            });
-            *last = Some(Read { at: Instant::now(), answer: answer.clone() });
-            answer
-        }
-    };
+            let out = s.ssh_runner.run(&s, ap, "link detail needs", &format!("apstats -s -m {mac} 2>&1")).await?;
+            let link = parse(&out)?;
+            Ok(json!({ "ap_mac": ap, "at": crate::clock::now_ts(), "link": link }))
+        })
+        .await;
     answer.map(Json).map_err(ApiError::conflict)
 }
 
@@ -331,7 +306,7 @@ Percentage of RX pkt in TWT session = 0
         let mac = |m: &str| -> Mac { m.parse().unwrap() };
         for (n, connected) in [(1, true), (2, false)] {
             let sample = crate::model::ClientSample { mac: mac(&format!("00:11:22:33:44:0{n}")), ap_mac: mac("02:00:00:00:00:01"), ..Default::default() };
-            s.live.write().unwrap().put_client(crate::engine::ClientView { sample: Arc::new(sample), connected, first_seen: 0, last_seen: 0, assoc_start: None, tx_retry_pct: None });
+            s.live.write().unwrap().put_client(crate::engine::ClientView { sample: std::sync::Arc::new(sample), connected, first_seen: 0, last_seen: 0, assoc_start: None, tx_retry_pct: None });
         }
         let why = |m: &str| {
             let s = s.clone();

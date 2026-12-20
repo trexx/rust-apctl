@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use inform::Mac;
+use serde_json::Value;
 use tokio::time::Instant;
 
 use crate::api::AppState;
@@ -141,6 +142,47 @@ impl Runner {
     async fn is_open(&self, mac: &Mac) -> bool {
         let Some(slot) = self.aps.lock().unwrap().get(mac).cloned() else { return false };
         slot.lock().await.open.is_some()
+    }
+}
+
+/// The last good answer of each read (by key), shared by the pages asking for it: one asked
+/// within its freshness of the last gets that one, so several pages cost the AP one run.
+/// Failures are not shared: each page asking gets its own try.
+pub struct Shared<K> {
+    reads: Mutex<HashMap<K, Arc<tokio::sync::Mutex<Option<Answer>>>>>,
+}
+
+/// A read's answer, and when it was read.
+type Answer = (Instant, Value);
+
+impl<K> Default for Shared<K> {
+    fn default() -> Shared<K> {
+        Shared { reads: Default::default() }
+    }
+}
+
+/// How long a read's answer is kept with no page asking for it.
+const KEPT: Duration = Duration::from_secs(60);
+
+impl<K: Eq + std::hash::Hash + Clone> Shared<K> {
+    /// The answer for `key`: the last one if newer than `fresh`, else `read`'s (waiting for
+    /// one under way for the same key, then taking it).
+    pub async fn get<F: Future<Output = Result<Value, String>>>(&self, key: K, fresh: Duration, read: impl FnOnce() -> F) -> Result<Value, String> {
+        let slot = {
+            let mut reads = self.reads.lock().unwrap();
+            // Those no page asked for in a while go (one being read is held elsewhere too).
+            reads.retain(|k, r| *k == key || Arc::strong_count(r) > 1 || r.try_lock().is_ok_and(|r| r.as_ref().is_some_and(|(at, _)| at.elapsed() < KEPT)));
+            reads.entry(key).or_default().clone()
+        };
+        let mut last = slot.lock().await;
+        if let Some((at, answer)) = last.as_ref()
+            && at.elapsed() < fresh
+        {
+            return Ok(answer.clone());
+        }
+        let answer = read().await?;
+        *last = Some((Instant::now(), answer.clone()));
+        Ok(answer)
     }
 }
 

@@ -1,0 +1,351 @@
+//! A live spectrum analyser for an AP's radio, read over SSH with the firmware's
+//! `spectraltool`: the radio's FFT of what it hears across its channel block (64 bins
+//! over 20 MHz on 2.4 GHz, over 80 MHz on 5 GHz), and on 5 GHz of another 80 MHz block
+//! too (its "agile" mode), with clients staying connected.
+//!
+//! The tool writes its samples to `outFile` in the current folder: apctl runs it in
+//! `/tmp/apctl` (in RAM; the AP's home folder is saved to flash) and deletes the file
+//! after reading it. Each read is [`SAMPLES`] FFTs, summed up per bin as the average
+//! power and the strongest.
+//!
+//! The bins are linear magnitudes; each sample's in-band power (its noise floor plus its
+//! RSSI) is shared across them by their squares, as open-source Atheros spectral tools
+//! do. A quiet band reads near the bottom of the tool's range: bins of 0 to 2.
+
+use std::time::Duration;
+
+use axum::extract::State;
+use inform::Mac;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::api::{ApiError, AppState, Json, MacPath, Query};
+
+/// FFTs per read: about 0.1 s on the AP, and well inside what a command may print.
+const SAMPLES: u32 = 50;
+/// How long one read answers for (several pages share it).
+const FRESH: Duration = Duration::from_millis(800);
+/// The models it was checked on.
+const CHECKED_MODELS: &[&str] = &["U6M"];
+/// The 5 GHz 80 MHz blocks another block may be: their centres, MHz.
+pub const BLOCKS_5GHZ: [u32; 6] = [5210, 5290, 5530, 5610, 5690, 5775];
+
+/// One read: the block measured, and each bin's power.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Sweep {
+    /// The radio's own channel's primary 20 MHz, MHz.
+    pub primary_mhz: u32,
+    /// The block measured: its centre and edges, MHz.
+    pub centre_mhz: u32,
+    pub start_mhz: u32,
+    pub end_mhz: u32,
+    pub samples: u32,
+    /// The noise floor the radio reported, dBm (the samples' average).
+    pub noise_floor: Option<f64>,
+    pub bins: Vec<Bin>,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Bin {
+    /// The bin's centre, MHz.
+    pub mhz: f64,
+    /// The samples' average power, dBm; none when the bin read 0 in all.
+    pub avg_dbm: Option<f64>,
+    /// The strongest sample's, dBm.
+    pub max_dbm: Option<f64>,
+}
+
+/// A bin's running sums over the samples.
+#[derive(Default)]
+struct Acc {
+    mw: f64,
+    max: Option<f64>,
+}
+
+/// What `spectraltool get_samples` wrote to `outFile`, summed up; an error saying why it
+/// can't be.
+pub fn parse(out: &str) -> Result<Sweep, String> {
+    let header = |key: &str| -> Option<i64> {
+        out.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(':')?.trim().parse().ok())
+    };
+    if !out.contains("MACHINE GENERATED FILE") {
+        let first = out.lines().find(|l| !l.trim().is_empty()).unwrap_or_default();
+        return Err(format!("the AP's spectraltool wrote something apctl doesn't know: {}", first.chars().take(160).collect::<String>()));
+    }
+    if header("pwr_format") != Some(0) {
+        return Err("the AP's spectral power format isn't the linear one apctl reads".into());
+    }
+    let khz = |k: &str| header(k).and_then(|v| u32::try_from(v).ok());
+    let (Some(primary_mhz), Some(centre_mhz)) = (khz("primary_frequency"), khz("sscan_cfreq1")) else {
+        return Err("the AP's spectral output names no frequency".into());
+    };
+    // Each sample: `S.No bins reset spans`, then per span `id detectors`, then a line per detector.
+    let mut rows = out.lines().map(str::split_whitespace).map(|w| w.map(str::parse::<i64>).collect::<Result<Vec<_>, _>>()).filter_map(Result::ok).filter(|r| !r.is_empty());
+    // (start, end, bins) of each detector, by start: one detector, or two for 160 MHz.
+    let mut detectors: Vec<(i64, i64, Vec<Acc>)> = Vec::new();
+    let (mut samples, mut floor, mut floors) = (0u32, 0.0, 0u32);
+    while let Some(head) = rows.next() {
+        let [_, _, _, spans] = head[..] else { continue };
+        for _ in 0..spans {
+            let Some(span) = rows.next() else { break };
+            let [_, count] = span[..] else { return Err("the AP's spectral output has a span apctl can't read".into()) };
+            for _ in 0..count {
+                let d = rows.next().ok_or("the AP's spectral output ends inside a sample")?;
+                let (start, end, bins, rssi, nf) = detector(&d).ok_or("the AP's spectral output has a detector apctl can't read")?;
+                let at = match detectors.iter().position(|x| x.0 == start) {
+                    Some(at) => at,
+                    None => {
+                        detectors.push((start, end, (0..bins.len()).map(|_| Acc::default()).collect()));
+                        detectors.len() - 1
+                    }
+                };
+                let acc = &mut detectors[at].2;
+                if acc.len() != bins.len() {
+                    return Err("the AP's spectral samples differ in size".into());
+                }
+                // The in-band power, shared across the bins by their squares.
+                let total = (nf + rssi) as f64;
+                let squares: f64 = bins.iter().map(|&b| (b * b) as f64).sum();
+                for (a, &b) in acc.iter_mut().zip(&bins) {
+                    if b > 0 {
+                        let dbm = total + 20.0 * (b as f64).log10() - 10.0 * squares.log10();
+                        a.mw += 10f64.powf(dbm / 10.0);
+                        a.max = Some(a.max.map_or(dbm, |m| m.max(dbm)));
+                    }
+                }
+                floor += nf as f64;
+                floors += 1;
+            }
+        }
+        samples += 1;
+    }
+    if detectors.is_empty() {
+        return Err("the AP's spectral output has no samples".into());
+    }
+    detectors.sort_by_key(|d| d.0);
+    let tenth = |v: f64| (v * 10.0).round() / 10.0;
+    let bins = detectors
+        .iter()
+        .flat_map(|(start, end, acc)| {
+            let step = (end - start) as f64 / acc.len() as f64;
+            acc.iter().enumerate().map(move |(i, a)| Bin {
+                mhz: *start as f64 + (i as f64 + 0.5) * step,
+                avg_dbm: (a.mw > 0.0).then(|| tenth(10.0 * (a.mw / samples as f64).log10())),
+                max_dbm: a.max.map(tenth),
+            })
+        })
+        .collect();
+    let (start_mhz, end_mhz) = (detectors[0].0, detectors.iter().map(|d| d.1).max().unwrap_or(detectors[0].1));
+    Ok(Sweep {
+        primary_mhz,
+        centre_mhz,
+        start_mhz: start_mhz as u32,
+        end_mhz: end_mhz as u32,
+        samples,
+        noise_floor: (floors > 0).then(|| tenth(floor / floors as f64)),
+        bins,
+    })
+}
+
+/// A detector's line: `id start end P [LEB_start] A B Q [REB_start] [P edge bins] bins(A..=B)
+/// [Q edge bins] timestamp RSSI NF ...`: its start and end (MHz), bins, RSSI and noise floor.
+fn detector(f: &[i64]) -> Option<(i64, i64, Vec<i64>, i64, i64)> {
+    let (start, end, left) = (*f.get(1)?, *f.get(2)?, *f.get(3)?);
+    let mut i = 4 + usize::from(left > 0);
+    let (a, b, right) = (*f.get(i)?, *f.get(i + 1)?, *f.get(i + 2)?);
+    i += 3 + usize::from(right > 0) + usize::try_from(left).ok()?;
+    let n = usize::try_from(b - a + 1).ok().filter(|n| (1..=1024).contains(n))?;
+    let bins = f.get(i..i + n)?.to_vec();
+    i += n + usize::try_from(right).ok()?;
+    // After the bins: timestamp, RSSI, noise floor.
+    let (rssi, nf) = (*f.get(i + 1)?, *f.get(i + 2)?);
+    let sane = end > start && bins.iter().all(|&b| (0..=255).contains(&b)) && (-130..=-40).contains(&nf) && (-20..=100).contains(&rssi);
+    sane.then_some((start, end, bins, rssi, nf))
+}
+
+/// The shell command that reads `samples` FFTs on radio `ifname` (of block `centre` when
+/// given): in `/tmp/apctl`, printing the tool's file (deleted after), or its messages and
+/// a failure.
+fn command(ifname: &str, centre: Option<u32>, samples: u32) -> String {
+    let agile = match centre {
+        Some(c) => format!("spectraltool -i {ifname} -a frequency {c} > log 2>&1 || {{ cat log; rm -f log; exit 1; }}; "),
+        None => String::new(),
+    };
+    let a = if centre.is_some() { "-a " } else { "" };
+    format!(
+        "mkdir -p /tmp/apctl && cd /tmp/apctl && rm -f outFile log && {agile}spectraltool -i {ifname} {a}get_samples {samples} > log 2>&1; \
+         if [ $? -ne 0 ] || [ ! -s outFile ]; then cat log; rm -f outFile log; exit 1; fi; cat outFile; rm -f outFile log"
+    )
+}
+
+#[derive(Deserialize)]
+pub struct SpectralQuery {
+    /// `ng` or `na`.
+    band: String,
+    /// On 5 GHz: another 80 MHz block's centre (one of [`BLOCKS_5GHZ`]).
+    centre: Option<u32>,
+}
+
+/// The shared reads, by AP, band and block.
+pub type Reads = crate::sshrun::Shared<(Mac, String, Option<u32>)>;
+
+/// The radio's interface on the AP (`wifi0`), if it may be read now; else why not.
+fn radio(s: &AppState, mac: &Mac, band: &str) -> Result<String, String> {
+    let live = s.live.read().unwrap();
+    let d = live.devices.get(mac).ok_or("unknown AP")?;
+    if !d.online {
+        return Err("the AP is offline".into());
+    }
+    let p = live.raw_informs.get(mac).ok_or("no report from the AP yet")?;
+    // Each takes the radios off their channels, or reads them too.
+    if live.scans.contains_key(mac) || crate::fullscan::scanning(&live, mac) || crate::fullscan::under_way(&live, mac) {
+        return Err("the AP is scanning".into());
+    }
+    if live.captures.capturing(mac) {
+        return Err("the AP is capturing packets".into());
+    }
+    if live.firmware.has(mac) {
+        return Err("the AP is updating its firmware".into());
+    }
+    if !CHECKED_MODELS.contains(&p["model"].as_str().unwrap_or("")) {
+        return Err("the spectrum analyser isn't checked on this model".into());
+    }
+    let r = p["radio_table"].as_array().into_iter().flatten().find(|r| r["radio"].as_str() == Some(band)).ok_or("the AP has no radio on that band")?;
+    if r["channel"].as_i64().unwrap_or(0) == 0 {
+        return Err("the AP's radio on that band is off".into());
+    }
+    let name = r["name"].as_str().filter(|n| n.len() <= 8 && n.starts_with("wifi") && n[4..].chars().all(|c| c.is_ascii_digit()));
+    name.map(str::to_string).ok_or_else(|| "the AP doesn't name its radio".into())
+}
+
+/// GET /api/devices/{mac}/spectral?band=na[&centre=5290]: one read of the radio's spectrum,
+/// as `{ ap_mac, band, at, sweep }` (`at` in seconds since the epoch); 409 with why when it
+/// can't be read (SSH off on the site, the AP scanning or capturing, its radio off).
+pub async fn get(State(s): State<AppState>, MacPath(mac): MacPath, Query(q): Query<SpectralQuery>) -> Result<Json<Value>, ApiError> {
+    if !matches!(q.band.as_str(), "ng" | "na") {
+        return Err(ApiError::bad("band is ng or na"));
+    }
+    if let Some(c) = q.centre
+        && (q.band != "na" || !BLOCKS_5GHZ.contains(&c))
+    {
+        return Err(ApiError::bad(format!("another block is one of the 5 GHz 80 MHz blocks: {BLOCKS_5GHZ:?} MHz")));
+    }
+    let ifname = radio(&s, &mac, &q.band).map_err(ApiError::conflict)?;
+    let (band, centre) = (q.band.clone(), q.centre);
+    s.spectral_reads
+        .get((mac, q.band, q.centre), FRESH, || async {
+            let out = s.ssh_runner.run(&s, mac, "the spectrum analyser needs", &command(&ifname, centre, SAMPLES)).await?;
+            let sweep = parse(&out)?;
+            Ok(json!({ "ap_mac": mac, "band": band, "at": crate::clock::now_ts(), "sweep": sweep }))
+        })
+        .await
+        .map(Json)
+        .map_err(ApiError::conflict)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `outFile` as a U6-Mesh (8.9.6) writes it, cut down: the header's lines apctl reads
+    /// and some it doesn't, the column legend, and two samples of a made-up 8-bin detector.
+    const SAMPLE: &str = "***** THIS IS A MACHINE GENERATED FILE, DO NOT EDIT *****
+
+version: 314161
+mode: 0
+primary_frequency: 2462
+operating_channel_cfreq1: 2462
+sscan_cfreq1: 2462
+operating_channel_width: 0
+mac_address: 02:00:00:00:00:06
+pwr_format: 0
+bin_scale: 1
+
+S.No   Num-FFT-Bins  target_reset_count  num_freq_spans(M)
+   Span_id0 Span_id0_num_det(X)
+      Detector_id0   start_freq   end_freq   LEB_num(P)   [LEB_start]   start_bin_idx(A)   end_bin_idx(B)   bin(A) ...   Timestamp   RSSI   NF
+       ...
+0   8   0   1
+   0   1
+      0  2452   2472  0  0   7  0  0   0   1   2   4   2   0   1   1509354967   9  -102   47  0   1  1509354967   0  1509354743   0  0
+1   8   0   1
+   0   1
+      0  2452   2472  0  0   7  0  0   0   1   2   2   0   0   0   1509355000   9  -102   47  0   1  1509355000   0  1509354967   0  0
+";
+
+    #[test]
+    fn spectral_samples_are_summed_up_per_bin() {
+        let sweep = parse(SAMPLE).unwrap();
+        assert_eq!((sweep.primary_mhz, sweep.centre_mhz, sweep.start_mhz, sweep.end_mhz, sweep.samples, sweep.noise_floor), (2462, 2462, 2452, 2472, 2, Some(-102.0)));
+        assert_eq!(sweep.bins.len(), 8);
+        // 2.5 MHz a bin, by their centres.
+        assert_eq!(sweep.bins.iter().map(|b| b.mhz).collect::<Vec<_>>(), [2453.25, 2455.75, 2458.25, 2460.75, 2463.25, 2465.75, 2468.25, 2470.75]);
+        // -93 dBm in all in each. Sample 0's bins 0 0 1 2 4 2 0 1 (squares 26), sample 1's
+        // 0 0 1 2 2 0 0 0 (squares 9). A bin's dBm: -93 + 20 log(bin) - 10 log(squares).
+        let dbm = |bin: f64, squares: f64| -93.0 + 20.0 * bin.log10() - 10.0 * squares.log10();
+        let tenth = |v: f64| (v * 10.0).round() / 10.0;
+        // The strongest: sample 0's 4.
+        assert_eq!(sweep.bins[4].max_dbm, Some(tenth(dbm(4.0, 26.0))));
+        // The average of the two, in mW.
+        let avg = 10.0 * ((10f64.powf(dbm(4.0, 26.0) / 10.0) + 10f64.powf(dbm(2.0, 9.0) / 10.0)) / 2.0).log10();
+        assert_eq!(sweep.bins[4].avg_dbm, Some(tenth(avg)));
+        // Nothing in either sample: none.
+        assert_eq!((sweep.bins[0].avg_dbm, sweep.bins[0].max_dbm), (None, None));
+        // In one sample of two: 3 dB under it on average.
+        assert_eq!(sweep.bins[7].max_dbm, Some(tenth(dbm(1.0, 26.0))));
+        assert_eq!(sweep.bins[7].avg_dbm, Some(tenth(dbm(1.0, 26.0) - 10.0 * 2f64.log10())));
+    }
+
+    #[test]
+    fn spectral_output_apctl_cant_read_is_an_error() {
+        assert!(parse("Spectral scan feature is disabled for wifi0\n").unwrap_err().contains("Spectral scan feature is disabled"));
+        assert!(parse(&SAMPLE.replace("pwr_format: 0", "pwr_format: 1")).unwrap_err().contains("power format"));
+        let header_only = SAMPLE.split("0   8   0   1").next().unwrap();
+        assert!(parse(header_only).unwrap_err().contains("no samples"));
+        // A detector line cut short.
+        assert!(parse(&SAMPLE.replace("2   0   1   1509354967   9  -102   47  0   1  1509354967   0  1509354743   0  0", "2   0   1")).unwrap_err().contains("detector"));
+    }
+
+    #[test]
+    fn the_command_runs_in_tmp_and_leaves_nothing() {
+        let own = command("wifi0", None, 50);
+        assert!(own.starts_with("mkdir -p /tmp/apctl && cd /tmp/apctl && "), "{own}");
+        assert!(own.contains("spectraltool -i wifi0 get_samples 50 > log 2>&1;") && own.ends_with("cat outFile; rm -f outFile log"), "{own}");
+        let agile = command("wifi1", Some(5290), 50);
+        assert!(agile.contains("spectraltool -i wifi1 -a frequency 5290 > log 2>&1 || { cat log; rm -f log; exit 1; }; spectraltool -i wifi1 -a get_samples 50"), "{agile}");
+    }
+
+    /// The captures kept outside the repository (APCTL_TESTDATA), when there.
+    #[test]
+    fn real_spectral_output_is_read() {
+        let Some(dir) = crate::model::tests::fixtures().map(|d| d.parent().unwrap().join("spectral-2026-12-20-u6m-8.9.6")).filter(|d| d.exists()) else { return };
+        let read = |name: &str| parse(&std::fs::read_to_string(dir.join(format!("{name}.outFile"))).unwrap()).unwrap();
+        let ng = read("wifi0");
+        assert_eq!((ng.primary_mhz, ng.start_mhz, ng.end_mhz, ng.samples, ng.bins.len()), (2462, 2452, 2472, 10, 64));
+        // A Wi-Fi signal on the channel: stronger in the middle than at the edges.
+        let middle = ng.bins[24..40].iter().filter_map(|b| b.avg_dbm).fold(f64::MIN, f64::max);
+        let edge = ng.bins[..8].iter().filter_map(|b| b.avg_dbm).fold(f64::MIN, f64::max);
+        assert!(middle > edge + 3.0, "{middle} {edge}");
+        let na = read("wifi1");
+        assert_eq!((na.primary_mhz, na.centre_mhz, na.start_mhz, na.end_mhz, na.bins.len(), na.noise_floor), (5240, 5210, 5170, 5250, 64, Some(-108.0)));
+        let agile = read("wifi1-agile-5290");
+        assert_eq!((agile.primary_mhz, agile.centre_mhz, agile.start_mhz, agile.end_mhz), (5240, 5290, 5250, 5330));
+        assert_eq!(read("wifi1-after").samples, 3);
+    }
+
+    #[tokio::test]
+    async fn only_a_known_ap_with_the_radio_on_is_read_and_only_another_5ghz_block() {
+        let (s, _rx, _dir) = crate::api::tests::state();
+        let mac: Mac = "02:00:00:00:00:01".parse().unwrap();
+        let why = |q: &str| {
+            let s = s.clone();
+            let q: SpectralQuery = serde_json::from_value(serde_json::from_str(q).unwrap()).unwrap();
+            async move { get(State(s), MacPath(mac), Query(q)).await.err().map(|ApiError(status, why)| (status.as_u16(), why)) }
+        };
+        assert_eq!(why(r#"{"band":"na","centre":5290}"#).await.unwrap().1, "unknown AP", "checked after the query");
+        assert_eq!(why(r#"{"band":"ax"}"#).await.unwrap().0, 400);
+        assert_eq!(why(r#"{"band":"ng","centre":5290}"#).await.unwrap().0, 400, "2.4 GHz has no other block");
+        assert_eq!(why(r#"{"band":"na","centre":5300}"#).await.unwrap().0, 400);
+        assert_eq!(why(r#"{"band":"na"}"#).await, Some((409, "unknown AP".into())));
+    }
+}

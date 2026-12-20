@@ -2552,6 +2552,7 @@ mod tests {
                 ssh_key: None,
                 ssh_runner: Default::default(),
                 link_reads: Default::default(),
+                spectral_reads: Default::default(),
             });
             (s, base, t)
         }

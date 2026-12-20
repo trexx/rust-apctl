@@ -34,6 +34,7 @@ mod settings;
 mod shadow;
 mod site;
 mod ssh;
+mod spectral;
 mod sshrun;
 mod stun;
 mod store;
@@ -460,7 +461,7 @@ async fn serve(args: ServeArgs) -> Result<u8> {
     let state = api::AppState::new(api::AppStateInner {
         backups, active, writer: writer.clone(), store, vendors, renderer, auth, engine: in_tx.clone(), live, tx: api::live_json(&live_tx), started: clock::now_ts(),
         source: source_desc, inform_url, syslog_listen: syslog_listen.map(|a| a.port()), keys, memo: Default::default(), clock: api_clock, threats: threat_state,
-        exit: Default::default(), uploads, ssh_key, ssh_runner: Default::default(), link_reads: Default::default(),
+        exit: Default::default(), uploads, ssh_key, ssh_runner: Default::default(), link_reads: Default::default(), spectral_reads: Default::default(),
     });
     channelai::schedule(state.clone());
     packetcap::spawn_prune(state.clone());

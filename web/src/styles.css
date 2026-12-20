@@ -948,6 +948,38 @@ input.search {
   fill: color-mix(in srgb, var(--c-orange) 30%, transparent);
   stroke: var(--c-orange);
 }
+/* The spectrum analyser (SpectrumAnalyser.tsx): its lines over the occupancy chart's axes. */
+.spectral-now {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 2;
+  stroke-linejoin: round;
+}
+.spectral-peak {
+  fill: none;
+  stroke: var(--text-muted);
+  stroke-width: 1.5;
+  stroke-dasharray: 4 3;
+}
+.spectral-cursor {
+  stroke: var(--text-muted);
+  stroke-width: 1;
+}
+.spectral-own,
+.spectral-own-key {
+  fill: color-mix(in srgb, var(--accent) 8%, transparent);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
+}
+/* Lined up under the chart's plot (its 40 and 8 of 900 units either side). */
+.spectral-waterfall {
+  display: block;
+  margin: 8px 0 0 calc(100% * 40 / 900);
+  width: calc(100% * 852 / 900);
+  height: 120px;
+  image-rendering: pixelated;
+  border: 1px solid var(--border);
+}
 .legend {
   display: flex;
   align-items: center;
