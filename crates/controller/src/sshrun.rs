@@ -29,9 +29,10 @@ const HOLD_OFF: Duration = Duration::from_secs(60);
 /// takes longer most likely went to an AP that is gone.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The sessions open, per AP.
+/// The sessions open, per AP (a clone is the same runner).
+#[derive(Clone)]
 pub struct Runner {
-    aps: Mutex<HashMap<Mac, Arc<tokio::sync::Mutex<Slot>>>>,
+    aps: Arc<Mutex<HashMap<Mac, Arc<tokio::sync::Mutex<Slot>>>>>,
     /// [`COMMAND_TIMEOUT`] (shorter in tests).
     timeout: Duration,
 }
@@ -63,11 +64,20 @@ impl Runner {
     /// Runs `cmd` on the AP and returns what it printed. `what` names the feature in a
     /// refusal ("link detail needs"). The error is for the page: why it could not run.
     pub async fn run(&self, s: &AppState, mac: Mac, what: &str, cmd: &str) -> Result<String, String> {
-        self.run_on(s, mac, || ssh::target(s, &mac, what), cmd).await
+        let (st, what) = (s.clone(), what.to_string());
+        self.run_on(s, mac, move || ssh::target(&st, &mac, &what), cmd).await
     }
 
-    /// [`run`](Self::run) on the target `target` gives, read with the AP's slot held.
-    async fn run_on(&self, s: &AppState, mac: Mac, target: impl FnOnce() -> Result<ssh::Target, String>, cmd: &str) -> Result<String, String> {
+    /// [`run`](Self::run) on the target `target` gives. It runs to its end even when the
+    /// page asking goes (its request dropped): the AP's slot stays held until then, so the
+    /// next command on the AP never starts beside one still running there.
+    async fn run_on(&self, s: &AppState, mac: Mac, target: impl FnOnce() -> Result<ssh::Target, String> + Send + 'static, cmd: &str) -> Result<String, String> {
+        let (runner, s, cmd) = (self.clone(), s.clone(), cmd.to_string());
+        tokio::spawn(async move { runner.run_held(&s, mac, target, &cmd).await }).await.unwrap_or_else(|e| Err(format!("the SSH command failed: {e}")))
+    }
+
+    /// [`run_on`](Self::run_on)'s run, with the AP's slot held.
+    async fn run_held(&self, s: &AppState, mac: Mac, target: impl FnOnce() -> Result<ssh::Target, String>, cmd: &str) -> Result<String, String> {
         let held = self.aps.lock().unwrap().entry(mac).or_default().clone();
         let mut slot = held.lock().await;
         // Checked with the slot held: a refusal closes what is open.
@@ -230,13 +240,13 @@ mod tests {
         let (port, connections) = serve_counting(vec![ed25519_key()], None).await;
         let (runner, mac): (Runner, Mac) = (Runner::default(), "02:00:00:00:00:01".parse().unwrap());
         for _ in 0..3 {
-            assert_eq!(runner.run_on(&s, mac, || target(port, "runs"), "apstats -s -m x").await.unwrap(), "ran apstats -s -m x");
+            assert_eq!(runner.run_on(&s, mac, move || target(port, "runs"), "apstats -s -m x").await.unwrap(), "ran apstats -s -m x");
         }
         assert_eq!(connections.load(Ordering::Relaxed), 1, "one session");
         // The site turning SSH off: refused, and the session closed.
         assert_eq!(runner.run_on(&s, mac, || Err("SSH to the APs is off".into()), "x").await.unwrap_err(), "SSH to the APs is off");
         assert!(!runner.is_open(&mac).await);
-        runner.run_on(&s, mac, || target(port, "runs"), "x").await.unwrap();
+        runner.run_on(&s, mac, move || target(port, "runs"), "x").await.unwrap();
         assert_eq!(connections.load(Ordering::Relaxed), 2, "a new one");
         // Idle for long enough: closed.
         tokio::time::pause();
@@ -258,32 +268,47 @@ mod tests {
         let (runner, mac): (Runner, Mac) = (Runner::default(), "02:00:00:00:00:01".parse().unwrap());
         // Each command is followed by the AP ending the session: the next runs on a new one.
         for n in 1..=3 {
-            assert_eq!(runner.run_on(&s, mac, || target(port, "drops"), "x").await.unwrap(), "ran x");
+            assert_eq!(runner.run_on(&s, mac, move || target(port, "drops"), "x").await.unwrap(), "ran x");
             assert_eq!(connections.load(Ordering::Relaxed), n);
         }
         // A login the AP refuses: not tried again for a while.
         let (strict, tries) = serve_counting(vec![ed25519_key()], Some(ed25519_key().public_key().clone())).await;
         let other: Mac = "02:00:00:00:00:02".parse().unwrap();
         for _ in 0..3 {
-            let refused = runner.run_on(&s, other, || target(strict, "runs"), "x").await.unwrap_err();
+            let refused = runner.run_on(&s, other, move || target(strict, "runs"), "x").await.unwrap_err();
             assert!(refused.contains("refused the logins"), "{refused}");
         }
         assert_eq!(tries.load(Ordering::Relaxed), 1, "held off");
         // A command that doesn't finish: its session isn't kept.
         let quick = Runner { timeout: Duration::from_millis(300), ..Runner::default() };
-        let hung = quick.run_on(&s, mac, || target(port, "hangs"), "x").await.unwrap_err();
+        let hung = quick.run_on(&s, mac, move || target(port, "hangs"), "x").await.unwrap_err();
         assert!(hung.contains("in time"), "{hung}");
         assert!(!quick.is_open(&mac).await);
-        quick.run_on(&s, mac, || target(port, "runs"), "x").await.unwrap();
+        quick.run_on(&s, mac, move || target(port, "runs"), "x").await.unwrap();
         assert!(quick.is_open(&mac).await);
-        assert!(quick.run_on(&s, mac, || target(port, "runs"), "hang").await.unwrap_err().contains("in time"), "on a kept session too");
+        assert!(quick.run_on(&s, mac, move || target(port, "runs"), "hang").await.unwrap_err().contains("in time"), "on a kept session too");
         assert!(!quick.is_open(&mac).await);
         // Output cut short: not a result (and on a kept session, tried once more on a new one).
-        let cut = runner.run_on(&s, mac, || target(port, "cuts"), "x").await.unwrap_err();
+        let cut = runner.run_on(&s, mac, move || target(port, "cuts"), "x").await.unwrap_err();
         assert!(cut.contains("ended before the command did"), "{cut}");
         // A command the AP refuses is the command's error, run once.
-        let refused = runner.run_on(&s, mac, || target(port, "refuses"), "x").await.unwrap_err();
+        let refused = runner.run_on(&s, mac, move || target(port, "refuses"), "x").await.unwrap_err();
         assert!(refused.contains("refused"), "{refused}");
+    }
+
+    #[tokio::test]
+    async fn a_command_whose_caller_goes_runs_to_its_end_before_the_next() {
+        let (s, _rx, _dir) = crate::api::tests::state();
+        let (port, _) = serve_counting(vec![ed25519_key()], None).await;
+        let quick = Runner { timeout: Duration::from_millis(400), ..Runner::default() };
+        let mac: Mac = "02:00:00:00:00:01".parse().unwrap();
+        let started = Instant::now();
+        // The page asking goes 50 ms in, the command still running on the AP.
+        let gone = tokio::time::timeout(Duration::from_millis(50), quick.run_on(&s, mac, move || target(port, "hangs"), "x")).await;
+        assert!(gone.is_err());
+        // The next waits for it to end (here: its time limit).
+        assert_eq!(quick.run_on(&s, mac, move || target(port, "runs"), "y").await.unwrap(), "ran y");
+        assert!(started.elapsed() >= Duration::from_millis(400), "{:?}", started.elapsed());
     }
 
     #[tokio::test]

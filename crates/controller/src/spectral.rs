@@ -248,11 +248,12 @@ fn radio(s: &AppState, mac: &Mac, band: &str) -> Result<String, String> {
     if !CHECKED_MODELS.contains(&p["model"].as_str().unwrap_or("")) {
         return Err("the spectrum analyser isn't checked on this model".into());
     }
-    let r = p["radio_table"].as_array().into_iter().flatten().find(|r| r["radio"].as_str() == Some(band)).ok_or("the AP has no radio on that band")?;
-    if r["channel"].as_i64().unwrap_or(0) == 0 {
-        return Err("the AP's radio on that band is off".into());
+    // Its channel as the AP's networks report it (the inform's radio_table has none).
+    let r = d.snapshot.radios.iter().find(|r| r.radio == band).ok_or("the AP has no radio on that band")?;
+    if r.channel.unwrap_or(0) == 0 {
+        return Err("the AP's radio on that band is off, or has no network on it".into());
     }
-    let name = r["name"].as_str().filter(|n| n.len() <= 8 && n.starts_with("wifi") && n[4..].chars().all(|c| c.is_ascii_digit()));
+    let name = r.name.as_deref().filter(|n| n.len() <= 8 && n.starts_with("wifi") && n[4..].chars().all(|c| c.is_ascii_digit()));
     name.map(str::to_string).ok_or_else(|| "the AP doesn't name its radio".into())
 }
 
@@ -404,5 +405,36 @@ S.No   Num-FFT-Bins  target_reset_count  num_freq_spans(M)
         assert_eq!(why(r#"{"band":"ng","centre":5290}"#).await.unwrap().0, 400, "2.4 GHz has no other block");
         assert_eq!(why(r#"{"band":"na","centre":5300}"#).await.unwrap().0, 400);
         assert_eq!(why(r#"{"band":"na"}"#).await, Some((409, "unknown AP".into())));
+    }
+
+    #[test]
+    fn the_radio_is_named_and_its_channel_read_as_the_ap_reports_them() {
+        let (s, _rx, _dir) = crate::api::tests::state();
+        let mac: Mac = "02:00:00:00:00:01".parse().unwrap();
+        // As a U6-Mesh reports it: the radios' names in radio_table, their channels only in
+        // vap_table; no network on 2.4 GHz here.
+        let inform = json!({
+            "mac": "02:00:00:00:00:01", "model": "U6M",
+            "radio_table": [{ "name": "wifi0", "radio": "ng" }, { "name": "wifi1", "radio": "na" }],
+            "vap_table": [{ "name": "wifi1ap1", "radio": "na", "channel": 48, "bssid": "02:00:00:00:00:11", "essid": "Home", "usage": "user" }],
+        });
+        crate::packetcap::tests::heard(&mut s.live.write().unwrap(), mac, inform);
+        assert_eq!(radio(&s, &mac, "na"), Ok("wifi1".to_string()));
+        assert!(radio(&s, &mac, "ng").unwrap_err().contains("off, or has no network"));
+        s.live.write().unwrap().devices.get_mut(&mac).unwrap().online = false;
+        assert_eq!(radio(&s, &mac, "na"), Err("the AP is offline".to_string()));
+    }
+
+    /// The real informs kept outside the repository (APCTL_TESTDATA), when there: their
+    /// radios' channels come from their networks.
+    #[test]
+    fn a_real_aps_radios_are_read() {
+        let Some(dir) = crate::model::tests::fixtures().map(|d| d.parent().unwrap().join("2026-10-12-u6m-8.8.11")).filter(|d| d.exists()) else { return };
+        let file = std::fs::read_dir(&dir).unwrap().filter_map(Result::ok).map(|e| e.path()).filter(|p| p.to_string_lossy().ends_with("_inform.json")).min().unwrap();
+        let inform: Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+        let snapshot = crate::model::parse(1000, &inform).unwrap();
+        let on = |band: &str| snapshot.radios.iter().find(|r| r.radio == band).map(|r| (r.name.clone(), r.channel));
+        assert_eq!(on("ng"), Some((Some("wifi0".into()), Some(11))));
+        assert_eq!(on("na"), Some((Some("wifi1".into()), Some(48))));
     }
 }
