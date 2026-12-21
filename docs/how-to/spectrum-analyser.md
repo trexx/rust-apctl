@@ -19,7 +19,8 @@ In **Settings → Site → SSH access to the APs**:
 
 1. Open **Radios → Environment** and pick the band.
 2. In **Spectrum analyser**, pick the AP. On 5 GHz, pick **Its own channels** for the
-   80 MHz block the radio serves, or another 80 MHz block to listen on.
+   block the radio serves, or another 80 MHz block to listen on. Other blocks are offered
+   only with the radio at 80 MHz, the width they were checked at.
 3. Press **Start**. The chart fills within a few seconds and is read again every second
    while it stays open.
 4. Press **Stop**, or leave the page, when you are done.

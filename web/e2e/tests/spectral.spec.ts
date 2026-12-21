@@ -141,3 +141,19 @@ test("the strongest since started, and the count of reads, go back further than 
   await expect(panel.locator(".chart-tip-row").filter({ hasText: "strongest" })).toContainText("−50 dBm");
   await expect(panel.getByRole("img", { name: "The last 60 reads, newest at the top" })).toBeVisible();
 });
+
+test("another block is offered only with the radio at 80 MHz", async ({ page }) => {
+  // The 5 GHz radios at 40 MHz.
+  await page.route("**/api/rf/radios*", async (route) => {
+    const res = await route.fetch();
+    const radios = (await res.json()) as { radio: string; bw: number | null }[];
+    await route.fulfill({ response: res, json: radios.map((r) => (r.radio === "na" ? { ...r, bw: 40 } : r)) });
+  });
+  await asActive(page);
+  await page.goto("/radios");
+  await page.getByRole("button", { name: "Environment", exact: true }).click();
+  const panel = page.locator(".panel").filter({ hasText: "Spectrum analyser" });
+  await expect(panel.getByRole("button", { name: "Start" })).toBeVisible();
+  await expect(panel.getByLabel("Block")).toHaveCount(0);
+  await expect(panel.getByText("other blocks need the radio at 80 MHz")).toBeVisible();
+});

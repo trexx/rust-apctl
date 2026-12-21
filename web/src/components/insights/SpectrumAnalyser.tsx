@@ -30,7 +30,9 @@ export function SpectrumAnalyser({ band, radios }: { band: "ng" | "na"; radios: 
   const [open, setOpen] = useState(false);
   const refused = useSshRefusal();
   const ap = on.find((r) => r.mac === picked) ?? on[0];
-  const centre = band === "na" ? block : null;
+  // Another block only with the radio at 80 MHz: the width it was checked at (as the server).
+  const blocks = band === "na" && ap?.bw === 80;
+  const centre = blocks ? block : null;
   return (
     <div className="panel">
       <div className="panel-head">
@@ -46,7 +48,7 @@ export function SpectrumAnalyser({ band, radios }: { band: "ng" | "na"; radios: 
                 </option>
               ))}
             </select>
-            {band === "na" && (
+            {blocks ? (
               <select aria-label="Block" value={block ?? ""} onChange={(e) => setBlock(e.target.value ? Number(e.target.value) : null)}>
                 <option value="">Its own channels</option>
                 {BLOCKS.map(([c, chans]) => (
@@ -55,6 +57,8 @@ export function SpectrumAnalyser({ band, radios }: { band: "ng" | "na"; radios: 
                   </option>
                 ))}
               </select>
+            ) : (
+              band === "na" && <span className="muted small">other blocks need the radio at 80 MHz</span>
             )}
           </>
         )}

@@ -867,8 +867,8 @@ pub(crate) mod tests {
             if self.user == "hangs" || cmd == b"hang" {
                 return session.channel_success(ch);
             }
-            // "cuts" prints half and closes, saying nothing of how it ended.
-            if self.user == "cuts" {
+            // "cuts", or a command "cut", prints half and closes, saying nothing of how it ended.
+            if self.user == "cuts" || cmd == b"cut" {
                 session.channel_success(ch)?;
                 session.data(ch, b"Node Level Stats: 02:00".to_vec())?;
                 return session.close(ch);

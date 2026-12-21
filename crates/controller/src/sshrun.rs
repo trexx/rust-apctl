@@ -35,11 +35,13 @@ pub struct Runner {
     aps: Arc<Mutex<HashMap<Mac, Arc<tokio::sync::Mutex<Slot>>>>>,
     /// [`COMMAND_TIMEOUT`] (shorter in tests).
     timeout: Duration,
+    /// Whether a command a kept session ended under is sent again on a new one.
+    resend: bool,
 }
 
 impl Default for Runner {
     fn default() -> Runner {
-        Runner { aps: Default::default(), timeout: COMMAND_TIMEOUT }
+        Runner { aps: Default::default(), timeout: COMMAND_TIMEOUT, resend: true }
     }
 }
 
@@ -65,6 +67,12 @@ impl Runner {
     /// refusal ("link detail needs"). The error is for the page: why it could not run.
     pub async fn run(&self, s: &AppState, mac: Mac, what: &str, cmd: &str) -> Result<String, String> {
         self.run_if(s, mac, what, cmd, self.timeout, |_| Ok(())).await
+    }
+
+    /// The same runner (sessions and slots), sending a command once: for one that starts
+    /// something on the AP that may outlive its session, which a second run would meet.
+    pub fn once(&self) -> Runner {
+        Runner { resend: false, ..self.clone() }
     }
 
     /// [`run`](Self::run), given `limit` to finish (not [`COMMAND_TIMEOUT`]: for a command
@@ -119,10 +127,13 @@ impl Runner {
             running.start();
             match open.session.run_finished(cmd, self.timeout).await {
                 Ok(out) => return Ok(out),
-                // Ended under it: once more on a new one.
-                Err(Failure::Unreachable(_)) => {
+                // Ended under it: once more on a new one, if it may be sent again.
+                Err(f @ Failure::Unreachable(_)) => {
                     if let Some(open) = slot.open.take() {
                         open.session.close().await;
+                    }
+                    if !self.resend {
+                        return Err(f.to_string());
                     }
                 }
                 // Not kept: the next command finds out on a new one whether the AP is there.
@@ -326,6 +337,22 @@ mod tests {
         // A command the AP refuses is the command's error, run once.
         let refused = runner.run_on(&s, mac, move || target(port, "refuses"), "x").await.unwrap_err();
         assert!(refused.contains("refused"), "{refused}");
+    }
+
+    #[tokio::test]
+    async fn a_command_sent_once_is_not_sent_again_when_its_session_ends_under_it() {
+        let (s, _rx, _dir) = crate::api::tests::state();
+        let (port, connections) = serve_counting(vec![ed25519_key()], None).await;
+        let (runner, mac): (Runner, Mac) = (Runner::default(), "02:00:00:00:00:01".parse().unwrap());
+        // A kept session, which the next command's ends under it.
+        runner.run_on(&s, mac, move || target(port, "runs"), "x").await.unwrap();
+        let cut = runner.once().run_on(&s, mac, move || target(port, "runs"), "cut").await.unwrap_err();
+        assert!(cut.contains("ended before the command did"), "{cut}");
+        assert_eq!(connections.load(Ordering::Relaxed), 1, "not sent again");
+        // Sent again by default, on a new session.
+        runner.run_on(&s, mac, move || target(port, "runs"), "x").await.unwrap();
+        runner.run_on(&s, mac, move || target(port, "runs"), "cut").await.unwrap_err();
+        assert_eq!(connections.load(Ordering::Relaxed), 3);
     }
 
     #[tokio::test]

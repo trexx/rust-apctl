@@ -203,10 +203,7 @@ fn read_line(f: &[i64]) -> Option<(bool, Option<Line>)> {
     i += n + usize::try_from(right).ok()?;
     // After the bins: timestamp, RSSI, noise floor.
     let (rssi, nf) = (*f.get(i + 1)?, *f.get(i + 2)?);
-    if end <= start {
-        return None;
-    }
-    let sane = bins.iter().all(|&b| (0..=255).contains(&b)) && (-130..=-40).contains(&nf) && (-20..=100).contains(&rssi);
+    let sane = end > start && bins.iter().all(|&b| (0..=255).contains(&b)) && (-130..=-40).contains(&nf) && (-20..=100).contains(&rssi);
     Some((left > 0 || right > 0, sane.then_some(Line { start, end, bins, rssi, nf })))
 }
 
@@ -231,6 +228,10 @@ fn limited(cmd: &str, secs: u32, stop: &str) -> String {
     // `cmd` alone in the background: a list before it on the line would go with it. Once
     // the watcher killed the tool (143, SIGTERM), it is waited for, having stopped the scan:
     // the next command doesn't start while its stop runs.
+    // Left open: a tool that ends on its own just as the watcher's time is up (not yet
+    // reaped, so its `kill` succeeds) has the watcher stopping a scan already stopped, and
+    // the shell kills the watcher, not that stop, which then has no limit. Only a stop stuck
+    // in the driver lasts, and then the next read is refused, not run beside it.
     format!(
         "{cmd} </dev/null >log 2>&1 & p=$!; ( sleep {secs}; kill $p 2>/dev/null && {stop} ) </dev/null >/dev/null 2>&1 & w=$!; wait $p 2>/dev/null; rc=$?; \
          if [ $rc -eq 143 ]; then wait $w; echo \"spectraltool didn't finish within {secs} s\" >>log; else kill $w 2>/dev/null; [ $rc -gt 128 ] && {stop}; fi; "
@@ -291,10 +292,11 @@ struct Read {
 impl Read {
     /// Noted, if the AP may be read; else why not. Noted first, then checked: a scan the
     /// check didn't see is one asked after the note, which it saw.
-    fn checked(s: &AppState, mac: Mac, band: &str) -> Result<Read, String> {
+    fn checked(s: &AppState, mac: Mac, band: &str, centre: Option<u32>) -> Result<Read, String> {
         let before = s.live.write().unwrap().spectral.insert(mac, None);
         let read = Read { s: s.clone(), mac, before, sent: false };
-        radio(s, &mac, band)?;
+        let (_, width) = radio(s, &mac, band)?;
+        other_block(width, centre)?;
         Ok(read)
     }
 }
@@ -313,6 +315,16 @@ impl Drop for Read {
             (false, Some(before)) => live.spectral.insert(self.mac, before),
             (false, None) => live.spectral.remove(&self.mac),
         };
+    }
+}
+
+/// Whether a radio `width` MHz wide may read another block (`centre`): only at 80 MHz, the
+/// width checked on an AP (the driver's scan width follows the radio's; at another the
+/// 80 MHz blocks may not be blocks it reads). Its own block it reads at any.
+fn other_block(width: i64, centre: Option<u32>) -> Result<(), String> {
+    match centre {
+        Some(_) if width != 80 => Err(format!("another block needs the radio at 80 MHz (it is at {width} MHz)")),
+        _ => Ok(()),
     }
 }
 
@@ -359,17 +371,17 @@ pub async fn get(State(s): State<AppState>, MacPath(mac): MacPath, Query(q): Que
     {
         return Err(ApiError::bad(format!("another block is one of the 5 GHz 80 MHz blocks: {BLOCKS_5GHZ:?} MHz")));
     }
-    let (ifname, width) = radio(&s, &mac, &q.band).map_err(ApiError::conflict)?;
+    let (ifname, width) = radio(&s, &mac, &q.band).and_then(|(i, w)| other_block(w, q.centre).map(|()| (i, w))).map_err(ApiError::conflict)?;
     let (band, centre) = (q.band.clone(), q.centre);
-    // An agile read is of one 80 MHz block, whatever the radio's width.
     let samples = if width >= 160 && centre.is_none() { SAMPLES_160 } else { SAMPLES };
     s.spectral_reads
         .get((mac, q.band, q.centre), FRESH, || async {
             // Checked again once the AP is ours: it may have started a scan, a capture or an
             // upgrade while this waited behind another command.
             let again = band.clone();
-            let check = move |s: &AppState| Read::checked(s, mac, &again);
-            let out = s.ssh_runner.run_if(&s, mac, "the spectrum analyser needs", &command(&ifname, centre, samples), LIMIT, check).await?;
+            let check = move |s: &AppState| Read::checked(s, mac, &again, centre);
+            // Once: a read left running on the AP by a session that ended would refuse a second.
+            let out = s.ssh_runner.once().run_if(&s, mac, "the spectrum analyser needs", &command(&ifname, centre, samples), LIMIT, check).await?;
             let sweep = parse(&out)?;
             Ok(json!({ "ap_mac": mac, "band": band, "at": crate::clock::now_ts(), "sweep": sweep }))
         })
@@ -478,6 +490,11 @@ S.No   Num-FFT-Bins  target_reset_count  num_freq_spans(M)
         // Sample 1's bins 0 0 1 2 2 0 0 0 (squares 9) at -93 dBm in all: its bin of 2.
         assert_eq!(sweep.bins[4].avg_dbm, Some(((-93.0 + 20.0 * 2f64.log10() - 10.0 * 9f64.log10()) * 10.0).round() / 10.0));
         assert_eq!(sweep.bins[7].avg_dbm, None, "sample 0's alone");
+        // Sample 0's span as one the tool can't have measured (none): it alone left out.
+        let spanless = SAMPLE.replacen("0  2452   2472  0  0   7  0  0", "0  0   0  0  0   7  0  0", 1);
+        assert_ne!(spanless, SAMPLE);
+        let sweep = parse(&spanless).unwrap();
+        assert_eq!((sweep.samples, sweep.start_mhz, sweep.end_mhz), (1, 2452, 2472));
         // Edge bins (P = 2 at their start, Q = 0): where they lie isn't known, so not read.
         let edges = SAMPLE.replacen("0  2452   2472  0  0   7  0  0", "0  2452   2472  2  0  0   7  0  5  6  0", 1);
         assert!(parse(&edges).unwrap_err().contains("edge bins"), "{:?}", parse(&edges));
@@ -533,6 +550,13 @@ S.No   Num-FFT-Bins  target_reset_count  num_freq_spans(M)
         });
         crate::packetcap::tests::heard(&mut s.live.write().unwrap(), mac, inform);
         assert_eq!(radio(&s, &mac, "na"), Ok(("wifi1".to_string(), 80)));
+        // Another block at 80 MHz alone, as checked.
+        assert_eq!(other_block(80, Some(5290)), Ok(()));
+        for width in [20, 40, 160] {
+            assert_eq!(other_block(width, Some(5290)), Err(format!("another block needs the radio at 80 MHz (it is at {width} MHz)")));
+            assert_eq!(other_block(width, None), Ok(()), "its own");
+        }
+        assert!(Read::checked(&s, mac, "na", Some(5290)).is_ok());
         assert!(radio(&s, &mac, "ng").unwrap_err().contains("off, or has no network"));
         // Not beside a full scan, stuck ones too (still running on the AP).
         let stuck = crate::fullscan::FullScan { asked: Some(1), sent: Some(1), started: Some(2), results: None, ended: Some(3), state: crate::fullscan::State::Stuck };
@@ -556,18 +580,18 @@ S.No   Num-FFT-Bins  target_reset_count  num_freq_spans(M)
         crate::packetcap::tests::heard(&mut s.live.write().unwrap(), mac, inform);
         let in_use = || in_use(&s.live.read().unwrap(), &mac);
         // Refused by its check: as before.
-        assert!(Read::checked(&s, mac, "ng").is_err());
+        assert!(Read::checked(&s, mac, "ng", None).is_err());
         assert!(!s.live.read().unwrap().spectral.contains_key(&mac));
         // Checked, never sent (no session): as before, an earlier read's end kept.
         let long_ago = Instant::now() - Duration::from_secs(60);
         s.live.write().unwrap().spectral.insert(mac, Some(long_ago));
-        let read = Read::checked(&s, mac, "na").unwrap();
+        let read = Read::checked(&s, mac, "na", None).unwrap();
         assert!(in_use(), "a scan asked from the check on waits");
         drop(read);
         assert_eq!(s.live.read().unwrap().spectral[&mac], Some(long_ago));
         assert!(!in_use());
         // Sent: under way however long it runs, then for IN_USE after.
-        let mut read = Read::checked(&s, mac, "na").unwrap();
+        let mut read = Read::checked(&s, mac, "na", None).unwrap();
         read.start();
         assert_eq!(s.live.read().unwrap().spectral[&mac], None, "under way");
         drop(read);
