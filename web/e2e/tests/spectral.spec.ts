@@ -221,6 +221,20 @@ test("a reading stops when what it reads goes, and doesn't go on with the other 
   await quiet();
   expect(asked.filter((q) => q === "?band=na"), "not its own block unasked").toHaveLength(own);
 
+  // A block picked while stopped, the radio's width changing before Start: Start reads what
+  // the picker shows, its own block.
+  change = "none";
+  await page.clock.runFor(61_000);
+  await panel.getByLabel("Block").selectOption({ label: "Channels 52–64" });
+  change = "width";
+  await page.clock.runFor(61_000);
+  await expect(panel.getByLabel("Block")).toHaveValue("");
+  await panel.getByRole("button", { name: "Start" }).click();
+  await expect.poll(() => asked.at(-1)).toBe("?band=na");
+  await expect(panel.getByRole("button", { name: "Stop" })).toBeVisible();
+  await expect(panel.getByText(/^Stopped:/)).toHaveCount(0);
+  await panel.getByRole("button", { name: "Stop" }).click();
+
   // The radio goes off while read: stopped, not moved to another AP.
   await panel.getByRole("button", { name: "Start" }).click();
   await expect.poll(() => asked.at(-1)).toBe("?band=na");

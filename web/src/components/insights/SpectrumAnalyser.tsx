@@ -93,6 +93,9 @@ export function SpectrumAnalyser({ band, radios }: { band: "ng" | "na"; radios: 
             disabled={refused !== null || unread !== null}
             title={refused?.why ?? unread ?? undefined}
             onClick={() => {
+              // What the picker shows: a block remembered but no longer offered (or not known
+              // to be yet) is not read.
+              setBlock(offered ? block : null);
               setReading(ap.mac);
               setStopped(null);
             }}
