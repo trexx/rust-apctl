@@ -12,19 +12,36 @@ import { placeTip } from "../tip";
 const ROWS = 60;
 
 /** A radio's spectrum, live: what it hears across its channel block (or, on 5 GHz,
- *  another 80 MHz block), read from the AP over SSH every second while open. */
+ *  another block), read from the AP over SSH every second while open. Only what the user
+ *  picked is read: one band's (its page gives each band its own panel), and once the AP or
+ *  block picked goes, the reading stops rather than move on to another. */
 export function SpectrumAnalyser({ band, radios }: { band: "ng" | "na"; radios: RadioOverview[] }) {
   const on = radios.filter((r) => r.radio === band && r.channel !== null);
   const [picked, setPicked] = useState<string | null>(null);
   const [block, setBlock] = useState<number | null>(null);
-  const [open, setOpen] = useState(false);
+  // The AP being read (none: closed), and why a reading stopped by itself.
+  const [reading, setReading] = useState<string | null>(null);
+  const [stopped, setStopped] = useState<string | null>(null);
   const refused = useSshRefusal();
-  const ap = on.find((r) => r.mac === picked) ?? on[0];
-  // The other blocks it may read (of its width, allowed here, not its own), as the server has them.
+  const ap = reading !== null ? on.find((r) => r.mac === reading) : (on.find((r) => r.mac === picked) ?? on[0]);
+  // The other blocks it may read (of its width, allowed here, not its own), as the server
+  // has them: known once the list is of the radio as it is now.
   const width = ap?.bw ?? null;
-  const listed = useSpectralBlocks(ap?.mac ?? "", band, [width, ap?.channel ?? null], band === "na" && ap !== undefined);
-  const others = listed.data?.blocks ?? [];
-  const centre = others.some((b) => b.centre_mhz === block) ? block : null;
+  const channel = ap?.channel ?? null;
+  const listed = useSpectralBlocks(ap?.mac ?? "", band, [width, channel], band === "na" && ap !== undefined);
+  const known = listed.data !== undefined && listed.data.width === width && listed.data.channel === channel;
+  const others = known ? listed.data!.blocks : [];
+  const offered = block !== null && others.some((b) => b.centre_mhz === block);
+  if (reading !== null && ap === undefined) {
+    setReading(null);
+    setStopped("Stopped: the AP's radio on this band went off, or the AP is gone.");
+  } else if (reading !== null && block !== null && known && !offered) {
+    setReading(null);
+    setBlock(null);
+    setStopped(`Stopped: the radio no longer reads the block picked (it is at ${width} MHz on channel ${channel}).`);
+  }
+  // While reading, the block picked (stopped above once it goes); else one still offered.
+  const centre = reading !== null || offered ? block : null;
   // The AP's firmware reads nothing at 160 MHz (as the server).
   const unread = width !== null && width >= 160 ? `The AP's firmware doesn't read the spectrum with the radio at ${width} MHz.` : null;
   return (
@@ -35,7 +52,16 @@ export function SpectrumAnalyser({ band, radios }: { band: "ng" | "na"; radios: 
         <span className="spacer" />
         {on.length > 0 && (
           <>
-            <select aria-label="AP" value={ap?.mac ?? ""} onChange={(e) => setPicked(e.target.value)}>
+            <select
+              aria-label="AP"
+              value={ap?.mac ?? ""}
+              onChange={(e) => {
+                // Picked while reading: read it instead, of its own block.
+                setPicked(e.target.value);
+                setBlock(null);
+                if (reading !== null) setReading(e.target.value);
+              }}
+            >
               {on.map((r) => (
                 <option key={r.mac} value={r.mac}>
                   {r.name ?? r.mac} (channel {r.channel})
@@ -55,13 +81,22 @@ export function SpectrumAnalyser({ band, radios }: { band: "ng" | "na"; radios: 
           </>
         )}
       </div>
+      {stopped && reading === null && <p className="muted">{stopped}</p>}
       {!ap ? (
         <p className="muted">No AP has a radio on in this band.</p>
-      ) : open ? (
-        <Reading key={`${ap.mac} ${band} ${centre}`} ap={ap} band={band} centre={centre} onStop={() => setOpen(false)} />
+      ) : reading !== null ? (
+        <Reading key={`${ap.mac} ${band} ${centre}`} ap={ap} band={band} centre={centre} onStop={() => setReading(null)} />
       ) : (
         <p>
-          <button type="button" disabled={refused !== null || unread !== null} title={refused?.why ?? unread ?? undefined} onClick={() => setOpen(true)}>
+          <button
+            type="button"
+            disabled={refused !== null || unread !== null}
+            title={refused?.why ?? unread ?? undefined}
+            onClick={() => {
+              setReading(ap.mac);
+              setStopped(null);
+            }}
+          >
             Start
           </button>{" "}
           {refused ? (

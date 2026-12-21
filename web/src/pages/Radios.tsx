@@ -544,7 +544,8 @@ function Environment() {
 
       <ChannelScan band={band} neighbors={heard} />
 
-      <SpectrumAnalyser band={band} radios={r.data ?? []} />
+      {/* Each band its own: a reading of one doesn't go on with the other's radio. */}
+      <SpectrumAnalyser key={band} band={band} radios={r.data ?? []} />
 
       <div className="panel">
         <div className="panel-head">

@@ -91,9 +91,11 @@ test("the axis names the block's channels, and a narrower read under the pointer
     return route.fulfill({ json: { ap_mac: url.pathname.split("/")[3], band: "na", at: now, sweep: centre ? sweep(Number(centre) - 40) : own } });
   });
   // As a US AP's: 149-161 among its blocks.
-  await page.route("**/api/devices/*/spectral/blocks?*", (route) =>
-    route.fulfill({ json: { width: 80, channel: 48, blocks: [{ centre_mhz: 5290, first: 52, last: 64 }, { centre_mhz: 5775, first: 149, last: 161 }] } }),
-  );
+  await page.route("**/api/devices/*/spectral/blocks?*", async (route) => {
+    const res = await route.fetch();
+    const real = (await res.json()) as object;
+    await route.fulfill({ response: res, json: { ...real, blocks: [{ centre_mhz: 5290, first: 52, last: 64 }, { centre_mhz: 5775, first: 149, last: 161 }] } });
+  });
   await page.goto("/radios");
   await page.getByRole("button", { name: "Environment", exact: true }).click();
   const panel = page.locator(".panel").filter({ hasText: "Spectrum analyser" });
@@ -148,9 +150,17 @@ test("the strongest since started, and the count of reads, go back further than 
 
 test("the blocks offered are the AP's, and a radio at 160 MHz isn't read", async ({ page }) => {
   // A radio at 40 MHz: blocks of 40 MHz, as apctl lists them.
-  await page.route("**/api/devices/*/spectral/blocks?*", (route) =>
-    route.fulfill({ json: { width: 40, channel: 44, blocks: [{ centre_mhz: 5190, first: 36, last: 40 }, { centre_mhz: 5270, first: 52, last: 56 }] } }),
-  );
+  let width = 40;
+  await page.route("**/api/rf/radios*", async (route) => {
+    const res = await route.fetch();
+    const radios = (await res.json()) as { radio: string; bw: number | null }[];
+    await route.fulfill({ response: res, json: radios.map((r) => (r.radio === "na" ? { ...r, bw: width } : r)) });
+  });
+  await page.route("**/api/devices/*/spectral/blocks?*", async (route) => {
+    const res = await route.fetch();
+    const real = (await res.json()) as object;
+    await route.fulfill({ response: res, json: { ...real, width: 40, blocks: [{ centre_mhz: 5190, first: 36, last: 40 }, { centre_mhz: 5270, first: 52, last: 56 }] } });
+  });
   await asActive(page);
   await page.goto("/radios");
   await page.getByRole("button", { name: "Environment", exact: true }).click();
@@ -158,13 +168,74 @@ test("the blocks offered are the AP's, and a radio at 160 MHz isn't read", async
   await expect(panel.getByLabel("Block").locator("option")).toHaveText(["Its own channels", "Channels 36–40", "Channels 52–56"]);
 
   // The 5 GHz radios at 160 MHz: not read.
-  await page.route("**/api/rf/radios*", async (route) => {
-    const res = await route.fetch();
-    const radios = (await res.json()) as { radio: string; bw: number | null }[];
-    await route.fulfill({ response: res, json: radios.map((r) => (r.radio === "na" ? { ...r, bw: 160 } : r)) });
-  });
+  width = 160;
   await page.reload();
   await page.getByRole("button", { name: "Environment", exact: true }).click();
   await expect(panel.getByRole("button", { name: "Start" })).toBeDisabled();
   await expect(panel.getByText("The AP's firmware doesn't read the spectrum with the radio at 160 MHz.")).toBeVisible();
+});
+
+test("a reading stops when what it reads goes, and doesn't go on with the other band's radio", async ({ page }) => {
+  const now = Math.floor(Date.now() / 1000);
+  await page.clock.install({ time: now * 1000 });
+  const asked: string[] = [];
+  await page.route("**/api/devices/*/spectral?*", (route) => {
+    const url = new URL(route.request().url());
+    asked.push(url.search);
+    const centre = Number(url.searchParams.get("centre") ?? 5210);
+    return route.fulfill({ json: { ap_mac: url.pathname.split("/")[3], band: url.searchParams.get("band"), at: now + asked.length, sweep: sweep(centre - 40) } });
+  });
+  // What changes on the APs, seen when the page asks again (every minute).
+  let change: "none" | "width" | "gone" = "none";
+  await page.route("**/api/rf/radios*", async (route) => {
+    const res = await route.fetch();
+    const radios = (await res.json()) as { radio: string; bw: number | null }[];
+    const now = radios.filter((r) => !(change === "gone" && r.radio === "na")).map((r) => (change === "width" && r.radio === "na" ? { ...r, bw: 40 } : r));
+    await route.fulfill({ response: res, json: now });
+  });
+  await page.route("**/api/devices/*/spectral/blocks?*", async (route) => {
+    const res = await route.fetch();
+    const real = (await res.json()) as { channel: number | null };
+    // At 40 MHz: its pairs, of which none is the block picked.
+    await route.fulfill({ response: res, json: change === "width" ? { ...real, width: 40, blocks: [{ centre_mhz: 5270, first: 52, last: 56 }] } : real });
+  });
+  await asActive(page);
+  await page.goto("/radios");
+  await page.getByRole("button", { name: "Environment", exact: true }).click();
+  const panel = page.locator(".panel").filter({ hasText: "Spectrum analyser" });
+  const quiet = async () => {
+    const count = asked.length;
+    await page.clock.runFor(3000);
+    expect(asked.length, "no more reads").toBe(count);
+  };
+
+  // The radio goes to 40 MHz while another 80 MHz block is read: stopped, not moved to its own.
+  await panel.getByRole("button", { name: "Start" }).click();
+  await panel.getByLabel("Block").selectOption({ label: "Channels 52–64" });
+  await expect.poll(() => asked.at(-1)).toBe("?band=na&centre=5290");
+  const own = asked.filter((q) => q === "?band=na").length;
+  change = "width";
+  await page.clock.runFor(61_000);
+  await expect(panel.getByText("Stopped: the radio no longer reads the block picked (it is at 40 MHz on channel")).toBeVisible();
+  await expect(panel.getByRole("button", { name: "Start" })).toBeVisible();
+  await quiet();
+  expect(asked.filter((q) => q === "?band=na"), "not its own block unasked").toHaveLength(own);
+
+  // The radio goes off while read: stopped, not moved to another AP.
+  await panel.getByRole("button", { name: "Start" }).click();
+  await expect.poll(() => asked.at(-1)).toBe("?band=na");
+  change = "gone";
+  await page.clock.runFor(61_000);
+  await expect(panel.getByText("Stopped: the AP's radio on this band went off, or the AP is gone.")).toBeVisible();
+  await quiet();
+
+  // The other band picked while reading: its panel starts closed.
+  change = "none";
+  await page.clock.runFor(61_000);
+  await panel.getByRole("button", { name: "Start" }).click();
+  await expect.poll(() => asked.at(-1)).toBe("?band=na");
+  await page.getByRole("group", { name: "Band" }).getByRole("button", { name: "2.4 GHz" }).click();
+  await expect(panel.getByRole("button", { name: "Start" })).toBeVisible();
+  await quiet();
+  expect(asked.filter((q) => q.includes("band=ng"))).toHaveLength(0);
 });

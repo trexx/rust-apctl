@@ -24,7 +24,10 @@ In **Settings → Site → SSH access to the APs**:
    while it stays open.
 4. Press **Stop**, or leave the page, when you are done.
 
-Nothing is read until you press **Start**: opening the page alone does not log in to the AP.
+Nothing is read until you press **Start**: opening the page alone does not log in to the AP. A
+reading stops by itself, and says why, when the AP's radio goes off or no longer reads the
+block picked (its width changed); it never moves on to another AP or block. Switching
+band stops it too.
 
 ## What it shows
 
