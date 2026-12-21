@@ -423,9 +423,9 @@ mod tests {
         assert_eq!(refusal(&live, &mac()), Some("updating firmware"));
         live.firmware.current = None;
         // The spectrum analyser read it lately: the two scans would overlap.
-        live.spectral.insert(mac(), std::time::Instant::now());
+        live.spectral.insert(mac(), None);
         assert_eq!(refusal(&live, &mac()), Some("the spectrum analyser is open on it"));
-        live.spectral.insert(mac(), std::time::Instant::now() - std::time::Duration::from_secs(6));
+        live.spectral.insert(mac(), Some(std::time::Instant::now() - std::time::Duration::from_secs(6)));
         assert_eq!(candidates(&live).0.len(), 1);
         assert_eq!(ask(&mut live, mac(), "cfg".into(), 1000), Ok(()));
         let cmd = crate::actions::next(&mut live, &mac()).unwrap();

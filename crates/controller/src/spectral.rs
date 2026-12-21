@@ -12,7 +12,7 @@
 //! RSSI) is shared across them by their squares, as open-source Atheros spectral tools
 //! do. A quiet band reads near the bottom of the tool's range: bins of 0 to 2.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::extract::State;
 use inform::Mac;
@@ -27,14 +27,15 @@ const SAMPLES: u32 = 50;
 const SAMPLES_160: u32 = 25;
 /// How long one read answers for (several pages share it).
 const FRESH: Duration = Duration::from_millis(800);
-/// The command's own limits on the AP, seconds: to set the block, and to read (the tool
-/// gives up on the driver after 2 s itself, and stops the scan).
+/// The command's own limits on the AP, seconds: to set the block, to read (the tool gives
+/// up on the driver after 2 s itself, and stops the scan), and to stop a read it killed.
 const SET_SECS: u32 = 1;
 const READ_SECS: u32 = 3;
-/// How long apctl gives a read: those limits, then its stop and the round trip, with room
-/// to spare, so they always end first and a read apctl gave up on never runs beside the next.
-const LIMIT: Duration = Duration::from_secs((SET_SECS + READ_SECS + 4) as u64);
-/// How long after a read the analyser counts as open on the AP: its page reads every second.
+const STOP_SECS: u32 = 2;
+/// How long apctl gives a read: those limits and the round trip, so they always end first
+/// and a read apctl gave up on never runs beside the next.
+const LIMIT: Duration = Duration::from_secs((SET_SECS + READ_SECS + STOP_SECS + 2) as u64);
+/// How long after a read ends the analyser counts as open on the AP: its page reads every second.
 const IN_USE: Duration = Duration::from_secs(5);
 /// The models it was checked on.
 const CHECKED_MODELS: &[&str] = &["U6M"];
@@ -213,9 +214,13 @@ fn read_line(f: &[i64]) -> Option<(bool, Option<Line>)> {
 /// status in `rc`. The killing is a watcher's, which doesn't depend on apctl's session (one
 /// apctl gave up on doesn't stay behind) and then runs `stop`: a killed `get_samples` leaves
 /// the radio's spectral scan running (checked on a U6-Mesh, 8.9.6). A tool ended by another
-/// signal is stopped by the shell.
+/// signal is stopped by the shell. A stop that hangs too is killed after [`STOP_SECS`].
 fn limited(cmd: &str, secs: u32, stop: &str) -> String {
-    let stop = if stop.is_empty() { ":".to_string() } else { format!("{stop} >/dev/null 2>&1") };
+    let stop = if stop.is_empty() {
+        ":".to_string()
+    } else {
+        format!("{{ {stop} </dev/null >/dev/null 2>&1 & q=$!; ( sleep {STOP_SECS}; kill $q ) >/dev/null 2>&1 & v=$!; wait $q; kill $v 2>/dev/null; }}")
+    };
     // `cmd` alone in the background: a list before it on the line would go with it. Once
     // the watcher killed the tool (143, SIGTERM), it is waited for, having stopped the scan:
     // the next command doesn't start while its stop runs.
@@ -254,15 +259,52 @@ pub struct SpectralQuery {
 /// The shared reads, by AP, band and block.
 pub type Reads = crate::sshrun::Shared<(Mac, String, Option<u32>)>;
 
-/// Whether the analyser read the AP lately, so a scan isn't started there: the AP's own scan
-/// and the radio's spectral scan would overlap, and a read's stop could end the other.
+/// Whether the analyser is reading the AP, or read it lately, so a scan isn't started there:
+/// the AP's own scan and the radio's spectral scan would overlap, and a read's stop could
+/// end the other.
 pub fn in_use(live: &crate::engine::Live, mac: &Mac) -> bool {
-    live.spectral.get(mac).is_some_and(|at| at.elapsed() < IN_USE)
+    match live.spectral.get(mac) {
+        Some(None) => true,
+        Some(Some(ended)) => ended.elapsed() < IN_USE,
+        None => false,
+    }
 }
 
-/// Notes a read of the AP, when it starts and when it ends.
-fn reading(s: &AppState, mac: Mac) {
-    s.live.write().unwrap().spectral.insert(mac, std::time::Instant::now());
+/// A read of the AP, from its check: noted as under way at once (a scan asked from then on
+/// waits), kept so if sent to the AP, noted as ended when it ends; else as before it.
+struct Read {
+    s: AppState,
+    mac: Mac,
+    before: Option<Option<Instant>>,
+    sent: bool,
+}
+
+impl Read {
+    /// Noted, if the AP may be read; else why not. Noted first, then checked: a scan the
+    /// check didn't see is one asked after the note, which it saw.
+    fn checked(s: &AppState, mac: Mac, band: &str) -> Result<Read, String> {
+        let before = s.live.write().unwrap().spectral.insert(mac, None);
+        let read = Read { s: s.clone(), mac, before, sent: false };
+        radio(s, &mac, band)?;
+        Ok(read)
+    }
+}
+
+impl crate::sshrun::Running for Read {
+    fn start(&mut self) {
+        self.sent = true;
+    }
+}
+
+impl Drop for Read {
+    fn drop(&mut self) {
+        let mut live = self.s.live.write().unwrap();
+        match (self.sent, self.before) {
+            (true, _) => live.spectral.insert(self.mac, Some(Instant::now())),
+            (false, Some(before)) => live.spectral.insert(self.mac, before),
+            (false, None) => live.spectral.remove(&self.mac),
+        };
+    }
 }
 
 /// The radio's interface on the AP (`wifi0`) and width (MHz), if it may be read now; else why not.
@@ -317,11 +359,8 @@ pub async fn get(State(s): State<AppState>, MacPath(mac): MacPath, Query(q): Que
             // Checked again once the AP is ours: it may have started a scan, a capture or an
             // upgrade while this waited behind another command.
             let again = band.clone();
-            let check = move |s: &AppState| radio(s, &mac, &again).map(|_| ());
-            reading(&s, mac);
-            let out = s.ssh_runner.run_if(&s, mac, "the spectrum analyser needs", &command(&ifname, centre, samples), LIMIT, check).await;
-            reading(&s, mac);
-            let out = out?;
+            let check = move |s: &AppState| Read::checked(s, mac, &again);
+            let out = s.ssh_runner.run_if(&s, mac, "the spectrum analyser needs", &command(&ifname, centre, samples), LIMIT, check).await?;
             let sweep = parse(&out)?;
             Ok(json!({ "ap_mac": mac, "band": band, "at": crate::clock::now_ts(), "sweep": sweep }))
         })
@@ -398,15 +437,16 @@ S.No   Num-FFT-Bins  target_reset_count  num_freq_spans(M)
         let own = command("wifi0", None, 50);
         // The folder first, on its own: what goes in the background is the tool alone.
         assert!(own.starts_with("mkdir -p /tmp/apctl && cd /tmp/apctl && rm -f outFile log || exit 1; spectraltool -i wifi0 get_samples 50 </dev/null >log 2>&1 & "), "{own}");
-        assert!(own.contains("( sleep 3; kill $p 2>/dev/null && spectraltool -i wifi0 stopscan >/dev/null 2>&1 ) </dev/null >/dev/null 2>&1 &"), "a watcher that holds no output of the session, and stops the scan: {own}");
+        let stop = "{ spectraltool -i wifi0 stopscan </dev/null >/dev/null 2>&1 & q=$!; ( sleep 2; kill $q ) >/dev/null 2>&1 & v=$!; wait $q; kill $v 2>/dev/null; }";
+        assert!(own.contains(&format!("( sleep 3; kill $p 2>/dev/null && {stop} ) </dev/null >/dev/null 2>&1 &")), "a watcher that holds no output of the session, and stops the scan within 2 s: {own}");
         assert!(own.contains("if [ $rc -eq 143 ]; then wait $w; echo"), "the watcher's stop, once: {own}");
-        assert!(own.contains("[ $rc -gt 128 ] && spectraltool -i wifi0 stopscan >/dev/null 2>&1; fi;"), "a tool ended by another signal: {own}");
+        assert!(own.contains(&format!("[ $rc -gt 128 ] && {stop}; fi;")), "a tool ended by another signal: {own}");
         assert!(own.contains("didn't finish within 3 s") && own.ends_with("cat outFile; rm -f outFile log"), "{own}");
         let agile = command("wifi1", Some(5290), 50);
         let (set, read) = agile.split_once("spectraltool -i wifi1 -a get_samples 50").unwrap();
         assert!(set.contains("|| exit 1; spectraltool -i wifi1 -a frequency 5290 </dev/null >log 2>&1 & ") && set.contains("( sleep 1; kill $p 2>/dev/null && : )"), "{agile}");
         assert!(set.ends_with("if [ $rc -ne 0 ]; then cat log; rm -f log; exit 1; fi; "), "a block not set reads nothing: {agile}");
-        assert!(read.contains("( sleep 3; kill $p 2>/dev/null && spectraltool -i wifi1 -a stopscan >/dev/null 2>&1 )"), "an agile read's stop is agile: {agile}");
+        assert!(read.contains("( sleep 3; kill $p 2>/dev/null && { spectraltool -i wifi1 -a stopscan </dev/null"), "an agile read's stop is agile: {agile}");
     }
 
     #[test]
@@ -476,6 +516,41 @@ S.No   Num-FFT-Bins  target_reset_count  num_freq_spans(M)
         assert!(radio(&s, &mac, "ng").unwrap_err().contains("off, or has no network"));
         s.live.write().unwrap().devices.get_mut(&mac).unwrap().online = false;
         assert_eq!(radio(&s, &mac, "na"), Err("the AP is offline".to_string()));
+    }
+
+    #[test]
+    fn a_read_holds_scans_off_while_under_way_and_for_a_while_after_only_if_sent() {
+        use crate::sshrun::Running;
+        let (s, _rx, _dir) = crate::api::tests::state();
+        let mac: Mac = "02:00:00:00:00:01".parse().unwrap();
+        let inform = json!({
+            "mac": "02:00:00:00:00:01", "model": "U6M",
+            "radio_table": [{ "name": "wifi0", "radio": "ng" }, { "name": "wifi1", "radio": "na" }],
+            "vap_table": [{ "name": "wifi1ap1", "radio": "na", "channel": 48, "bw": 80, "bssid": "02:00:00:00:00:11", "essid": "Home", "usage": "user" }],
+        });
+        crate::packetcap::tests::heard(&mut s.live.write().unwrap(), mac, inform);
+        let in_use = || in_use(&s.live.read().unwrap(), &mac);
+        // Refused by its check: as before.
+        assert!(Read::checked(&s, mac, "ng").is_err());
+        assert!(!s.live.read().unwrap().spectral.contains_key(&mac));
+        // Checked, never sent (no session): as before, an earlier read's end kept.
+        let long_ago = Instant::now() - Duration::from_secs(60);
+        s.live.write().unwrap().spectral.insert(mac, Some(long_ago));
+        let read = Read::checked(&s, mac, "na").unwrap();
+        assert!(in_use(), "a scan asked from the check on waits");
+        drop(read);
+        assert_eq!(s.live.read().unwrap().spectral[&mac], Some(long_ago));
+        assert!(!in_use());
+        // Sent: under way however long it runs, then for IN_USE after.
+        let mut read = Read::checked(&s, mac, "na").unwrap();
+        read.start();
+        assert_eq!(s.live.read().unwrap().spectral[&mac], None, "under way");
+        drop(read);
+        assert!(in_use(), "just ended");
+        let ended = s.live.read().unwrap().spectral[&mac].unwrap();
+        assert!(ended.elapsed() < Duration::from_secs(1));
+        s.live.write().unwrap().spectral.insert(mac, Some(Instant::now() - IN_USE));
+        assert!(!in_use());
     }
 
     /// The real informs kept outside the repository (APCTL_TESTDATA), when there: their

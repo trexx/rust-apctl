@@ -1280,9 +1280,9 @@ mod tests {
         assert_eq!(live.scans[&ap].band, "ng");
         live.scans.clear();
         // Nor one the spectrum analyser is open on.
-        live.spectral.insert(ap, std::time::Instant::now());
+        live.spectral.insert(ap, Some(std::time::Instant::now()));
         assert!(start_scans(&mut live, Band::named("na").unwrap(), 3002).is_empty());
-        live.spectral.insert(ap, std::time::Instant::now() - std::time::Duration::from_secs(6));
+        live.spectral.insert(ap, Some(std::time::Instant::now() - std::time::Duration::from_secs(6)));
         assert_eq!(start_scans(&mut live, Band::named("na").unwrap(), 3002), [ap]);
         // A scan that has finished, though nothing polled the status since, holds the AP no longer.
         assert_eq!(start_scans(&mut live, Band::named("na").unwrap(), 3002 + SCAN_TIMEOUT), [ap]);

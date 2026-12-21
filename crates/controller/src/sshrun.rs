@@ -69,9 +69,10 @@ impl Runner {
 
     /// [`run`](Self::run), given `limit` to finish (not [`COMMAND_TIMEOUT`]: for a command
     /// with time limits of its own on the AP, which must end first), if `check` passes once
-    /// the AP's slot is held (whatever the AP started while this waited for it); else
-    /// `check`'s error.
-    pub async fn run_if(&self, s: &AppState, mac: Mac, what: &str, cmd: &str, limit: Duration, check: impl FnOnce(&AppState) -> Result<(), String> + Send + 'static) -> Result<String, String> {
+    /// the AP's slot is held and apctl may log in to it (whatever the AP started while this
+    /// waited for it); else `check`'s error. What `check` gives is held until the command
+    /// ends, its own page gone or not (see [`Running`]).
+    pub async fn run_if<R: Running>(&self, s: &AppState, mac: Mac, what: &str, cmd: &str, limit: Duration, check: impl FnOnce(&AppState) -> Result<R, String> + Send + 'static) -> Result<String, String> {
         let (st, what) = (s.clone(), what.to_string());
         // The same sessions and slots, its own limit.
         let runner = Runner { timeout: limit, ..self.clone() };
@@ -79,8 +80,8 @@ impl Runner {
             s,
             mac,
             move || {
-                check(&st)?;
-                ssh::target(&st, &mac, &what)
+                let target = ssh::target(&st, &mac, &what)?;
+                Ok((target, check(&st)?))
             },
             cmd,
         )
@@ -90,17 +91,17 @@ impl Runner {
     /// [`run`](Self::run) on the target `target` gives. It runs to its end even when the
     /// page asking goes (its request dropped): the AP's slot stays held until then, so the
     /// next command on the AP never starts beside one still running there.
-    async fn run_on(&self, s: &AppState, mac: Mac, target: impl FnOnce() -> Result<ssh::Target, String> + Send + 'static, cmd: &str) -> Result<String, String> {
+    async fn run_on<R: Running>(&self, s: &AppState, mac: Mac, target: impl FnOnce() -> Result<(ssh::Target, R), String> + Send + 'static, cmd: &str) -> Result<String, String> {
         let (runner, s, cmd) = (self.clone(), s.clone(), cmd.to_string());
         tokio::spawn(async move { runner.run_held(&s, mac, target, &cmd).await }).await.unwrap_or_else(|e| Err(format!("the SSH command failed: {e}")))
     }
 
     /// [`run_on`](Self::run_on)'s run, with the AP's slot held.
-    async fn run_held(&self, s: &AppState, mac: Mac, target: impl FnOnce() -> Result<ssh::Target, String>, cmd: &str) -> Result<String, String> {
+    async fn run_held<R: Running>(&self, s: &AppState, mac: Mac, target: impl FnOnce() -> Result<(ssh::Target, R), String>, cmd: &str) -> Result<String, String> {
         let held = self.aps.lock().unwrap().entry(mac).or_default().clone();
         let mut slot = held.lock().await;
         // Checked with the slot held: a refusal closes what is open.
-        let target = match target() {
+        let (target, mut running) = match target() {
             Ok(t) => t,
             Err(why) => {
                 if let Some(open) = slot.open.take() {
@@ -115,6 +116,7 @@ impl Runner {
         }
         if let Some(open) = &mut slot.open {
             open.used = Instant::now();
+            running.start();
             match open.session.run_finished(cmd, self.timeout).await {
                 Ok(out) => return Ok(out),
                 // Ended under it: once more on a new one.
@@ -151,6 +153,7 @@ impl Runner {
             }
         };
         slot.refused = None;
+        running.start();
         let out = session.run_finished(cmd, self.timeout).await;
         // Not kept: a session that timed out or ended under the command.
         if let Err(f @ (Failure::TimedOut | Failure::Unreachable(_))) = out {
@@ -173,6 +176,16 @@ impl Runner {
         slot.lock().await.open.is_some()
     }
 }
+
+/// What a command's check gives: held until the command ends (dropped then, with the AP's
+/// slot), and told when the command is sent to the AP, which it may not be (a session that
+/// can't be opened).
+pub trait Running: Send + 'static {
+    /// The command is sent (again, on a new session, if the kept one had ended).
+    fn start(&mut self) {}
+}
+
+impl Running for () {}
 
 /// The last answer of each read (by key), shared by the pages asking for it: one asked
 /// within its freshness of the last gets that one, so several pages cost the AP one run.
@@ -248,9 +261,9 @@ mod tests {
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn target(port: u16, user: &str) -> Result<ssh::Target, String> {
+    fn target(port: u16, user: &str) -> Result<(ssh::Target, ()), String> {
         let expected = ed25519_key().public_key().fingerprint(russh::keys::HashAlg::Sha256).to_string();
-        Ok(ssh::Target { ip: "127.0.0.1".into(), port, expected, logins: vec![ssh::Login::Password(user.into(), "pw".into())] })
+        Ok((ssh::Target { ip: "127.0.0.1".into(), port, expected, logins: vec![ssh::Login::Password(user.into(), "pw".into())] }, ()))
     }
 
     #[tokio::test]
@@ -263,7 +276,7 @@ mod tests {
         }
         assert_eq!(connections.load(Ordering::Relaxed), 1, "one session");
         // The site turning SSH off: refused, and the session closed.
-        assert_eq!(runner.run_on(&s, mac, || Err("SSH to the APs is off".into()), "x").await.unwrap_err(), "SSH to the APs is off");
+        assert_eq!(runner.run_on(&s, mac, || Err::<(ssh::Target, ()), _>("SSH to the APs is off".into()), "x").await.unwrap_err(), "SSH to the APs is off");
         assert!(!runner.is_open(&mac).await);
         runner.run_on(&s, mac, move || target(port, "runs"), "x").await.unwrap();
         assert_eq!(connections.load(Ordering::Relaxed), 2, "a new one");
@@ -331,14 +344,67 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_command_runs_only_if_its_check_passes_with_the_slot_held() {
+    async fn a_command_runs_only_if_its_check_passes_once_apctl_may_log_in() {
         let (s, _rx, _dir) = crate::api::tests::state();
         let (runner, mac): (Runner, Mac) = (Runner::default(), "02:00:00:00:00:01".parse().unwrap());
-        let refused = runner.run_if(&s, mac, "x needs", "y", COMMAND_TIMEOUT, |_| Err("the AP is scanning".into())).await;
-        assert_eq!(refused, Err("the AP is scanning".into()));
-        // Passed: on to the site's own checks (the test state is in shadow mode).
-        let shadow = runner.run_if(&s, mac, "x needs", "y", COMMAND_TIMEOUT, |_| Ok(())).await.unwrap_err();
+        // The site's own checks first (the test state is in shadow mode): the command's
+        // check isn't asked.
+        let shadow = runner.run_if(&s, mac, "x needs", "y", COMMAND_TIMEOUT, |_| -> Result<(), String> { panic!("checked") }).await.unwrap_err();
         assert!(shadow.starts_with("x needs active mode"), "{shadow}");
+        // Refused by the check: nothing sent.
+        let (port, connections) = serve_counting(vec![ed25519_key()], None).await;
+        let refused = runner.run_on(&s, mac, move || target(port, "runs").and(Err::<(ssh::Target, ()), _>("the AP is scanning".into())), "y").await;
+        assert_eq!(refused, Err("the AP is scanning".into()));
+        assert_eq!(connections.load(Ordering::SeqCst), 0);
+    }
+
+    /// Notes when it starts and when it is dropped.
+    struct Noted(Arc<std::sync::Mutex<Vec<&'static str>>>);
+    impl Running for Noted {
+        fn start(&mut self) {
+            self.0.lock().unwrap().push("start");
+        }
+    }
+    impl Drop for Noted {
+        fn drop(&mut self) {
+            self.0.lock().unwrap().push("end");
+        }
+    }
+
+    #[tokio::test]
+    async fn what_a_check_gives_is_told_when_its_command_is_sent_and_held_until_it_ends() {
+        let (s, _rx, _dir) = crate::api::tests::state();
+        let (port, _) = serve_counting(vec![ed25519_key()], None).await;
+        let quick = Runner { timeout: Duration::from_millis(300), ..Runner::default() };
+        let mac: Mac = "02:00:00:00:00:01".parse().unwrap();
+        let notes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let n = notes.clone();
+        quick.run_on(&s, mac, move || Ok((target(port, "runs")?.0, Noted(n))), "x").await.unwrap();
+        assert_eq!(*notes.lock().unwrap(), ["start", "end"]);
+        // A session that can't be opened (nothing listening): never sent.
+        notes.lock().unwrap().clear();
+        let n = notes.clone();
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let away: Mac = "02:00:00:00:00:03".parse().unwrap();
+        quick.run_on(&s, away, move || Ok((target(closed, "runs")?.0, Noted(n))), "x").await.unwrap_err();
+        assert_eq!(*notes.lock().unwrap(), ["end"]);
+        // Its page gone, still held until the command ends.
+        notes.lock().unwrap().clear();
+        let n = notes.clone();
+        let other: Mac = "02:00:00:00:00:02".parse().unwrap();
+        let gone = tokio::time::timeout(Duration::from_millis(50), quick.run_on(&s, other, move || Ok((target(port, "hangs")?.0, Noted(n))), "x")).await;
+        assert!(gone.is_err());
+        let notes_now = || notes.lock().unwrap().clone();
+        let sent = Instant::now();
+        while notes_now().is_empty() && sent.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(notes_now(), ["start"], "sent, and still running");
+        let ends = Instant::now() + Duration::from_secs(5);
+        while notes_now().len() < 2 && Instant::now() < ends {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(notes_now(), ["start", "end"], "dropped once it timed out");
     }
 
     #[tokio::test]

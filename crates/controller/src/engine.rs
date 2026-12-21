@@ -325,8 +325,9 @@ pub struct Live {
     pub full_scans: HashMap<Mac, crate::fullscan::FullScan>,
     /// Packet captures, under way and done (see `packetcap`).
     pub captures: crate::packetcap::Captures,
-    /// When the spectrum analyser last read each AP (see [`crate::spectral::in_use`]).
-    pub spectral: HashMap<Mac, std::time::Instant>,
+    /// The spectrum analyser's reads of each AP: one under way (`None`), or when the last
+    /// ended (see [`crate::spectral::in_use`]).
+    pub spectral: HashMap<Mac, Option<std::time::Instant>>,
     /// APs waiting for adoption, being adopted or being forgotten.
     pub adoption: crate::adopt::Adoption,
     /// Last config pushed to each AP (by the other controller or by apctl),
