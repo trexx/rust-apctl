@@ -626,6 +626,16 @@ pub async fn pages_only(State(s): State<AppState>, req: Request, next: Next) -> 
     Ok(next.run(req).await)
 }
 
+/// For the reads that act on an AP (an SSH login to it, a command run there): the CSRF
+/// header, as a change has (see [`csrf_ok`]), so a link from another site, which a
+/// browser follows with the session cookie, doesn't make apctl log in to an AP.
+pub async fn asked_by_page(req: Request, next: Next) -> Result<Response, ApiError> {
+    if !csrf_ok(req.headers()) {
+        return Err(csrf_refused());
+    }
+    Ok(next.run(req).await)
+}
+
 /// Whether a request carries the header every change must have. Browsers
 /// cannot add custom headers to cross-site requests without a CORS preflight,
 /// which this server never approves, so another website cannot make a
