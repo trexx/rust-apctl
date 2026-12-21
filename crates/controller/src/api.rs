@@ -203,6 +203,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/devices/{mac}/captures", get(crate::packetcap::list).post(crate::packetcap::create))
         // An SSH login to the AP, as the link detail's.
         .route("/api/devices/{mac}/spectral", get(crate::spectral::get).route_layer(secret.clone()).route_layer(by_page.clone()))
+        .route("/api/devices/{mac}/spectral/blocks", get(crate::spectral::other_blocks))
         .route("/api/captures/{id}/stop", axum::routing::post(crate::packetcap::stop_one))
         .route("/api/captures/{id}", axum::routing::delete(crate::packetcap::delete))
         // Packet data: withheld in read-only mode, as secrets are.

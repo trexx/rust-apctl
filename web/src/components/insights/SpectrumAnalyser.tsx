@@ -1,22 +1,12 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { CSSProperties, PointerEvent } from "react";
 import { Link as RouterLink } from "react-router";
-import { useSpectral, useSshRefusal } from "../../api";
+import { useSpectral, useSpectralBlocks, useSshRefusal } from "../../api";
 import type { RadioOverview, SpectralRead, Sweep } from "../../api";
 import { ErrorNote, SshNote } from "../common";
 import { ago, dbm, useNow } from "../../format";
 import { useDarkMode } from "../../theme";
 import { placeTip } from "../tip";
-
-/** The other 5 GHz 80 MHz blocks a radio may listen on (as the server's `BLOCKS_5GHZ`): centre and channels. */
-const BLOCKS: [number, string][] = [
-  [5210, "36–48"],
-  [5290, "52–64"],
-  [5530, "100–112"],
-  [5610, "116–128"],
-  [5690, "132–144"],
-  [5775, "149–161"],
-];
 
 /** Reads kept for the waterfall (one a second). */
 const ROWS = 60;
@@ -30,9 +20,13 @@ export function SpectrumAnalyser({ band, radios }: { band: "ng" | "na"; radios: 
   const [open, setOpen] = useState(false);
   const refused = useSshRefusal();
   const ap = on.find((r) => r.mac === picked) ?? on[0];
-  // Another block only with the radio at 80 MHz: the width it was checked at (as the server).
-  const blocks = band === "na" && ap?.bw === 80;
-  const centre = blocks ? block : null;
+  // The other blocks it may read (of its width, allowed here, not its own), as the server has them.
+  const width = ap?.bw ?? null;
+  const listed = useSpectralBlocks(ap?.mac ?? "", band, [width, ap?.channel ?? null], band === "na" && ap !== undefined);
+  const others = listed.data?.blocks ?? [];
+  const centre = others.some((b) => b.centre_mhz === block) ? block : null;
+  // The AP's firmware reads nothing at 160 MHz (as the server).
+  const unread = width !== null && width >= 160 ? `The AP's firmware doesn't read the spectrum with the radio at ${width} MHz.` : null;
   return (
     <div className="panel">
       <div className="panel-head">
@@ -48,17 +42,15 @@ export function SpectrumAnalyser({ band, radios }: { band: "ng" | "na"; radios: 
                 </option>
               ))}
             </select>
-            {blocks ? (
-              <select aria-label="Block" value={block ?? ""} onChange={(e) => setBlock(e.target.value ? Number(e.target.value) : null)}>
+            {others.length > 0 && (
+              <select aria-label="Block" value={centre ?? ""} onChange={(e) => setBlock(e.target.value ? Number(e.target.value) : null)}>
                 <option value="">Its own channels</option>
-                {BLOCKS.map(([c, chans]) => (
-                  <option key={c} value={c}>
-                    Channels {chans}
+                {others.map((b) => (
+                  <option key={b.centre_mhz} value={b.centre_mhz}>
+                    {b.first === b.last ? `Channel ${b.first}` : `Channels ${b.first}–${b.last}`}
                   </option>
                 ))}
               </select>
-            ) : (
-              band === "na" && <span className="muted small">other blocks need the radio at 80 MHz</span>
             )}
           </>
         )}
@@ -69,11 +61,13 @@ export function SpectrumAnalyser({ band, radios }: { band: "ng" | "na"; radios: 
         <Reading key={`${ap.mac} ${band} ${centre}`} ap={ap} band={band} centre={centre} onStop={() => setOpen(false)} />
       ) : (
         <p>
-          <button type="button" disabled={refused !== null} title={refused?.why} onClick={() => setOpen(true)}>
+          <button type="button" disabled={refused !== null || unread !== null} title={refused?.why ?? unread ?? undefined} onClick={() => setOpen(true)}>
             Start
           </button>{" "}
           {refused ? (
             <SshNote refusal={refused} />
+          ) : unread ? (
+            <span className="muted">{unread}</span>
           ) : (
             <span className="muted">
               The radio's own measurement of the power on each frequency, read from {ap.name ?? ap.mac} over SSH every

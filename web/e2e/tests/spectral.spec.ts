@@ -81,27 +81,31 @@ test("the spectrum analyser can't be started while SSH can't be used, and says w
 
 test("the axis names the block's channels, and a narrower read under the pointer is drawn", async ({ page }) => {
   const now = Math.floor(Date.now() / 1000);
-  // Its own block: 160 MHz (two detectors, 128 bins) until the test narrows it to 80 MHz.
+  // Its own block: 80 MHz until the test narrows it to 40 MHz.
   let narrow = false;
   await asActive(page);
   await page.route("**/api/devices/*/spectral?*", (route) => {
     const url = new URL(route.request().url());
     const centre = url.searchParams.get("centre");
-    const own = !narrow ? { ...sweep(5170), end_mhz: 5330, centre_mhz: 5250, bins: [...sweep(5170).bins, ...sweep(5250).bins] } : sweep(5170);
+    const own = !narrow ? sweep(5170) : { ...sweep(5170), end_mhz: 5210, centre_mhz: 5190, bins: sweep(5170).bins.slice(0, 32) };
     return route.fulfill({ json: { ap_mac: url.pathname.split("/")[3], band: "na", at: now, sweep: centre ? sweep(Number(centre) - 40) : own } });
   });
+  // As a US AP's: 149-161 among its blocks.
+  await page.route("**/api/devices/*/spectral/blocks?*", (route) =>
+    route.fulfill({ json: { width: 80, channel: 48, blocks: [{ centre_mhz: 5290, first: 52, last: 64 }, { centre_mhz: 5775, first: 149, last: 161 }] } }),
+  );
   await page.goto("/radios");
   await page.getByRole("button", { name: "Environment", exact: true }).click();
   const panel = page.locator(".panel").filter({ hasText: "Spectrum analyser" });
   await panel.getByRole("button", { name: "Start" }).click();
-  const wide = panel.getByRole("img", { name: "Spectrum from 5170 to 5330 MHz" });
+  const wide = panel.getByRole("img", { name: "Spectrum from 5170 to 5250 MHz" });
   await expect(wide).toBeVisible();
-  // On its last bins, while the radio goes to 80 MHz.
+  // On its last bins, while the radio goes to 40 MHz.
   const box = (await wide.boundingBox())!;
   await wide.hover({ position: { x: box.width * 0.97, y: box.height / 2 } });
-  await expect(panel.locator(".chart-tip")).toContainText("channel 64");
+  await expect(panel.locator(".chart-tip")).toContainText("channel 48");
   narrow = true;
-  await expect(panel.getByRole("img", { name: "Spectrum from 5170 to 5250 MHz" })).toBeVisible();
+  await expect(panel.getByRole("img", { name: "Spectrum from 5170 to 5210 MHz" })).toBeVisible();
   await expect(panel.locator(".chart-tip")).toHaveCount(0);
 
   // Above 144 the channels are 149, 153 and so on.
@@ -142,18 +146,25 @@ test("the strongest since started, and the count of reads, go back further than 
   await expect(panel.getByRole("img", { name: "The last 60 reads, newest at the top" })).toBeVisible();
 });
 
-test("another block is offered only with the radio at 80 MHz", async ({ page }) => {
-  // The 5 GHz radios at 40 MHz.
-  await page.route("**/api/rf/radios*", async (route) => {
-    const res = await route.fetch();
-    const radios = (await res.json()) as { radio: string; bw: number | null }[];
-    await route.fulfill({ response: res, json: radios.map((r) => (r.radio === "na" ? { ...r, bw: 40 } : r)) });
-  });
+test("the blocks offered are the AP's, and a radio at 160 MHz isn't read", async ({ page }) => {
+  // A radio at 40 MHz: blocks of 40 MHz, as apctl lists them.
+  await page.route("**/api/devices/*/spectral/blocks?*", (route) =>
+    route.fulfill({ json: { width: 40, channel: 44, blocks: [{ centre_mhz: 5190, first: 36, last: 40 }, { centre_mhz: 5270, first: 52, last: 56 }] } }),
+  );
   await asActive(page);
   await page.goto("/radios");
   await page.getByRole("button", { name: "Environment", exact: true }).click();
   const panel = page.locator(".panel").filter({ hasText: "Spectrum analyser" });
-  await expect(panel.getByRole("button", { name: "Start" })).toBeVisible();
-  await expect(panel.getByLabel("Block")).toHaveCount(0);
-  await expect(panel.getByText("other blocks need the radio at 80 MHz")).toBeVisible();
+  await expect(panel.getByLabel("Block").locator("option")).toHaveText(["Its own channels", "Channels 36–40", "Channels 52–56"]);
+
+  // The 5 GHz radios at 160 MHz: not read.
+  await page.route("**/api/rf/radios*", async (route) => {
+    const res = await route.fetch();
+    const radios = (await res.json()) as { radio: string; bw: number | null }[];
+    await route.fulfill({ response: res, json: radios.map((r) => (r.radio === "na" ? { ...r, bw: 160 } : r)) });
+  });
+  await page.reload();
+  await page.getByRole("button", { name: "Environment", exact: true }).click();
+  await expect(panel.getByRole("button", { name: "Start" })).toBeDisabled();
+  await expect(panel.getByText("The AP's firmware doesn't read the spectrum with the radio at 160 MHz.")).toBeVisible();
 });

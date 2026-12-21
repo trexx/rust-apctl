@@ -1574,7 +1574,25 @@ export interface SpectralRead {
   sweep: Sweep;
 }
 
-/** An AP radio's spectrum, read over SSH every second while `enabled` (every 10 s while it can't be); on 5 GHz of another 80 MHz block when `centre` is given. */
+/** Another block a 5 GHz radio may read: its centre (MHz), first and last channels. */
+export interface SpectralBlock {
+  centre_mhz: number;
+  first: number;
+  last: number;
+}
+
+/** The radio's width and channel as reported, and the other blocks it may read (of its width, on channels allowed there, not its own). */
+export interface SpectralBlocks {
+  width: number | null;
+  channel: number | null;
+  blocks: SpectralBlock[];
+}
+
+/** The other blocks an AP's radio may read, while `enabled`; asked again when its width or channel (`at`) changes. */
+export const useSpectralBlocks = (mac: Mac, band: string, at: [number | null, number | null], enabled: boolean) =>
+  useQuery({ queryKey: ["spectral-blocks", mac, band, ...at], queryFn: getting<SpectralBlocks>(`/api/devices/${mac}/spectral/blocks?band=${band}`), enabled });
+
+/** An AP radio's spectrum, read over SSH every second while `enabled` (every 10 s while it can't be); on 5 GHz of another block when `centre` is given. */
 export const useSpectral = (mac: Mac, band: string, centre: number | null, enabled: boolean) =>
   useQuery({
     queryKey: ["spectral", mac, band, centre],

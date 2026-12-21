@@ -23,8 +23,6 @@ use crate::api::{ApiError, AppState, Json, MacPath, Query};
 
 /// FFTs per read: about 0.1 s on the AP, and about 24 KB of output (64 KiB at most).
 const SAMPLES: u32 = 50;
-/// FFTs per read at 160 MHz, two detectors a sample: about half the output again.
-const SAMPLES_160: u32 = 25;
 /// How long one read answers for (several pages share it).
 const FRESH: Duration = Duration::from_millis(800);
 /// The command's own limits on the AP, seconds: to set the block, to read (the tool gives
@@ -39,8 +37,49 @@ const LIMIT: Duration = Duration::from_secs((SET_SECS + READ_SECS + STOP_SECS + 
 const IN_USE: Duration = Duration::from_secs(5);
 /// The models it was checked on.
 const CHECKED_MODELS: &[&str] = &["U6M"];
-/// The 5 GHz 80 MHz blocks another block may be: their centres, MHz.
-pub const BLOCKS_5GHZ: [u32; 6] = [5210, 5290, 5530, 5610, 5690, 5775];
+
+/// Another block a 5 GHz radio may read: its centre (MHz) and first and last channels.
+#[derive(Debug, Serialize, PartialEq)]
+pub struct Block {
+    centre_mhz: u32,
+    first: i64,
+    last: i64,
+}
+
+/// The other blocks a 5 GHz radio at `width` on `channel` may read, as checked on an AP
+/// (a U6-Mesh, 8.9.6): blocks of its own width (single channels at 20 MHz), all of whose
+/// channels the AP may use there (the country's, indoor or outdoor), other than its own.
+/// None at 160 MHz, where it reads nothing (see [`radio`]).
+fn blocks(state: Option<&Value>, mac: &Mac, width: i64, channel: i64) -> Vec<Block> {
+    let n = match width {
+        20 => 1,
+        40 => 2,
+        80 => 4,
+        _ => return Vec::new(),
+    };
+    let allowed = match state {
+        Some(st) => {
+            let d = crate::settings::docs(st, "devices").find(|d| crate::settings::doc_mac(&d["mac"]) == Some(*mac)).unwrap_or(&Value::Null);
+            crate::settings::allowed_channels(crate::settings::country(st), "na", width, crate::settings::outdoor(st, d))
+        }
+        None => crate::settings::band_channels("na", width),
+    };
+    // Blocks start at 36, 100 and 149 (36-64, 100-144, 149-165 each in steps of 4).
+    let first_of = |c: i64| {
+        let base = if c <= 64 { 36 } else if c <= 144 { 100 } else { 149 };
+        base + (c - base) / (4 * n) * (4 * n)
+    };
+    let mut out: Vec<Block> = Vec::new();
+    for &c in &allowed {
+        let first = first_of(c);
+        let last = first + 4 * (n - 1);
+        if first != c || first == first_of(channel) || !(0..n).all(|i| allowed.contains(&(first + 4 * i))) {
+            continue;
+        }
+        out.push(Block { centre_mhz: (5000 + 5 * (first + last) / 2) as u32, first, last });
+    }
+    out
+}
 
 /// One read: the block measured, and each bin's power.
 #[derive(Debug, PartialEq, Serialize)]
@@ -245,7 +284,12 @@ fn limited(cmd: &str, secs: u32, stop: &str) -> String {
 fn command(ifname: &str, centre: Option<u32>, samples: u32) -> String {
     let agile = match centre {
         // Setting the block starts no scan: nothing to stop.
-        Some(c) => limited(&format!("spectraltool -i {ifname} -a frequency {c}"), SET_SECS, "") + "if [ $rc -ne 0 ]; then cat log; rm -f log; exit 1; fi; ",
+        // A block the radio doesn't take is refused with a message, the tool exiting 0.
+        Some(c) => {
+            limited(&format!("spectraltool -i {ifname} -a frequency {c}"), SET_SECS, "")
+                + "if grep -q 'Invalid parameter value' log; then echo \"the AP refused that block\"; rm -f log; exit 1; fi; \
+                   if [ $rc -ne 0 ]; then cat log; rm -f log; exit 1; fi; "
+        }
         None => String::new(),
     };
     // The agile scan is stopped only by an agile stopscan.
@@ -262,7 +306,7 @@ fn command(ifname: &str, centre: Option<u32>, samples: u32) -> String {
 pub struct SpectralQuery {
     /// `ng` or `na`.
     band: String,
-    /// On 5 GHz: another 80 MHz block's centre (one of [`BLOCKS_5GHZ`]).
+    /// On 5 GHz: another block's centre (one of [`blocks`]).
     centre: Option<u32>,
 }
 
@@ -295,8 +339,8 @@ impl Read {
     fn checked(s: &AppState, mac: Mac, band: &str, centre: Option<u32>) -> Result<Read, String> {
         let before = s.live.write().unwrap().spectral.insert(mac, None);
         let read = Read { s: s.clone(), mac, before, sent: false };
-        let (_, width) = radio(s, &mac, band)?;
-        other_block(width, centre)?;
+        let (_, width, channel) = radio(s, &mac, band)?;
+        other_block(s, &mac, width, channel, centre)?;
         Ok(read)
     }
 }
@@ -318,18 +362,20 @@ impl Drop for Read {
     }
 }
 
-/// Whether a radio `width` MHz wide may read another block (`centre`): only at 80 MHz, the
-/// width checked on an AP (the driver's scan width follows the radio's; at another the
-/// 80 MHz blocks may not be blocks it reads). Its own block it reads at any.
-fn other_block(width: i64, centre: Option<u32>) -> Result<(), String> {
-    match centre {
-        Some(_) if width != 80 => Err(format!("another block needs the radio at 80 MHz (it is at {width} MHz)")),
-        _ => Ok(()),
+/// Whether the radio (`width` MHz on `channel`) may read another block (`centre`): one of
+/// its [`blocks`]. Its own block it reads at any width it reads at.
+fn other_block(s: &AppState, mac: &Mac, width: i64, channel: i64, centre: Option<u32>) -> Result<(), String> {
+    let Some(c) = centre else { return Ok(()) };
+    let live = s.live.read().unwrap();
+    if blocks(live.state.as_deref(), mac, width, channel).iter().any(|b| b.centre_mhz == c) {
+        return Ok(());
     }
+    Err(format!("the radio can't read the block at {c} MHz: at {width} MHz it reads others of its own width, on channels allowed here"))
 }
 
-/// The radio's interface on the AP (`wifi0`) and width (MHz), if it may be read now; else why not.
-fn radio(s: &AppState, mac: &Mac, band: &str) -> Result<(String, i64), String> {
+/// The radio's interface on the AP (`wifi0`), width (MHz) and channel, if it may be read
+/// now; else why not.
+fn radio(s: &AppState, mac: &Mac, band: &str) -> Result<(String, i64, i64), String> {
     let live = s.live.read().unwrap();
     let d = live.devices.get(mac).ok_or("unknown AP")?;
     if !d.online {
@@ -356,7 +402,25 @@ fn radio(s: &AppState, mac: &Mac, band: &str) -> Result<(String, i64), String> {
     }
     let name = r.name.as_deref().filter(|n| n.len() <= 8 && n.starts_with("wifi") && n[4..].chars().all(|c| c.is_ascii_digit()));
     let name = name.map(str::to_string).ok_or("the AP doesn't name its radio")?;
-    Ok((name, r.bw.unwrap_or(20)))
+    let width = r.bw.unwrap_or(20);
+    // The driver refuses every spectral scan then (checked on a U6-Mesh, 8.9.6).
+    if width >= 160 {
+        return Err(format!("the AP's firmware doesn't read the spectrum with the radio at {width} MHz"));
+    }
+    Ok((name, width, r.channel.unwrap_or(0)))
+}
+
+/// GET /api/devices/{mac}/spectral/blocks?band=na: the radio's width and channel, and the
+/// other [`blocks`] it may read (none on 2.4 GHz, or with the radio off).
+pub async fn other_blocks(State(s): State<AppState>, MacPath(mac): MacPath, Query(q): Query<SpectralQuery>) -> Result<Json<Value>, ApiError> {
+    let live = s.live.read().unwrap();
+    let r = live.devices.get(&mac).ok_or_else(|| ApiError::not_found("unknown AP"))?.snapshot.radios.iter().find(|r| r.radio == q.band);
+    let (width, channel) = r.map_or((None, None), |r| (r.bw, r.channel));
+    let list = match (q.band.as_str(), width, channel) {
+        ("na", Some(w), Some(c)) if c > 0 => blocks(live.state.as_deref(), &mac, w, c),
+        _ => Vec::new(),
+    };
+    Ok(Json(json!({ "width": width, "channel": channel, "blocks": list })))
 }
 
 /// GET /api/devices/{mac}/spectral?band=na[&centre=5290]: one read of the radio's spectrum,
@@ -366,14 +430,11 @@ pub async fn get(State(s): State<AppState>, MacPath(mac): MacPath, Query(q): Que
     if !matches!(q.band.as_str(), "ng" | "na") {
         return Err(ApiError::bad("band is ng or na"));
     }
-    if let Some(c) = q.centre
-        && (q.band != "na" || !BLOCKS_5GHZ.contains(&c))
-    {
-        return Err(ApiError::bad(format!("another block is one of the 5 GHz 80 MHz blocks: {BLOCKS_5GHZ:?} MHz")));
+    if q.centre.is_some() && q.band != "na" {
+        return Err(ApiError::bad("another block is on 5 GHz only"));
     }
-    let (ifname, width) = radio(&s, &mac, &q.band).and_then(|(i, w)| other_block(w, q.centre).map(|()| (i, w))).map_err(ApiError::conflict)?;
+    let (ifname, ..) = radio(&s, &mac, &q.band).and_then(|(i, w, c)| other_block(&s, &mac, w, c, q.centre).map(|()| (i, w))).map_err(ApiError::conflict)?;
     let (band, centre) = (q.band.clone(), q.centre);
-    let samples = if width >= 160 && centre.is_none() { SAMPLES_160 } else { SAMPLES };
     s.spectral_reads
         .get((mac, q.band, q.centre), FRESH, || async {
             // Checked again once the AP is ours: it may have started a scan, a capture or an
@@ -381,7 +442,7 @@ pub async fn get(State(s): State<AppState>, MacPath(mac): MacPath, Query(q): Que
             let again = band.clone();
             let check = move |s: &AppState| Read::checked(s, mac, &again, centre);
             // Once: a read left running on the AP by a session that ended would refuse a second.
-            let out = s.ssh_runner.once().run_if(&s, mac, "the spectrum analyser needs", &command(&ifname, centre, samples), LIMIT, check).await?;
+            let out = s.ssh_runner.once().run_if(&s, mac, "the spectrum analyser needs", &command(&ifname, centre, SAMPLES), LIMIT, check).await?;
             let sweep = parse(&out)?;
             Ok(json!({ "ap_mac": mac, "band": band, "at": crate::clock::now_ts(), "sweep": sweep }))
         })
@@ -477,7 +538,10 @@ S.No   Num-FFT-Bins  target_reset_count  num_freq_spans(M)
         let agile = command("wifi1", Some(5290), 50);
         let (set, read) = agile.split_once("spectraltool -i wifi1 -a get_samples 50").unwrap();
         assert!(set.contains("exit 1; fi; spectraltool -i wifi1 -a frequency 5290 </dev/null >log 2>&1 & ") && set.contains("( sleep 1; kill $p 2>/dev/null && : )"), "{agile}");
-        assert!(set.ends_with("if [ $rc -ne 0 ]; then cat log; rm -f log; exit 1; fi; "), "a block not set reads nothing: {agile}");
+        assert!(
+            set.ends_with("if grep -q 'Invalid parameter value' log; then echo \"the AP refused that block\"; rm -f log; exit 1; fi; if [ $rc -ne 0 ]; then cat log; rm -f log; exit 1; fi; "),
+            "a block not set (refused with a message, or failed) reads nothing: {agile}"
+        );
         assert!(read.contains("( sleep 3; kill $p 2>/dev/null && { spectraltool -i wifi1 -a stopscan </dev/null"), "an agile read's stop is agile: {agile}");
     }
 
@@ -533,8 +597,31 @@ S.No   Num-FFT-Bins  target_reset_count  num_freq_spans(M)
         assert_eq!(why(r#"{"band":"na","centre":5290}"#).await.unwrap().1, "unknown AP", "checked after the query");
         assert_eq!(why(r#"{"band":"ax"}"#).await.unwrap().0, 400);
         assert_eq!(why(r#"{"band":"ng","centre":5290}"#).await.unwrap().0, 400, "2.4 GHz has no other block");
-        assert_eq!(why(r#"{"band":"na","centre":5300}"#).await.unwrap().0, 400);
+        // A block the AP doesn't have: checked against its own (see `blocks`).
+        assert_eq!(why(r#"{"band":"na","centre":5300}"#).await, Some((409, "unknown AP".into())));
         assert_eq!(why(r#"{"band":"na"}"#).await, Some((409, "unknown AP".into())));
+    }
+
+    #[tokio::test]
+    async fn the_page_is_told_the_blocks_a_radio_may_read() {
+        let (s, _rx, _dir) = crate::api::tests::state();
+        let mac: Mac = "02:00:00:00:00:01".parse().unwrap();
+        let list = |band: &str| {
+            let s = s.clone();
+            let q: SpectralQuery = serde_json::from_value(json!({ "band": band })).unwrap();
+            async move { other_blocks(State(s), MacPath(mac), Query(q)).await.map(|Json(v)| v).map_err(|ApiError(status, _)| status.as_u16()) }
+        };
+        assert_eq!(list("na").await, Err(404));
+        let inform = json!({
+            "model": "U6M", "radio_table": [{ "name": "wifi0", "radio": "ng" }, { "name": "wifi1", "radio": "na" }],
+            "vap_table": [{ "name": "wifi1ap1", "radio": "na", "channel": 44, "bw": 80, "bssid": "02:00:00:00:00:11", "essid": "Home", "usage": "user" }],
+        });
+        crate::packetcap::tests::heard(&mut s.live.write().unwrap(), mac, inform);
+        let na = list("na").await.unwrap();
+        assert_eq!((na["width"].clone(), na["channel"].clone()), (json!(80), json!(44)));
+        assert_eq!(na["blocks"][0], json!({ "centre_mhz": 5290, "first": 52, "last": 64 }));
+        assert!(na["blocks"].as_array().unwrap().iter().all(|b| b["centre_mhz"] != 5210), "not its own");
+        assert_eq!(list("ng").await.unwrap()["blocks"], json!([]));
     }
 
     #[test]
@@ -549,14 +636,11 @@ S.No   Num-FFT-Bins  target_reset_count  num_freq_spans(M)
             "vap_table": [{ "name": "wifi1ap1", "radio": "na", "channel": 48, "bw": 80, "bssid": "02:00:00:00:00:11", "essid": "Home", "usage": "user" }],
         });
         crate::packetcap::tests::heard(&mut s.live.write().unwrap(), mac, inform);
-        assert_eq!(radio(&s, &mac, "na"), Ok(("wifi1".to_string(), 80)));
-        // Another block at 80 MHz alone, as checked.
-        assert_eq!(other_block(80, Some(5290)), Ok(()));
-        for width in [20, 40, 160] {
-            assert_eq!(other_block(width, Some(5290)), Err(format!("another block needs the radio at 80 MHz (it is at {width} MHz)")));
-            assert_eq!(other_block(width, None), Ok(()), "its own");
-        }
+        assert_eq!(radio(&s, &mac, "na"), Ok(("wifi1".to_string(), 80, 48)));
+        // Another block: one of its blocks, not its own.
         assert!(Read::checked(&s, mac, "na", Some(5290)).is_ok());
+        let own = Read::checked(&s, mac, "na", Some(5210)).err().unwrap();
+        assert!(own.contains("can't read the block at 5210 MHz"), "{own}");
         assert!(radio(&s, &mac, "ng").unwrap_err().contains("off, or has no network"));
         // Not beside a full scan, stuck ones too (still running on the AP).
         let stuck = crate::fullscan::FullScan { asked: Some(1), sent: Some(1), started: Some(2), results: None, ended: Some(3), state: crate::fullscan::State::Stuck };
@@ -600,6 +684,38 @@ S.No   Num-FFT-Bins  target_reset_count  num_freq_spans(M)
         assert!(ended.elapsed() < Duration::from_secs(1));
         s.live.write().unwrap().spectral.insert(mac, Some(Instant::now() - IN_USE));
         assert!(!in_use());
+    }
+
+    #[test]
+    fn a_radio_at_160_mhz_isnt_read() {
+        let (s, _rx, _dir) = crate::api::tests::state();
+        let mac: Mac = "02:00:00:00:00:01".parse().unwrap();
+        let inform = json!({
+            "model": "U6M", "radio_table": [{ "name": "wifi1", "radio": "na" }],
+            "vap_table": [{ "name": "wifi1ap1", "radio": "na", "channel": 44, "bw": 160, "bssid": "02:00:00:00:00:11", "essid": "Home", "usage": "user" }],
+        });
+        crate::packetcap::tests::heard(&mut s.live.write().unwrap(), mac, inform);
+        assert_eq!(radio(&s, &mac, "na"), Err("the AP's firmware doesn't read the spectrum with the radio at 160 MHz".to_string()));
+    }
+
+    #[test]
+    fn the_other_blocks_are_of_the_radios_width_on_channels_allowed_there_not_its_own() {
+        let mac: Mac = "02:00:00:00:00:01".parse().unwrap();
+        let europe = json!({ "setting": [{ "key": "country", "code": "276", "site_id": "s1" }] });
+        let centres = |state: Option<&Value>, width, channel| blocks(state, &mac, width, channel).iter().map(|b| b.centre_mhz).collect::<Vec<_>>();
+        // As on the AP checked (Europe, channel 44): 80 MHz blocks but its own (36-48);
+        // 132-144 and 149-161 make none there.
+        assert_eq!(centres(Some(&europe), 80, 44), [5290, 5530, 5610]);
+        assert_eq!(blocks(Some(&europe), &mac, 80, 44)[0], Block { centre_mhz: 5290, first: 52, last: 64 });
+        // At 40 MHz pairs, at 20 single channels.
+        assert_eq!(centres(Some(&europe), 40, 44), [5190, 5270, 5310, 5510, 5550, 5590, 5630, 5670]);
+        let single = centres(Some(&europe), 20, 44);
+        assert_eq!((single.len(), single[0], single.contains(&5220), single.contains(&5260)), (18, 5180, false, true));
+        // US rules (no country setting read): 132-144 and 149-161 too.
+        assert_eq!(centres(None, 80, 44), [5290, 5530, 5610, 5690, 5775]);
+        assert_eq!(centres(None, 80, 149), [5210, 5290, 5530, 5610, 5690]);
+        // None at 160 MHz, which isn't read.
+        assert!(centres(None, 160, 44).is_empty());
     }
 
     /// The real informs kept outside the repository (APCTL_TESTDATA), when there: their
