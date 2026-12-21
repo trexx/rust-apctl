@@ -21,8 +21,10 @@ use serde_json::{Value, json};
 
 use crate::api::{ApiError, AppState, Json, MacPath, Query};
 
-/// FFTs per read: about 0.1 s on the AP, and well inside what a command may print.
+/// FFTs per read: about 0.1 s on the AP, and about 24 KB of output (64 KiB at most).
 const SAMPLES: u32 = 50;
+/// FFTs per read at 160 MHz, two detectors a sample: about half the output again.
+const SAMPLES_160: u32 = 25;
 /// How long one read answers for (several pages share it).
 const FRESH: Duration = Duration::from_millis(800);
 /// The models it was checked on.
@@ -91,7 +93,7 @@ pub fn parse(out: &str) -> Result<Sweep, String> {
             let [_, count] = span[..] else { return Err("the AP's spectral output has a span apctl can't read".into()) };
             for _ in 0..count {
                 let d = rows.next().ok_or("the AP's spectral output ends inside a sample")?;
-                let line = detector(&d).ok_or("the AP's spectral output has a detector apctl can't read")?;
+                let line = detector(&d)?;
                 // A sample whose figures are out of range (a value the tool marks as unknown) is left out.
                 let Some(Line { start, end, bins, rssi, nf }) = line else { continue };
                 let at = match detectors.iter().position(|x| x.start == start) {
@@ -169,9 +171,19 @@ struct Line {
 }
 
 /// A detector's line: `id start end P [LEB_start] A B Q [REB_start] [P edge bins] bins(A..=B)
-/// [Q edge bins] timestamp RSSI NF ...`; none when apctl can't read it, `Some(None)` when its
-/// figures are out of range.
-fn detector(f: &[i64]) -> Option<Option<Line>> {
+/// [Q edge bins] timestamp RSSI NF ...`; none when its figures are out of range, an error
+/// when apctl can't read it.
+fn detector(f: &[i64]) -> Result<Option<Line>, &'static str> {
+    let line = read_line(f).ok_or("the AP's spectral output has a detector apctl can't read")?;
+    // Where edge bins lie in the block no capture has shown yet: not drawn off by them.
+    if line.0 {
+        return Err("the AP's spectral output has edge bins, which apctl doesn't read yet");
+    }
+    Ok(line.1)
+}
+
+/// [`detector`]'s line read: whether it has edge bins, and the line if its figures are in range.
+fn read_line(f: &[i64]) -> Option<(bool, Option<Line>)> {
     let (start, end, left) = (*f.get(1)?, *f.get(2)?, *f.get(3)?);
     let mut i = 4 + usize::from(left > 0);
     let (a, b, right) = (*f.get(i)?, *f.get(i + 1)?, *f.get(i + 2)?);
@@ -185,7 +197,7 @@ fn detector(f: &[i64]) -> Option<Option<Line>> {
         return None;
     }
     let sane = bins.iter().all(|&b| (0..=255).contains(&b)) && (-130..=-40).contains(&nf) && (-20..=100).contains(&rssi);
-    Some(sane.then_some(Line { start, end, bins, rssi, nf }))
+    Some((left > 0 || right > 0, sane.then_some(Line { start, end, bins, rssi, nf })))
 }
 
 /// `cmd` run with its output to `log`, killed if still running after `secs` (from a watcher
@@ -227,8 +239,8 @@ pub struct SpectralQuery {
 /// The shared reads, by AP, band and block.
 pub type Reads = crate::sshrun::Shared<(Mac, String, Option<u32>)>;
 
-/// The radio's interface on the AP (`wifi0`), if it may be read now; else why not.
-fn radio(s: &AppState, mac: &Mac, band: &str) -> Result<String, String> {
+/// The radio's interface on the AP (`wifi0`) and width (MHz), if it may be read now; else why not.
+fn radio(s: &AppState, mac: &Mac, band: &str) -> Result<(String, i64), String> {
     let live = s.live.read().unwrap();
     let d = live.devices.get(mac).ok_or("unknown AP")?;
     if !d.online {
@@ -254,7 +266,8 @@ fn radio(s: &AppState, mac: &Mac, band: &str) -> Result<String, String> {
         return Err("the AP's radio on that band is off, or has no network on it".into());
     }
     let name = r.name.as_deref().filter(|n| n.len() <= 8 && n.starts_with("wifi") && n[4..].chars().all(|c| c.is_ascii_digit()));
-    name.map(str::to_string).ok_or_else(|| "the AP doesn't name its radio".into())
+    let name = name.map(str::to_string).ok_or("the AP doesn't name its radio")?;
+    Ok((name, r.bw.unwrap_or(20)))
 }
 
 /// GET /api/devices/{mac}/spectral?band=na[&centre=5290]: one read of the radio's spectrum,
@@ -269,11 +282,17 @@ pub async fn get(State(s): State<AppState>, MacPath(mac): MacPath, Query(q): Que
     {
         return Err(ApiError::bad(format!("another block is one of the 5 GHz 80 MHz blocks: {BLOCKS_5GHZ:?} MHz")));
     }
-    let ifname = radio(&s, &mac, &q.band).map_err(ApiError::conflict)?;
+    let (ifname, width) = radio(&s, &mac, &q.band).map_err(ApiError::conflict)?;
     let (band, centre) = (q.band.clone(), q.centre);
+    // An agile read is of one 80 MHz block, whatever the radio's width.
+    let samples = if width >= 160 && centre.is_none() { SAMPLES_160 } else { SAMPLES };
     s.spectral_reads
         .get((mac, q.band, q.centre), FRESH, || async {
-            let out = s.ssh_runner.run(&s, mac, "the spectrum analyser needs", &command(&ifname, centre, SAMPLES)).await?;
+            // Checked again once the AP is ours: it may have started a scan, a capture or an
+            // upgrade while this waited behind another command.
+            let again = band.clone();
+            let check = move |s: &AppState| radio(s, &mac, &again).map(|_| ());
+            let out = s.ssh_runner.run_if(&s, mac, "the spectrum analyser needs", &command(&ifname, centre, samples), check).await?;
             let sweep = parse(&out)?;
             Ok(json!({ "ap_mac": mac, "band": band, "at": crate::clock::now_ts(), "sweep": sweep }))
         })
@@ -368,6 +387,9 @@ S.No   Num-FFT-Bins  target_reset_count  num_freq_spans(M)
         // Sample 1's bins 0 0 1 2 2 0 0 0 (squares 9) at -93 dBm in all: its bin of 2.
         assert_eq!(sweep.bins[4].avg_dbm, Some(((-93.0 + 20.0 * 2f64.log10() - 10.0 * 9f64.log10()) * 10.0).round() / 10.0));
         assert_eq!(sweep.bins[7].avg_dbm, None, "sample 0's alone");
+        // Edge bins (P = 2 at their start, Q = 0): where they lie isn't known, so not read.
+        let edges = SAMPLE.replacen("0  2452   2472  0  0   7  0  0", "0  2452   2472  2  0  0   7  0  5  6  0", 1);
+        assert!(parse(&edges).unwrap_err().contains("edge bins"), "{:?}", parse(&edges));
         // None left: an error.
         let none = odd.replacen("1509355000   9  -102", "1509355000   9  -200", 1);
         assert!(parse(&none).unwrap_err().contains("no samples apctl can use"));
@@ -416,10 +438,10 @@ S.No   Num-FFT-Bins  target_reset_count  num_freq_spans(M)
         let inform = json!({
             "mac": "02:00:00:00:00:01", "model": "U6M",
             "radio_table": [{ "name": "wifi0", "radio": "ng" }, { "name": "wifi1", "radio": "na" }],
-            "vap_table": [{ "name": "wifi1ap1", "radio": "na", "channel": 48, "bssid": "02:00:00:00:00:11", "essid": "Home", "usage": "user" }],
+            "vap_table": [{ "name": "wifi1ap1", "radio": "na", "channel": 48, "bw": 80, "bssid": "02:00:00:00:00:11", "essid": "Home", "usage": "user" }],
         });
         crate::packetcap::tests::heard(&mut s.live.write().unwrap(), mac, inform);
-        assert_eq!(radio(&s, &mac, "na"), Ok("wifi1".to_string()));
+        assert_eq!(radio(&s, &mac, "na"), Ok(("wifi1".to_string(), 80)));
         assert!(radio(&s, &mac, "ng").unwrap_err().contains("off, or has no network"));
         s.live.write().unwrap().devices.get_mut(&mac).unwrap().online = false;
         assert_eq!(radio(&s, &mac, "na"), Err("the AP is offline".to_string()));

@@ -202,7 +202,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/rf/full-scan", axum::routing::post(crate::channelai::full_scan))
         .route("/api/devices/{mac}/captures", get(crate::packetcap::list).post(crate::packetcap::create))
         // An SSH login to the AP, as the link detail's.
-        .route("/api/devices/{mac}/spectral", get(crate::spectral::get).route_layer(secret.clone()))
+        .route("/api/devices/{mac}/spectral", get(crate::spectral::get).route_layer(secret.clone()).route_layer(by_page.clone()))
         .route("/api/captures/{id}/stop", axum::routing::post(crate::packetcap::stop_one))
         .route("/api/captures/{id}", axum::routing::delete(crate::packetcap::delete))
         // Packet data: withheld in read-only mode, as secrets are.
@@ -1992,6 +1992,8 @@ pub(crate) mod tests {
         };
         assert_eq!(ssh(false).await.unwrap().status(), StatusCode::FORBIDDEN);
         assert_eq!(ssh(true).await.unwrap().status(), StatusCode::NOT_FOUND, "past the check: an unknown client");
+        let spectral = Request::get("/api/devices/02:00:00:00:00:01/spectral?band=na").header(header::COOKIE, &cookie).body(Body::empty()).unwrap();
+        assert_eq!(app.clone().oneshot(spectral).await.unwrap().status(), StatusCode::FORBIDDEN, "likewise");
     }
 
     #[tokio::test]
