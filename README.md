@@ -9,6 +9,10 @@ so the APs need no changes.
 
 ![Overview](docs/screenshots/overview.png)
 
+## Status
+As of 2026-12-01, rust-apctl is used in place of the official Unifi Network Controller for 
+managing my own access points. Currently 2x wired U6-Meshes, usually on the latest or EA firmware.
+
 ## Features
 
 - Monitoring of APs, radios, networks and clients, with a year of history
@@ -25,8 +29,6 @@ so the APs need no changes.
 - Adoption, firmware upgrades, device and client actions, a browser terminal on the APs
   (SSH), packet capture on the APs, and backups, encrypted with a key you provide
 
-Tested with U6-Mesh APs on firmware 8.8, against Network Application 10.6.
-
 | | |
 |---|---|
 | ![AP](docs/screenshots/device.png) | ![Client](docs/screenshots/client.png) |
@@ -37,9 +39,9 @@ These screenshots use mock data from `informdump demo` (see the
 [tutorial](docs/tutorials/demo.md)).
 
 ### Not supported yet
+Functionality I do not use, and thus can't or don't intend on validating.
 
-- **Wireless meshing.** apctl always sends the APs meshing off, whatever the imported
-  settings say. Don't switch a site whose APs mesh (or need to) over to apctl yet.
+- **Wireless meshing.** apctl always sends the APs meshing off.
 - A tagged management VLAN, guest portals, Hotspot 2.0, and 6 GHz / Wi-Fi 7 features.
 
 See [Compatibility](docs/reference/compatibility.md) for what apctl is tested with.
