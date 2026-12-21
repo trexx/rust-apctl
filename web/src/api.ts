@@ -484,7 +484,8 @@ export const lockClient = (mac: Mac, ap: Mac | null) => send("POST", `/api/clien
 
 /** GETs JSON; `signal` (React Query's) cancels it when nothing needs the answer any more. */
 async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
-  return (await check(await fetch(path, { signal }))).json() as Promise<T>;
+  // The header every change has: the reads that log in to an AP need it too.
+  return (await check(await fetch(path, { signal, headers: { "X-Requested-With": "apctl" } }))).json() as Promise<T>;
 }
 
 /** A query function that GETs `path`. */

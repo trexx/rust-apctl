@@ -129,6 +129,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/setup", axum::routing::post(crate::auth::setup));
     // Routes that hand out secrets: withheld in read-only mode.
     let secret = axum::middleware::from_fn_with_state(state.clone(), crate::auth::withhold_in_read_only);
+    let by_page = axum::middleware::from_fn(crate::auth::asked_by_page);
     let protected = Router::new()
         .route("/api/status", get(status))
         .route("/api/devices", get(devices))
@@ -138,7 +139,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/clients/{mac}", get(client))
         .route("/api/clients/{mac}/controls", get(client_controls))
         // A read over SSH with the site's login: withheld in read-only mode, as the terminal is.
-        .route("/api/clients/{mac}/link", get(crate::linkdetail::get).route_layer(secret.clone()))
+        .route("/api/clients/{mac}/link", get(crate::linkdetail::get).route_layer(secret.clone()).route_layer(by_page.clone()))
         .route("/api/clients/{mac}/alias", axum::routing::put(set_alias))
         .route("/api/devices/pending", get(crate::adopt::pending))
         .route("/api/devices/adopt-ssh", axum::routing::post(crate::ssh::adopt))
@@ -1981,6 +1982,16 @@ pub(crate) mod tests {
         // Reads need no header.
         let req = Request::get("/api/status").header(header::COOKIE, &cookie).body(Body::empty()).unwrap();
         assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
+        // But those that log in to an AP do: a link from another site doesn't.
+        let ssh = |csrf: bool| {
+            let mut req = Request::get("/api/clients/00:11:22:33:44:01/link").header(header::COOKIE, &cookie);
+            if csrf {
+                req = req.header("x-requested-with", "apctl");
+            }
+            app.clone().oneshot(req.body(Body::empty()).unwrap())
+        };
+        assert_eq!(ssh(false).await.unwrap().status(), StatusCode::FORBIDDEN);
+        assert_eq!(ssh(true).await.unwrap().status(), StatusCode::NOT_FOUND, "past the check: an unknown client");
     }
 
     #[tokio::test]
