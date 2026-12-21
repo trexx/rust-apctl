@@ -64,7 +64,7 @@ that is off, or an AP that is scanning, capturing packets or updating its firmwa
 where an earlier run of `spectraltool` is still going.
 
 The other way round, while the analyser is open on an AP (and for 5 s after), apctl
-doesn't start a channel scan or a full scan there, nor Channel AI's: the AP's scan and
-the analyser would get in each other's way. A Channel AI run then doesn't scan that AP,
-as with one capturing packets. Stop the analyser, or close its page, before a scan you
-want on it.
+doesn't start a channel scan, a full scan or a packet capture there: each would get in the
+analyser's way. A Channel AI run then doesn't scan that AP and, as with one capturing
+packets, leaves it on its channel. Stop the analyser, or close its page, before a scan
+or capture you want on it.

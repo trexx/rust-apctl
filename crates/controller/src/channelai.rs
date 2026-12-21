@@ -195,7 +195,17 @@ pub fn pinned(live: &Live, band: &str) -> HashSet<Mac> {
     out.extend(live.devices.keys().filter(|m| crate::fullscan::scanning(live, m)).copied());
     // A packet capture records the channel it is on.
     out.extend(live.devices.keys().filter(|m| live.captures.capturing(m)).copied());
+    // The spectrum analyser reads it: not scanned (see `start_scans`), and its block kept.
+    out.extend(live.devices.keys().filter(|m| crate::spectral::in_use(live, m)).copied());
     out
+}
+
+/// A run's scans of a band: the APs asked to scan, and those the spectrum analyser kept
+/// from it. Those are pinned for the run's plan, the analyser closed by then or not: they
+/// have no new scan to plan from.
+fn run_scans(live: &mut Live, band: &Band, now: Ts) -> (Vec<Mac>, HashSet<Mac>) {
+    let analysed = live.devices.keys().filter(|m| crate::spectral::in_use(live, m)).copied().collect();
+    (start_scans(live, band, now), analysed)
 }
 
 /// How old (seconds) the AP's spectrum table for a band is: `spectrum_table_time`
@@ -450,7 +460,7 @@ async fn run(s: AppState, bands: Vec<String>, trigger: &'static str, _running: R
     // and each band's own wait below lasts until its scans are done.
     wait_for_scans(&s).await;
     for (band, b) in bands.iter().filter_map(|n| Some((n, Band::named(n)?))) {
-        let scanned = start_scans(&mut s.live.write().unwrap(), b, clock::now_ts());
+        let (scanned, analysed) = run_scans(&mut s.live.write().unwrap(), b, clock::now_ts());
         tracing::info!("channel AI ({trigger}): {} APs scanning {band}", scanned.len());
         wait_for_scans(&s).await;
         // The engine queues an AP's scan results before it shows the scan as
@@ -462,7 +472,9 @@ async fn run(s: AppState, bands: Vec<String>, trigger: &'static str, _running: R
         let (dfs, allowed, pinned, widths) = {
             let live = s.live.read().unwrap();
             let cfg = settings(live.state.as_deref());
-            (cfg.dfs, allowed(live.state.as_deref(), band, cfg.dfs), pinned(&live, band), (plan_widths(&cfg, band), plan_power(&cfg)))
+            let mut held = pinned(&live, band);
+            held.extend(analysed);
+            (cfg.dfs, allowed(live.state.as_deref(), band, cfg.dfs), held, (plan_widths(&cfg, band), plan_power(&cfg)))
         };
         let (widths, power) = widths;
         let plan = match crate::channelplan::compute_plan(&s, band.clone(), dfs, allowed, pinned, widths, power).await {
@@ -1177,6 +1189,22 @@ mod tests {
         assert!(apply_settings(&mut s, &json!({ "widths": [60] })).is_err());
         apply_settings(&mut s, &json!({ "suggest_width": false })).unwrap();
         assert!(!settings(Some(&s)).suggest_width);
+    }
+
+    #[test]
+    fn an_ap_the_spectrum_analyser_kept_from_a_runs_scan_is_pinned_for_its_plan() {
+        let (ap, other): (Mac, Mac) = ("02:00:00:00:00:01".parse().unwrap(), "02:00:00:00:00:02".parse().unwrap());
+        let mut live = Live::default();
+        for mac in [ap, other] {
+            crate::packetcap::tests::heard(&mut live, mac, json!({ "model": "U6M", "wifi_caps2": CAP_QUICK_SCAN, "radio_table": [{ "name": "wifi1", "radio": "na" }], "vap_table": [] }));
+        }
+        live.spectral.insert(ap, None);
+        assert!(pinned(&live, "na").contains(&ap), "while it reads");
+        let (scanned, analysed) = run_scans(&mut live, Band::named("na").unwrap(), 1000);
+        assert_eq!((scanned, analysed), (vec![other], HashSet::from([ap])));
+        // Closed before the plan: no longer pinned as such, but this run's plan keeps it.
+        live.spectral.insert(ap, Some(std::time::Instant::now() - std::time::Duration::from_secs(60)));
+        assert!(!pinned(&live, "na").contains(&ap));
     }
 
     #[test]

@@ -212,6 +212,10 @@ pub fn refusal(live: &Live, mac: &Mac) -> Option<&'static str> {
     if live.scans.contains_key(mac) || crate::fullscan::scanning(live, mac) || crate::fullscan::under_way(live, mac) || crate::fullscan::stuck(live, mac) {
         return Some("scanning");
     }
+    // Its read and the capture would each take the radio.
+    if crate::spectral::in_use(live, mac) {
+        return Some("the spectrum analyser is open on it");
+    }
     // Its upgrade's restart would cut the capture short.
     if live.firmware.has(mac) {
         return Some("updating firmware");
@@ -997,6 +1001,12 @@ pub(crate) mod tests {
         start(&mut live, mac(), 1000, &req(Target::Uplink), BASE, "x").unwrap();
         assert_eq!(crate::fullscan::refusal(&live, &mac()), Some("capturing packets"));
         assert!(crate::channelai::pinned(&live, "na").contains(&mac()), "its channel kept");
+        // Nor a capture and the spectrum analyser.
+        let mut live = live_with(&[mac()]);
+        live.spectral.insert(mac(), None);
+        assert_eq!(refusal(&live, &mac()), Some("the spectrum analyser is open on it"));
+        live.spectral.insert(mac(), Some(std::time::Instant::now() - std::time::Duration::from_secs(60)));
+        assert_eq!(refusal(&live, &mac()), None);
     }
 
     #[test]
