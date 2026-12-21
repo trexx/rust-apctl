@@ -325,7 +325,7 @@ fn radio(s: &AppState, mac: &Mac, band: &str) -> Result<(String, i64), String> {
     }
     let p = live.raw_informs.get(mac).ok_or("no report from the AP yet")?;
     // Each takes the radios off their channels, or reads them too.
-    if live.scans.contains_key(mac) || crate::fullscan::scanning(&live, mac) || crate::fullscan::under_way(&live, mac) {
+    if live.scans.contains_key(mac) || crate::fullscan::scanning(&live, mac) || crate::fullscan::under_way(&live, mac) || crate::fullscan::stuck(&live, mac) {
         return Err("the AP is scanning".into());
     }
     if live.captures.capturing(mac) {
@@ -534,6 +534,11 @@ S.No   Num-FFT-Bins  target_reset_count  num_freq_spans(M)
         crate::packetcap::tests::heard(&mut s.live.write().unwrap(), mac, inform);
         assert_eq!(radio(&s, &mac, "na"), Ok(("wifi1".to_string(), 80)));
         assert!(radio(&s, &mac, "ng").unwrap_err().contains("off, or has no network"));
+        // Not beside a full scan, stuck ones too (still running on the AP).
+        let stuck = crate::fullscan::FullScan { asked: Some(1), sent: Some(1), started: Some(2), results: None, ended: Some(3), state: crate::fullscan::State::Stuck };
+        s.live.write().unwrap().full_scans.insert(mac, stuck);
+        assert_eq!(radio(&s, &mac, "na"), Err("the AP is scanning".to_string()));
+        s.live.write().unwrap().full_scans.clear();
         s.live.write().unwrap().devices.get_mut(&mac).unwrap().online = false;
         assert_eq!(radio(&s, &mac, "na"), Err("the AP is offline".to_string()));
     }

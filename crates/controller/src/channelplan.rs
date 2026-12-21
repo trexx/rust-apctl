@@ -193,7 +193,7 @@ pub async fn channel_plan(State(s): State<AppState>, Query(q): Query<PlanQuery>)
     let (allowed, pinned, setting_widths, setting_power) = {
         let live = s.live.read().unwrap();
         let cfg = crate::channelai::settings(live.state.as_deref());
-        (crate::channelai::allowed(live.state.as_deref(), &radio, dfs), crate::channelai::pinned(&live, &radio), crate::channelai::plan_widths(&cfg, &radio), (cfg.suggest_power, cfg.power_min))
+        (crate::channelai::allowed(live.state.as_deref(), &radio, dfs), crate::channelai::pinned_for_plan(&live, &radio), crate::channelai::plan_widths(&cfg, &radio), (cfg.suggest_power, cfg.power_min))
     };
     // The widths asked for, else the setting's (as Channel AI's runs plan).
     let widths: Option<Vec<i64>> = q.widths.as_deref().map(|w| w.split(',').filter_map(|x| x.trim().parse().ok()).collect()).or(setting_widths);
