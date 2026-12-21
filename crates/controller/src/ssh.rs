@@ -175,7 +175,10 @@ impl russh::client::Handler for Client {
 /// Why an SSH adoption failed, as the official controller tells them apart, or a terminal (`Shell`).
 #[derive(Debug, PartialEq)]
 pub(crate) enum Failure {
+    /// Nothing sent: no session, or none opened on it.
     Unreachable(String),
+    /// The session ended under a command sent, before the AP said how it ended.
+    Cut,
     Login,
     HostKey,
     Command(String),
@@ -188,6 +191,7 @@ impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Failure::Unreachable(e) => write!(f, "could not reach the AP over SSH: {e}"),
+            Failure::Cut => write!(f, "could not reach the AP over SSH: the session ended before the command did"),
             Failure::Login => write!(f, "the AP refused the logins apctl tried"),
             Failure::HostKey => write!(f, "the AP's SSH host key isn't the one apctl knows for it"),
             Failure::Command(e) => write!(f, "the command failed on the AP: {e}"),
@@ -371,7 +375,7 @@ impl Session {
     pub(crate) async fn run_finished(&self, cmd: &str, limit: Duration) -> Result<String, Failure> {
         let (out, err, exit) = self.exec(cmd, limit).await?;
         if exit.is_none() {
-            return Err(Failure::Unreachable("the session ended before the command did".into()));
+            return Err(Failure::Cut);
         }
         outcome(&out, &err, exit)
     }
@@ -382,7 +386,7 @@ impl Session {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let mut exit = None;
         let run = async {
-            // Refused here, the session is gone (the AP ended it, or went away).
+            // Refused here, the session is gone (the AP ended it, or went away): nothing sent.
             let mut ch = self.handle.channel_open_session().await.map_err(|e| Failure::Unreachable(e.to_string()))?;
             ch.exec(true, cmd).await.map_err(|e| Failure::Command(e.to_string()))?;
             // The exit status comes after the end of the output, so read until the channel closes.
@@ -833,6 +837,9 @@ pub(crate) mod tests {
     /// leaves the channel open (for the user `closes`, closes it).
     struct Refusing {
         user: String,
+        /// Channels opened on the session ("one-channel" opens no second, as a session the
+        /// AP has dropped, not yet seen closed).
+        channels: u32,
         /// The one key it takes, refusing every password; none: any password, no key.
         key_only: Option<russh::keys::PublicKey>,
     }
@@ -857,7 +864,12 @@ pub(crate) mod tests {
         }
 
         async fn channel_open_session(&mut self, _: russh::Channel<russh::server::Msg>, reply: russh::server::ChannelOpenHandle, _: &mut russh::server::Session) -> Result<(), Self::Error> {
-            reply.accept().await;
+            self.channels += 1;
+            if self.user == "one-channel" && self.channels > 1 {
+                reply.reject(russh::ChannelOpenFailure::AdministrativelyProhibited).await;
+            } else {
+                reply.accept().await;
+            }
             Ok(())
         }
 
@@ -873,7 +885,7 @@ pub(crate) mod tests {
                 session.data(ch, b"Node Level Stats: 02:00".to_vec())?;
                 return session.close(ch);
             }
-            if matches!(self.user.as_str(), "runs" | "drops") {
+            if matches!(self.user.as_str(), "runs" | "drops" | "one-channel") {
                 session.channel_success(ch)?;
                 session.data(ch, format!("ran {}", String::from_utf8_lossy(cmd)).into_bytes())?;
                 session.exit_status_request(ch, 0)?;
@@ -942,7 +954,7 @@ pub(crate) mod tests {
                 count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let (config, key_only) = (config.clone(), key_only.clone());
                 tokio::spawn(async move {
-                    if let Ok(session) = russh::server::run_stream(config, tcp, Refusing { user: String::new(), key_only }).await {
+                    if let Ok(session) = russh::server::run_stream(config, tcp, Refusing { user: String::new(), channels: 0, key_only }).await {
                         let _ = session.await;
                     }
                 });

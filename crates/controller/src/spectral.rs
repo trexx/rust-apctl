@@ -302,8 +302,8 @@ impl Read {
 }
 
 impl crate::sshrun::Running for Read {
-    fn start(&mut self) {
-        self.sent = true;
+    fn sent(&mut self, yes: bool) {
+        self.sent = yes;
     }
 }
 
@@ -592,7 +592,7 @@ S.No   Num-FFT-Bins  target_reset_count  num_freq_spans(M)
         assert!(!in_use());
         // Sent: under way however long it runs, then for IN_USE after.
         let mut read = Read::checked(&s, mac, "na", None).unwrap();
-        read.start();
+        read.sent(true);
         assert_eq!(s.live.read().unwrap().spectral[&mac], None, "under way");
         drop(read);
         assert!(in_use(), "just ended");

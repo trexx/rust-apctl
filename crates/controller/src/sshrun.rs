@@ -124,16 +124,23 @@ impl Runner {
         }
         if let Some(open) = &mut slot.open {
             open.used = Instant::now();
-            running.start();
+            running.sent(true);
             match open.session.run_finished(cmd, self.timeout).await {
                 Ok(out) => return Ok(out),
+                // Gone before it was sent: on a new one.
+                Err(Failure::Unreachable(_)) => {
+                    running.sent(false);
+                    if let Some(open) = slot.open.take() {
+                        open.session.close().await;
+                    }
+                }
                 // Ended under it: once more on a new one, if it may be sent again.
-                Err(f @ Failure::Unreachable(_)) => {
+                Err(Failure::Cut) => {
                     if let Some(open) = slot.open.take() {
                         open.session.close().await;
                     }
                     if !self.resend {
-                        return Err(f.to_string());
+                        return Err(Failure::Cut.to_string());
                     }
                 }
                 // Not kept: the next command finds out on a new one whether the AP is there.
@@ -164,10 +171,13 @@ impl Runner {
             }
         };
         slot.refused = None;
-        running.start();
+        running.sent(true);
         let out = session.run_finished(cmd, self.timeout).await;
-        // Not kept: a session that timed out or ended under the command.
-        if let Err(f @ (Failure::TimedOut | Failure::Unreachable(_))) = out {
+        // Not kept: a session that timed out or ended (under the command, or before it).
+        if let Err(f @ (Failure::TimedOut | Failure::Unreachable(_) | Failure::Cut)) = out {
+            if matches!(f, Failure::Unreachable(_)) {
+                running.sent(false);
+            }
             session.close().await;
             return Err(f.to_string());
         }
@@ -192,8 +202,9 @@ impl Runner {
 /// slot), and told when the command is sent to the AP, which it may not be (a session that
 /// can't be opened).
 pub trait Running: Send + 'static {
-    /// The command is sent (again, on a new session, if the kept one had ended).
-    fn start(&mut self) {}
+    /// The command is being sent (`true`, again on a new session if the kept one had
+    /// ended), or turned out not to be (`false`: the session was gone before it).
+    fn sent(&mut self, _yes: bool) {}
 }
 
 impl Running for () {}
@@ -356,6 +367,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_command_a_gone_session_never_took_is_sent_on_a_new_one_even_once() {
+        let (s, _rx, _dir) = crate::api::tests::state();
+        let (port, connections) = serve_counting(vec![ed25519_key()], None).await;
+        let mac: Mac = "02:00:00:00:00:01".parse().unwrap();
+        let once = Runner::default().once();
+        let notes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        // A kept session that opens no second channel, as one the AP has dropped.
+        once.run_on(&s, mac, move || target(port, "one-channel"), "x").await.unwrap();
+        let n = notes.clone();
+        assert_eq!(once.run_on(&s, mac, move || Ok((target(port, "one-channel")?.0, Noted(n))), "y").await.unwrap(), "ran y");
+        assert_eq!(connections.load(Ordering::Relaxed), 2, "on a new session");
+        assert_eq!(*notes.lock().unwrap(), ["start", "unsent", "start", "end"]);
+    }
+
+    #[tokio::test]
     async fn a_command_whose_caller_goes_runs_to_its_end_before_the_next() {
         let (s, _rx, _dir) = crate::api::tests::state();
         let (port, _) = serve_counting(vec![ed25519_key()], None).await;
@@ -385,11 +411,11 @@ mod tests {
         assert_eq!(connections.load(Ordering::SeqCst), 0);
     }
 
-    /// Notes when it starts and when it is dropped.
+    /// Notes when it is sent (or found not to be) and when it is dropped.
     struct Noted(Arc<std::sync::Mutex<Vec<&'static str>>>);
     impl Running for Noted {
-        fn start(&mut self) {
-            self.0.lock().unwrap().push("start");
+        fn sent(&mut self, yes: bool) {
+            self.0.lock().unwrap().push(if yes { "start" } else { "unsent" });
         }
     }
     impl Drop for Noted {
