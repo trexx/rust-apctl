@@ -200,28 +200,36 @@ fn read_line(f: &[i64]) -> Option<(bool, Option<Line>)> {
     Some((left > 0 || right > 0, sane.then_some(Line { start, end, bins, rssi, nf })))
 }
 
-/// `cmd` run with its output to `log`, killed if still running after `secs` (from a watcher
-/// that doesn't depend on apctl's session: one apctl gave up on doesn't stay behind), its
-/// exit status in `rc`.
-fn limited(cmd: &str, secs: u32) -> String {
-    // `cmd` alone in the background: a list before it on the line would go with it.
+/// `cmd` run with its output to `log`, killed if still running after `secs`, its exit
+/// status in `rc`. The killing is a watcher's, which doesn't depend on apctl's session (one
+/// apctl gave up on doesn't stay behind) and then runs `stop`: a killed `get_samples` leaves
+/// the radio's spectral scan running (checked on a U6-Mesh, 8.9.6). A tool ended by a signal
+/// apctl didn't send is stopped likewise, by the shell.
+fn limited(cmd: &str, secs: u32, stop: &str) -> String {
+    let stop = if stop.is_empty() { ":".to_string() } else { format!("{stop} >/dev/null 2>&1") };
+    // `cmd` alone in the background: a list before it on the line would go with it. Once
+    // the watcher killed the tool (143, SIGTERM), it is waited for: the next command doesn't
+    // start while its stop runs. Stopping twice does nothing more (checked on the AP).
     format!(
-        "{cmd} </dev/null >log 2>&1 & p=$!; ( sleep {secs}; kill $p ) </dev/null >/dev/null 2>&1 & w=$!; wait $p 2>/dev/null; rc=$?; kill $w 2>/dev/null; \
-         [ $rc -gt 128 ] && echo \"spectraltool didn't finish within {secs} s\" >>log; "
+        "{cmd} </dev/null >log 2>&1 & p=$!; ( sleep {secs}; kill $p 2>/dev/null && {stop} ) </dev/null >/dev/null 2>&1 & w=$!; wait $p 2>/dev/null; rc=$?; \
+         if [ $rc -eq 143 ]; then wait $w; {stop}; echo \"spectraltool didn't finish within {secs} s\" >>log; else kill $w 2>/dev/null; [ $rc -gt 128 ] && {stop}; fi; "
     )
 }
 
 /// The shell command that reads `samples` FFTs on radio `ifname` (of block `centre` when
 /// given): in `/tmp/apctl`, printing the tool's file (deleted after), or its messages and
 /// a failure. Within the runner's 5 s: 1 s to set the block, 3 s to read (50 FFTs take
-/// well under one).
+/// well under one; the tool gives up on the driver itself after 2 s, and then stops the
+/// scan).
 fn command(ifname: &str, centre: Option<u32>, samples: u32) -> String {
     let agile = match centre {
-        Some(c) => limited(&format!("spectraltool -i {ifname} -a frequency {c}"), 1) + "if [ $rc -ne 0 ]; then cat log; rm -f log; exit 1; fi; ",
+        // Setting the block starts no scan: nothing to stop.
+        Some(c) => limited(&format!("spectraltool -i {ifname} -a frequency {c}"), 1, "") + "if [ $rc -ne 0 ]; then cat log; rm -f log; exit 1; fi; ",
         None => String::new(),
     };
+    // The agile scan is stopped only by an agile stopscan.
     let a = if centre.is_some() { "-a " } else { "" };
-    let read = limited(&format!("spectraltool -i {ifname} {a}get_samples {samples}"), 3);
+    let read = limited(&format!("spectraltool -i {ifname} {a}get_samples {samples}"), 3, &format!("spectraltool -i {ifname} {a}stopscan"));
     format!(
         "mkdir -p /tmp/apctl && cd /tmp/apctl && rm -f outFile log || exit 1; {agile}{read}\
          if [ $rc -ne 0 ] || [ ! -s outFile ]; then cat log; rm -f outFile log; exit 1; fi; cat outFile; rm -f outFile log"
@@ -369,13 +377,15 @@ S.No   Num-FFT-Bins  target_reset_count  num_freq_spans(M)
         let own = command("wifi0", None, 50);
         // The folder first, on its own: what goes in the background is the tool alone.
         assert!(own.starts_with("mkdir -p /tmp/apctl && cd /tmp/apctl && rm -f outFile log || exit 1; spectraltool -i wifi0 get_samples 50 </dev/null >log 2>&1 & "), "{own}");
-        assert!(own.contains("( sleep 3; kill $p ) </dev/null >/dev/null 2>&1 &"), "a watcher that holds no output of the session: {own}");
+        assert!(own.contains("( sleep 3; kill $p 2>/dev/null && spectraltool -i wifi0 stopscan >/dev/null 2>&1 ) </dev/null >/dev/null 2>&1 &"), "a watcher that holds no output of the session, and stops the scan: {own}");
+        assert!(own.contains("if [ $rc -eq 143 ]; then wait $w; spectraltool -i wifi0 stopscan >/dev/null 2>&1;"), "{own}");
+        assert!(own.contains("[ $rc -gt 128 ] && spectraltool -i wifi0 stopscan >/dev/null 2>&1; fi;"), "a tool ended by another signal: {own}");
         assert!(own.contains("didn't finish within 3 s") && own.ends_with("cat outFile; rm -f outFile log"), "{own}");
         let agile = command("wifi1", Some(5290), 50);
         let (set, read) = agile.split_once("spectraltool -i wifi1 -a get_samples 50").unwrap();
-        assert!(set.contains("|| exit 1; spectraltool -i wifi1 -a frequency 5290 </dev/null >log 2>&1 & ") && set.contains("( sleep 1; kill $p )"), "{agile}");
+        assert!(set.contains("|| exit 1; spectraltool -i wifi1 -a frequency 5290 </dev/null >log 2>&1 & ") && set.contains("( sleep 1; kill $p 2>/dev/null && : )"), "{agile}");
         assert!(set.ends_with("if [ $rc -ne 0 ]; then cat log; rm -f log; exit 1; fi; "), "a block not set reads nothing: {agile}");
-        assert!(read.contains("( sleep 3; kill $p )"), "{agile}");
+        assert!(read.contains("( sleep 3; kill $p 2>/dev/null && spectraltool -i wifi1 -a stopscan >/dev/null 2>&1 )"), "an agile read's stop is agile: {agile}");
     }
 
     #[test]
