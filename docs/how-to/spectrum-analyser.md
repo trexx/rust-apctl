@@ -60,7 +60,8 @@ When the page can tell that apctl can't log in to the APs (outside active mode, 
 read-only login, or with SSH off in the site's settings), **Start** is greyed out and
 says why. Otherwise the panel says why and tries again every 10 s. Besides the reasons
 [link detail](link-detail.md#if-it-cant-be-read) gives, apctl doesn't read a radio
-that is off, or an AP that is scanning, capturing packets or updating its firmware.
+that is off, or an AP that is scanning, capturing packets or updating its firmware, or
+where an earlier run of `spectraltool` is still going.
 
 The other way round, while the analyser is open on an AP (and for 5 s after), apctl
 doesn't start a channel scan or a full scan there, nor Channel AI's: the AP's scan and
