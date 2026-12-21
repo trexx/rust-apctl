@@ -109,3 +109,35 @@ test("the axis names the block's channels, and a narrower read under the pointer
   const chart = panel.getByRole("img", { name: "Spectrum from 5735 to 5815 MHz" });
   await expect(chart.locator("text")).toContainText(["149", "153", "157", "161"]);
 });
+
+test("the strongest since started, and the count of reads, go back further than the waterfall's minute", async ({ page }) => {
+  const now = Math.floor(Date.now() / 1000);
+  await page.clock.install({ time: now * 1000 });
+  let reads = 0;
+  await page.route("**/api/devices/*/spectral?*", (route) => {
+    reads += 1;
+    const s = sweep(5170);
+    // A burst in the first read only, near the block's low end. Each read its own time, as
+    // the AP's are: an unchanged answer is the same read to the page.
+    if (reads === 1) s.bins = s.bins.map((b, i) => (i >= 8 && i <= 12 ? { ...b, avg_dbm: -60, max_dbm: -50 } : b));
+    return route.fulfill({ json: { ap_mac: new URL(route.request().url()).pathname.split("/")[3], band: "na", at: now + reads, sweep: s } });
+  });
+  await asActive(page);
+  await page.goto("/radios");
+  await page.getByRole("button", { name: "Environment", exact: true }).click();
+  const panel = page.locator(".panel").filter({ hasText: "Spectrum analyser" });
+  await panel.getByRole("button", { name: "Start" }).click();
+  await expect(panel.getByText(/, 1 reads since started\./)).toBeVisible();
+  // One read a second: a step at a time, each read answered before the next is due.
+  for (let n = 2; n <= 65; n++) {
+    await page.clock.runFor(1000);
+    await expect(panel.getByText(new RegExp(`, ${n} reads since started\\.`))).toBeVisible();
+  }
+  const chart = panel.getByRole("img", { name: /^Spectrum from/ });
+  const box = (await chart.boundingBox())!;
+  // Bin 10 of 64, in the plot's 900-wide view with 40 to its left and 8 to its right.
+  await chart.hover({ position: { x: (box.width * (40 + (10.5 / 64) * 852)) / 900, y: box.height / 2 } });
+  await expect(panel.locator(".chart-tip-row").filter({ hasText: "latest" })).toContainText("—");
+  await expect(panel.locator(".chart-tip-row").filter({ hasText: "strongest" })).toContainText("−50 dBm");
+  await expect(panel.getByRole("img", { name: "The last 60 reads, newest at the top" })).toBeVisible();
+});

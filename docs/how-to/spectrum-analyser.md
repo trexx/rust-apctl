@@ -32,10 +32,10 @@ The radio measures the power in 64 slices of its block: 20 MHz on 2.4 GHz (its c
 80 MHz on 5 GHz. Each read is 50 of these measurements.
 
 - **The chart**: each slice's power in dBm, in the latest read (solid) and the strongest
-  since you pressed Start (dashed). On 5 GHz the radio's own 20 MHz channel is shaded.
+  since you pressed Start or picked the block (dashed), however long ago. On 5 GHz the radio's own 20 MHz channel is shaded.
   A slice holds part of a signal's power, so a network heard at −60 dBm reads lower in
   each slice it covers.
-- **The waterfall** under it: each read one row, newest at the top, more strongly
+- **The waterfall** under it: the last minute's reads, each one row, newest at the top, more strongly
   coloured where stronger. A signal that comes and goes (a microwave oven, a device that
   sends now and then) shows as a broken column; a steady one as a solid column.
 - **The noise floor**: what the radio reports for the whole block.
@@ -61,3 +61,9 @@ read-only login, or with SSH off in the site's settings), **Start** is greyed ou
 says why. Otherwise the panel says why and tries again every 10 s. Besides the reasons
 [link detail](link-detail.md#if-it-cant-be-read) gives, apctl doesn't read a radio
 that is off, or an AP that is scanning, capturing packets or updating its firmware.
+
+The other way round, while the analyser is open on an AP (and for 5 s after), apctl
+doesn't start a channel scan or a full scan there, nor Channel AI's: the AP's scan and
+the analyser would get in each other's way. A Channel AI run then doesn't scan that AP,
+as with one capturing packets. Stop the analyser, or close its page, before a scan you
+want on it.

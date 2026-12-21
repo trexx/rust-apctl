@@ -182,6 +182,9 @@ pub fn refusal(live: &Live, mac: &Mac) -> Option<&'static str> {
         return Some("offline");
     }
     let Some(p) = live.raw_informs.get(mac) else { return Some("no report from it yet") };
+    if crate::spectral::in_use(live, mac) {
+        return Some("the spectrum analyser is open on it");
+    }
     // Its radios would leave the channels it captures on.
     if live.captures.capturing(mac) {
         return Some("capturing packets");
@@ -419,6 +422,10 @@ mod tests {
         live.firmware.current = live.firmware.queue.pop_front();
         assert_eq!(refusal(&live, &mac()), Some("updating firmware"));
         live.firmware.current = None;
+        // The spectrum analyser read it lately: the two scans would overlap.
+        live.spectral.insert(mac(), std::time::Instant::now());
+        assert_eq!(refusal(&live, &mac()), Some("the spectrum analyser is open on it"));
+        live.spectral.insert(mac(), std::time::Instant::now() - std::time::Duration::from_secs(6));
         assert_eq!(candidates(&live).0.len(), 1);
         assert_eq!(ask(&mut live, mac(), "cfg".into(), 1000), Ok(()));
         let cmd = crate::actions::next(&mut live, &mac()).unwrap();

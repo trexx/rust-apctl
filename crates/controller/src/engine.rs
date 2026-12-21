@@ -325,6 +325,8 @@ pub struct Live {
     pub full_scans: HashMap<Mac, crate::fullscan::FullScan>,
     /// Packet captures, under way and done (see `packetcap`).
     pub captures: crate::packetcap::Captures,
+    /// When the spectrum analyser last read each AP (see [`crate::spectral::in_use`]).
+    pub spectral: HashMap<Mac, std::time::Instant>,
     /// APs waiting for adoption, being adopted or being forgotten.
     pub adoption: crate::adopt::Adoption,
     /// Last config pushed to each AP (by the other controller or by apctl),
@@ -400,7 +402,7 @@ impl Live {
     fn forget_ap(&mut self, mac: &Mac) {
         let Live {
             devices, aliases: _, clients: _, connected: _, counters: _, by_hash_id, by_ip, known_devices, state: _, state_imported_at: _, settings_unreadable: _, raw_informs,
-            firmware, commands, reprovision, scans, full_scans, adoption, last_config, stun: _, forget_managed: _,
+            firmware, commands, reprovision, scans, full_scans, spectral, adoption, last_config, stun: _, forget_managed: _,
             // Its captures' files are kept until they are pruned or deleted; one under way is given up in time.
             captures: _,
         } = self;
@@ -419,6 +421,7 @@ impl Live {
         reprovision.remove(mac);
         scans.remove(mac);
         full_scans.remove(mac);
+        spectral.remove(mac);
     }
 }
 

@@ -213,7 +213,8 @@ pub fn start_scans(live: &mut Live, band: &Band, now: Ts) -> Vec<Mac> {
     let eligible: Vec<Mac> = live
         .devices
         .iter()
-        .filter(|(mac, d)| d.online && !live.scans.contains_key(mac) && !crate::fullscan::scanning(live, mac) && !live.captures.capturing(mac))
+        // Nor one the spectrum analyser is open on.
+        .filter(|(mac, d)| d.online && !live.scans.contains_key(mac) && !crate::fullscan::scanning(live, mac) && !live.captures.capturing(mac) && !crate::spectral::in_use(live, mac))
         .filter_map(|(mac, _)| {
             let p = live.raw_informs.get(mac)?;
             let caps = p["wifi_caps2"].as_u64().unwrap_or(0);
@@ -1278,6 +1279,10 @@ mod tests {
         assert!(start_scans(&mut live, Band::named("na").unwrap(), 3001).is_empty());
         assert_eq!(live.scans[&ap].band, "ng");
         live.scans.clear();
+        // Nor one the spectrum analyser is open on.
+        live.spectral.insert(ap, std::time::Instant::now());
+        assert!(start_scans(&mut live, Band::named("na").unwrap(), 3002).is_empty());
+        live.spectral.insert(ap, std::time::Instant::now() - std::time::Duration::from_secs(6));
         assert_eq!(start_scans(&mut live, Band::named("na").unwrap(), 3002), [ap]);
         // A scan that has finished, though nothing polled the status since, holds the AP no longer.
         assert_eq!(start_scans(&mut live, Band::named("na").unwrap(), 3002 + SCAN_TIMEOUT), [ap]);

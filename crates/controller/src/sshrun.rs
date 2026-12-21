@@ -64,14 +64,18 @@ impl Runner {
     /// Runs `cmd` on the AP and returns what it printed. `what` names the feature in a
     /// refusal ("link detail needs"). The error is for the page: why it could not run.
     pub async fn run(&self, s: &AppState, mac: Mac, what: &str, cmd: &str) -> Result<String, String> {
-        self.run_if(s, mac, what, cmd, |_| Ok(())).await
+        self.run_if(s, mac, what, cmd, self.timeout, |_| Ok(())).await
     }
 
-    /// [`run`](Self::run), if `check` passes once the AP's slot is held (whatever the AP
-    /// started while this waited for it); else `check`'s error.
-    pub async fn run_if(&self, s: &AppState, mac: Mac, what: &str, cmd: &str, check: impl FnOnce(&AppState) -> Result<(), String> + Send + 'static) -> Result<String, String> {
+    /// [`run`](Self::run), given `limit` to finish (not [`COMMAND_TIMEOUT`]: for a command
+    /// with time limits of its own on the AP, which must end first), if `check` passes once
+    /// the AP's slot is held (whatever the AP started while this waited for it); else
+    /// `check`'s error.
+    pub async fn run_if(&self, s: &AppState, mac: Mac, what: &str, cmd: &str, limit: Duration, check: impl FnOnce(&AppState) -> Result<(), String> + Send + 'static) -> Result<String, String> {
         let (st, what) = (s.clone(), what.to_string());
-        self.run_on(
+        // The same sessions and slots, its own limit.
+        let runner = Runner { timeout: limit, ..self.clone() };
+        runner.run_on(
             s,
             mac,
             move || {
@@ -330,10 +334,10 @@ mod tests {
     async fn a_command_runs_only_if_its_check_passes_with_the_slot_held() {
         let (s, _rx, _dir) = crate::api::tests::state();
         let (runner, mac): (Runner, Mac) = (Runner::default(), "02:00:00:00:00:01".parse().unwrap());
-        let refused = runner.run_if(&s, mac, "x needs", "y", |_| Err("the AP is scanning".into())).await;
+        let refused = runner.run_if(&s, mac, "x needs", "y", COMMAND_TIMEOUT, |_| Err("the AP is scanning".into())).await;
         assert_eq!(refused, Err("the AP is scanning".into()));
         // Passed: on to the site's own checks (the test state is in shadow mode).
-        let shadow = runner.run_if(&s, mac, "x needs", "y", |_| Ok(())).await.unwrap_err();
+        let shadow = runner.run_if(&s, mac, "x needs", "y", COMMAND_TIMEOUT, |_| Ok(())).await.unwrap_err();
         assert!(shadow.starts_with("x needs active mode"), "{shadow}");
     }
 

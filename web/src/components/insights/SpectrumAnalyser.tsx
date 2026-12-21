@@ -88,12 +88,14 @@ function Reading({ ap, band, centre, onStop }: { ap: RadioOverview; band: "ng" |
   const name = ap.name ?? ap.mac;
   // Not one kept from an earlier opening.
   const [opened] = useState(() => Date.now());
-  const [history, setHistory] = useState<SpectralRead[]>([]);
+  // The last ROWS reads for the waterfall; the strongest and the count over all of them.
+  const [seen, setSeen] = useState<Seen>({ history: [], peak: [], reads: 0 });
+  const { history, peak, reads } = seen;
   const d = q.dataUpdatedAt >= opened ? q.data : undefined;
   if (d && d !== history[0]) {
     // A read of another block (the radio moved) starts again.
     const same = history[0] && sameBlock(history[0].sweep, d.sweep);
-    setHistory(same ? [d, ...history].slice(0, ROWS) : [d]);
+    setSeen(same ? { history: [d, ...history].slice(0, ROWS), peak: peakWith(peak, d), reads: reads + 1 } : { history: [d], peak: peakWith([], d), reads: 1 });
   }
   const last = history[0];
   return (
@@ -104,7 +106,7 @@ function Reading({ ap, band, centre, onStop }: { ap: RadioOverview; band: "ng" |
         </button>{" "}
         <span className="muted">
           {last
-            ? `Read from ${name} ${ago(last.at, now)}, every second: ${last.sweep.samples} measurements a read, ${history.length} reads since started.`
+            ? `Read from ${name} ${ago(last.at, now)}, every second: ${last.sweep.samples} measurements a read, ${reads} reads since started.`
             : q.isFetching
               ? `Reading from ${name}…`
               : null}
@@ -119,7 +121,7 @@ function Reading({ ap, band, centre, onStop }: { ap: RadioOverview; band: "ng" |
           </p>
         </>
       )}
-      {last && <Plot band={band} history={history} />}
+      {last && <Plot band={band} sweep={last.sweep} peak={peak} />}
       {last && <Waterfall history={history} />}
       {last && (
         <p className="muted small">
@@ -138,14 +140,20 @@ function sameBlock(a: Sweep, b: Sweep): boolean {
   return a.start_mhz === b.start_mhz && a.end_mhz === b.end_mhz && a.bins.length === b.bins.length;
 }
 
-/** Each bin's strongest over the reads. */
-function peaks(history: SpectralRead[]): (number | null)[] {
-  return history[0]!.sweep.bins.map((_, i) =>
-    history.reduce<number | null>((m, r) => {
-      const v = r.sweep.bins[i]?.max_dbm ?? null;
-      return v === null ? m : m === null ? v : Math.max(m, v);
-    }, null),
-  );
+interface Seen {
+  history: SpectralRead[];
+  /** Each bin's strongest over every read of the block. */
+  peak: (number | null)[];
+  reads: number;
+}
+
+/** `peak` with read `d`'s strongest in each bin taken in. */
+function peakWith(peak: (number | null)[], d: SpectralRead): (number | null)[] {
+  return d.sweep.bins.map((b, i) => {
+    const m = peak[i] ?? null;
+    const v = b.max_dbm;
+    return v === null ? m : m === null ? v : Math.max(m, v);
+  });
 }
 
 /** Every 20 MHz channel of the band, with its centre (MHz): on 5 GHz 36–144, then 149–177. */
@@ -166,9 +174,7 @@ function ticks(s: Sweep, band: "ng" | "na"): [number, number][] {
   return channels(band).filter(([, f]) => f >= s.start_mhz && f <= s.end_mhz);
 }
 
-function Plot({ band, history }: { band: "ng" | "na"; history: SpectralRead[] }) {
-  const s = history[0]!.sweep;
-  const peak = peaks(history);
+function Plot({ band, sweep: s, peak }: { band: "ng" | "na"; sweep: Sweep; peak: (number | null)[] }) {
   const W = 900;
   const H = 220;
   const pad = { l: 40, r: 8, t: 8, b: 24 };
