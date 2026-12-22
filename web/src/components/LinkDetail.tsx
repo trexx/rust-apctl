@@ -21,7 +21,7 @@ export function LinkDetail({ mac, apName }: { mac: string; apName: string }) {
           <Reading mac={mac} apName={apName} onStop={() => setOpen(false)} />
         ) : (
           <p>
-            <button type="button" disabled={refused !== null} title={refused?.why} onClick={() => setOpen(true)}>
+            <button type="button" className="btn small" disabled={refused !== null} title={refused?.why} onClick={() => setOpen(true)}>
               Read link detail
             </button>{" "}
             {refused ? (
@@ -67,7 +67,7 @@ function Reading({ mac, apName, onStop }: { mac: string; apName: string; onStop:
   return (
     <>
       <p>
-        <button type="button" onClick={onStop}>
+        <button type="button" className="btn small" onClick={onStop}>
           Stop
         </button>{" "}
         <span className="muted">

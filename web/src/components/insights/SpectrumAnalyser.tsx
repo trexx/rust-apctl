@@ -90,6 +90,7 @@ export function SpectrumAnalyser({ band, radios }: { band: "ng" | "na"; radios: 
         <p>
           <button
             type="button"
+            className="btn small"
             disabled={refused !== null || unread !== null}
             title={refused?.why ?? unread ?? undefined}
             onClick={() => {
@@ -137,7 +138,7 @@ function Reading({ ap, band, centre, onStop }: { ap: RadioOverview; band: "ng" |
   return (
     <>
       <p>
-        <button type="button" onClick={onStop}>
+        <button type="button" className="btn small" onClick={onStop}>
           Stop
         </button>{" "}
         <span className="muted">
