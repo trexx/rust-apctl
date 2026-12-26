@@ -29,7 +29,7 @@ inform.workspace = true
 rcgen = { version = "0.14.12", default-features = false, features = ["pem", "ring"] }
 regex.workspace = true
 rusqlite.workspace = true
-russh = { version = "0.66", default-features = false, features = ["ring", "rsa"] }
+russh = { version = "0.67", default-features = false, features = ["ring", "rsa"] }
 # HTTPS beside the informs on their port, for the packet captures' uploads (aws-lc, as ureq's).
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rust-embed = { version = "8.13.0", features = ["mime-guess"] }
