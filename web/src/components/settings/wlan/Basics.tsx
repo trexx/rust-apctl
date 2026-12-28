@@ -5,6 +5,7 @@ import { errorText } from "../../common";
 import { ApChecklist, Row, Select, TextInput, Toggle } from "../form";
 import { PROTECTION, nameBytes, takesPassword, withBand } from "./form";
 import type { Protection, WlanSection } from "./form";
+import { RadiosOff } from "./RadiosOff";
 import { SpeedLimitRow } from "./SpeedLimitRow";
 
 /** The stored passphrase, fetched when asked for. */
@@ -137,6 +138,7 @@ export function Basics({
             onChange={(v) => set("aps", v)}
           />
         )}
+        <RadiosOff bands={bands} aps={aps} list={list} />
       </Row>
       {(networks.length > 1 || strayNetwork) && (
         <Row label="Network">

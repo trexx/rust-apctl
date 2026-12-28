@@ -2237,6 +2237,8 @@ export interface WlanSettingsList {
   unsupported: Record<string, Mac[]>;
   /** APs whose feature support is not known yet (no inform). */
   unknown: Mac[];
+  /** For each band (`ng`, `na`, `6e`), the APs whose radios on it are all switched off: they broadcast no SSID on it. A band with none is left out. */
+  radios_off: Record<string, Mac[]>;
   /** The predefined mDNS service codes. */
   mdns_services: { code: string; name: string }[];
 }

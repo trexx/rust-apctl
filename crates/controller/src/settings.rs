@@ -459,7 +459,27 @@ fn wlans_view(state: &Value, informs: &HashMap<inform::Mac, Arc<Value>>) -> Valu
     let mdns: Vec<Value> = apcfg::MDNS_SERVICES.iter().map(|(code, name, _)| json!({ "code": code, "name": name })).collect();
     // The minimum data rates (kbps) an SSID may be given, per band.
     let min_rates = json!({ "ng": MINRATE_NG, "na": MINRATE_NA });
-    json!({ "wlans": list, "networks": networks, "aps": aps, "unsupported": unsupported, "unknown": unknown, "mdns_services": mdns, "min_rates": min_rates })
+    json!({
+        "wlans": list, "networks": networks, "aps": aps, "unsupported": unsupported, "unknown": unknown, "radios_off": radios_off(state),
+        "mdns_services": mdns, "min_rates": min_rates,
+    })
+}
+
+/// For each band, the APs whose radios on it are all switched off: they broadcast
+/// no SSID on that band, whatever the SSID's settings say.
+fn radios_off(state: &Value) -> BTreeMap<&str, Vec<inform::Mac>> {
+    let mut off: BTreeMap<&str, Vec<inform::Mac>> = BTreeMap::new();
+    for d in docs(state, "devices") {
+        let Some(mac) = doc_mac(&d["mac"]) else { continue };
+        let mut bands: BTreeMap<&str, bool> = BTreeMap::new();
+        for r in d["radio_table"].as_array().into_iter().flatten() {
+            *bands.entry(r["radio"].as_str().unwrap_or("ng")).or_insert(true) &= apcfg::radio_off(r);
+        }
+        for (band, _) in bands.into_iter().filter(|(_, all_off)| *all_off) {
+            off.entry(band).or_default().push(mac);
+        }
+    }
+    off
 }
 
 /// For each optional SSID feature, the APs that would broadcast the SSID
@@ -3175,10 +3195,25 @@ mod tests {
     }
 
     #[test]
+    fn the_ssid_list_names_the_aps_whose_radio_is_off() {
+        let mut s = state();
+        let off = |s: &Value| wlans_view(s, &HashMap::new())["radios_off"].clone();
+        assert_eq!(off(&s), json!({}));
+        apply_device(&mut s, &device_edit(AP2, json!({ "radios": [{ "radio": "ng", "tx_power_mode": "disabled" }] }))).unwrap();
+        assert_eq!(off(&s), json!({ "ng": [AP2] }));
+        s["devices"][0]["radio_table"][1]["tx_power_mode"] = json!("Disabled");
+        assert_eq!(off(&s), json!({ "na": [AP1], "ng": [AP2] }), "in any case, as the render reads it");
+        // An AP with a second radio on the band still broadcasts there.
+        let second = json!({ "name": "wifi2", "radio": "na", "tx_power_mode": "auto" });
+        s["devices"][0]["radio_table"].as_array_mut().unwrap().push(second);
+        assert_eq!(off(&s), json!({ "ng": [AP2] }));
+    }
+
+    #[test]
     fn the_ssid_list_has_its_full_shape_before_anything_is_imported() {
         let v = wlans_view(&Value::Null, &HashMap::new());
         assert_eq!((&v["wlans"], &v["aps"], &v["unknown"]), (&json!([]), &json!([]), &json!([])));
-        assert!(v["unsupported"].is_object() && !v["mdns_services"].as_array().unwrap().is_empty());
+        assert!(v["unsupported"].is_object() && v["radios_off"].is_object() && !v["mdns_services"].as_array().unwrap().is_empty());
         assert_eq!((&v["min_rates"]["ng"][2], &v["min_rates"]["na"][0]), (&json!(5500), &json!(6000)));
         let mut s = state();
         s["networkconf"].as_array_mut().unwrap().extend([json!({ "_id": "wan", "purpose": "wan", "site_id": "s1" }), json!({ "_id": "x", "purpose": "", "site_id": "s1" })]);
