@@ -340,6 +340,9 @@ pub struct VapSample {
     /// Transmit attempts and frames given up on (retries = attempts - successes).
     pub wifi_tx_attempts: Option<i64>,
     pub wifi_tx_dropped: Option<i64>,
+    /// Probe requests and joins refused by the SSID's list of MACs (see `refused`).
+    #[serde(skip_serializing)]
+    pub mac_filter_rejections: Option<i64>,
 }
 
 /// A network heard by one of the AP's radios in a background scan.
@@ -680,6 +683,7 @@ pub fn parse_with_scans(ts: Ts, p: &Value) -> anyhow::Result<(Snapshot, Scans)> 
             rx_bcast: int(&v["rx_bcast"]),
             wifi_tx_attempts: int(&v["wifi_tx_attempts"]),
             wifi_tx_dropped: int(&v["wifi_tx_dropped"]),
+            mac_filter_rejections: int(&v["mac_filter_rejections"]),
         });
         if !matches!(usage, "user" | "guest") {
             continue;

@@ -39,7 +39,7 @@ fn bssids_of(c: &Connection, tier: usize, ap: &str) -> rusqlite::Result<Vec<Stri
 /// density and retries, the networks' ([`wlans`]) and the radios' ([`radios`]).
 const VAP_COLS: &[&str] = &[
     "tx_bytes", "rx_bytes", "tx_packets", "rx_packets", "tx_retries", "tx_mcast", "rx_mcast", "tx_dropped", "num_sta", "tx_bcast", "rx_bcast",
-    "wifi_tx_attempts", "wifi_tx_dropped", "satisfaction", "avg_client_signal",
+    "wifi_tx_attempts", "wifi_tx_dropped", "satisfaction", "avg_client_signal", "mac_filter_rejections",
 ];
 
 /// The text columns the site-wide views read of an SSID, at [`AP`], [`BAND`]
@@ -1106,7 +1106,8 @@ fn wlan_settings(state: Option<&Value>, essid: &str) -> Value {
 /// GET /api/wlans: each Wi-Fi network (SSID): where it is broadcast, its
 /// clients now, its experience score (unweighted mean of its SSIDs' scores,
 /// as the official controller shows it), and over the window: peak clients,
-/// traffic, TX retries, multicast share, client signal and a time series.
+/// traffic, TX retries, multicast share, client signal, what its MAC filter
+/// refused and a time series.
 pub async fn wlans(State(s): State<AppState>, Query(q): Query<RangeQuery>) -> Result<Json<Value>, ApiError> {
     let (from, to, tier) = window(&q);
     let bucket = chart_bucket(&s, &q.read_by(false), from, to, tier).await?;
@@ -1203,6 +1204,7 @@ pub async fn wlans(State(s): State<AppState>, Query(q): Query<RangeQuery>) -> Re
                 "signal_avg": agg.and_then(|a| a.sig.get()).map(f64::round),
                 "download_bytes": agg.map_or(0.0, |a| a.down), "upload_bytes": agg.map_or(0.0, |a| a.up),
                 "tx_retry_pct": retry,
+                "filter_rejections": agg.and_then(|a| a.rejected),
                 "multicast_pct": agg.filter(|a| a.pkts > 0.0).map(|a| (100.0 * a.mcast / a.pkts).min(100.0)),
                 "series": { "ts": ts, "clients": series_clients, "download_bps": down_bps, "upload_bps": up_bps },
             })
@@ -1279,6 +1281,8 @@ struct WlanAgg {
     series: BTreeMap<Ts, HashMap<usize, Bucket<2>>>,
     /// Retries, attempts and drops over all its SSIDs; none without attempt counters.
     retry: Option<Retries>,
+    /// Probes and joins its APs' MAC filters refused; none without the counter.
+    rejected: Option<f64>,
 }
 
 /// The VAPs' history ([`VAP_COLS`], with [`SITE_VAP_EXTRA`]) summed up per network.
@@ -1286,6 +1290,7 @@ fn wlan_history(vaps: &Loaded, from: Ts, bucket: Ts) -> BTreeMap<String, WlanAgg
     let [tx_bytes, rx_bytes, tx_packets, rx_packets, tx_mcast, rx_mcast, tx_bcast, rx_bcast, num_sta, satisfaction, signal] =
         cols_at(VAP_COLS, ["tx_bytes", "rx_bytes", "tx_packets", "rx_packets", "tx_mcast", "rx_mcast", "tx_bcast", "rx_bcast", "num_sta", "satisfaction", "avg_client_signal"]);
     let retry_at = cols_at(VAP_COLS, Retries::COLS);
+    let [rejections] = cols_at(VAP_COLS, ["mac_filter_rejections"]);
     let mut per: BTreeMap<String, WlanAgg> = BTreeMap::new();
     for (vap, (ex, samples)) in vaps.values().enumerate() {
         let essid = &ex[ESSID];
@@ -1308,6 +1313,9 @@ fn wlan_history(vaps: &Loaded, from: Ts, bucket: Ts) -> BTreeMap<String, WlanAgg
             e.intervals += 1.0;
             if let Some(x) = Retries::of(&d, retry_at, Delta::inc) {
                 *a.retry.get_or_insert_default() += x;
+            }
+            if let Some(x) = d.inc(rejections) {
+                *a.rejected.get_or_insert_default() += x;
             }
         }
         for (t, v) in samples.since(from) {
@@ -1699,6 +1707,25 @@ mod tests {
         let mut vaps: Loaded = BTreeMap::new();
         vaps.insert("bss".into(), (vec!["ap".into(), "na".into()], Samples::from_rows(vec![(0, vec![Some(1.0), None, None]), (10, vec![Some(9.0), None, None])])));
         assert!(retry_totals(&vaps, [0, 1, 2], 0).is_empty());
+    }
+
+    #[test]
+    fn a_networks_filter_rejections_add_up_over_its_ssids() {
+        let ssid = |ap: &str, counts: [Option<f64>; 4]| {
+            let rows = counts.into_iter().enumerate().map(|(i, n)| {
+                let mut v = vec![None; VAP_COLS.len()];
+                v[col(VAP_COLS, "mac_filter_rejections")] = n;
+                (10 * i as Ts, v)
+            });
+            (vec![ap.into(), "ng".into(), "IoT".into()], Samples::from_rows(rows.collect()))
+        };
+        // The second one's AP restarts: its count starts again.
+        let mut vaps: Loaded = BTreeMap::new();
+        vaps.insert("b1".into(), ssid("a1", [Some(100.0), Some(104.0), Some(104.0), Some(110.0)]));
+        vaps.insert("b2".into(), ssid("a2", [Some(50.0), Some(51.0), Some(0.0), Some(2.0)]));
+        assert_eq!(wlan_history(&vaps, 0, 60)["IoT"].rejected, Some(13.0));
+        let old: Loaded = [("b1".to_string(), ssid("a1", [None; 4]))].into();
+        assert_eq!(wlan_history(&old, 0, 60)["IoT"].rejected, None, "stored before the counter was");
     }
 
     #[test]
