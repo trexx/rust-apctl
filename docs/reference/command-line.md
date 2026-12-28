@@ -106,13 +106,13 @@ informdump <COMMAND>
 ```
 
 Built separately: `cargo build --release -p informdump`. It is not in the container
-image.
+image. `--keys <file>`, where a command has it, takes the same files as `serve --keys`.
 
 | Command | Does |
 |---|---|
 | `decode` | decodes a single raw inform packet (an HTTP body) from a file |
 | `pcap` | decodes every inform exchange in a pcap or pcapng file (`-` for stdin) |
-| `sanitize` | writes sanitised copies of decoded payload files, refusing to write if any original value survives |
+| `sanitize` | writes sanitised copies of decoded payload files, and of a `.unf` backup as the JSON snapshot an import makes of it; refuses to write if any original value survives |
 | `simulate` | replays the informs in a capture to a local controller as the APs, adopting pushed configs like an AP |
 | `demo` | writes a made-up site's capture (three APs, their clients, syslog) as pcap to stdout (`--hours`, default 24, at most a year; `--live` to keep reporting in real time) |
 | `demo-state` | prints the made-up site's settings and AP keys that go with `demo` |

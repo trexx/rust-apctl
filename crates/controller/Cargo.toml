@@ -7,15 +7,12 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-# Reading the official controller's backups (AES-128-CBC).
-aes.workspace = true
 aes-gcm.workspace = true
 anyhow.workspace = true
 apcfg.workspace = true
 argon2 = "0.6.0"
 axum = { version = "0.8.9", features = ["multipart", "ws"] }
-base64 = "0.23"
-cbc.workspace = true
+base64.workspace = true
 clap = { workspace = true, features = ["derive", "env"] }
 flate2.workspace = true
 futures-util.workspace = true
@@ -46,6 +43,7 @@ tower = { version = "0.5.3", features = ["util"] }
 tower-http = { version = "0.7.0", features = ["compression-gzip", "set-header"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+unf.workspace = true
 ureq = "3.4.2"
 wire.workspace = true
 

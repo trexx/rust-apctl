@@ -38,7 +38,8 @@ enum Cmd {
         /// Hex authkey to use (otherwise --keys, then the default key, are tried).
         #[arg(long)]
         key: Option<String>,
-        /// JSON file with device authkeys (a MAC->key map or a settings snapshot).
+        /// Device authkeys: a `.unf` backup of the UniFi Network Application, or a JSON file
+        /// (a MAC->key map or a settings snapshot).
         #[arg(long)]
         keys: Option<String>,
     },
@@ -51,7 +52,7 @@ enum Cmd {
     /// Write sanitised copies of decoded payload files (fake MACs, SSIDs, hostnames,
     /// IDs and secrets), refusing to write if any original value survives.
     Sanitize {
-        /// Directory holding the decoded JSON files (from --save).
+        /// Directory holding the decoded JSON files (from --save), or a `.unf` backup.
         #[arg(long)]
         input: PathBuf,
         /// Output directory for the fixtures.
@@ -69,13 +70,15 @@ enum Cmd {
         /// replaced as text; the run lists them.
         #[arg(long = "keep")]
         keep: Vec<String>,
-        /// File names inside --input to sanitise.
+        /// File names inside --input to sanitise. A `.unf` backup is written as the
+        /// settings snapshot (JSON) an import makes of it.
         files: Vec<String>,
     },
     /// Rehearse against a LOCAL controller: replay the informs in a capture as the
     /// APs (re-encrypted with their keys), adopting pushed configs like an AP.
     Simulate {
         pcap: String,
+        /// The APs' authkeys, as for `decode`.
         #[arg(long)]
         keys: String,
         /// Inform URL of a local controller, e.g. http://127.0.0.1:18180/inform.
@@ -115,7 +118,8 @@ enum Cmd {
 
 #[derive(Args)]
 struct Common {
-    /// JSON file with device authkeys (a MAC->key map or a settings snapshot).
+    /// Device authkeys: a `.unf` backup of the UniFi Network Application, or a JSON file
+    /// (a MAC->key map or a settings snapshot).
     #[arg(long)]
     keys: Option<String>,
     /// Server ports carrying inform traffic.
@@ -155,7 +159,7 @@ fn history_hours(s: &str) -> Result<f64, String> {
 fn load_keys(path: Option<&str>) -> Result<KeyStore> {
     match path {
         Some(p) => {
-            let store = KeyStore::load(p)?;
+            let store = KeyStore::from_value(&unf::settings_file(p.as_ref())?);
             for why in store.skipped() {
                 eprintln!("warning: {why}");
             }
@@ -283,6 +287,18 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("informdump-private-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn keys_come_from_a_backup_or_a_json_file() {
+        let dir = temp_dir("keys");
+        let keys = |name: &str, bytes: &[u8]| {
+            std::fs::write(dir.join(name), bytes).unwrap();
+            super::load_keys(dir.join(name).to_str()).map(|k| k.len()).ok()
+        };
+        let found = [keys("site.unf", &unf::sample::backup()), keys("keys.json", br#"{ "02:00:00:00:00:09": "00112233445566778899aabbccddeeff" }"#), keys("other.unf", b"{}")];
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(found, [Some(1), Some(1), None]);
     }
 
     #[test]

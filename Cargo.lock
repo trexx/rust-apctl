@@ -525,14 +525,12 @@ checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 name = "controller"
 version = "0.30.0"
 dependencies = [
- "aes",
  "aes-gcm",
  "anyhow",
  "apcfg",
  "argon2",
  "axum",
  "base64 0.23.1",
- "cbc",
  "clap",
  "flate2",
  "futures-util",
@@ -561,6 +559,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "unf",
  "ureq",
  "wire",
 ]
@@ -1254,6 +1253,7 @@ dependencies = [
  "inform",
  "regex",
  "serde_json",
+ "unf",
  "wire",
 ]
 
@@ -2734,6 +2734,21 @@ name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
+
+[[package]]
+name = "unf"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "anyhow",
+ "apcfg",
+ "base64 0.23.1",
+ "cbc",
+ "flate2",
+ "hex",
+ "serde_json",
+ "wire",
+]
 
 [[package]]
 name = "unicase"

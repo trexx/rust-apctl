@@ -1023,8 +1023,9 @@ pub fn run(input: &Path, output: &Path, files: &[String], domains: Vec<String>, 
             bail!("{name} is not the name of a file in --input (no directories, absolute paths or ..)");
         }
         let path = input.join(name);
-        let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-        let v: Value = serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        let v = unf::settings_file(&path)?;
+        // A backup is written as JSON, so not under its own name.
+        let name = if unf::is_backup(&path) { Path::new(name).with_extension("json").to_string_lossy().into_owned() } else { name.clone() };
         docs.push((name, v));
     }
     // First pass only learns the hostnames, SSIDs, hosts, kept setting words and the
@@ -1046,7 +1047,11 @@ pub fn run(input: &Path, output: &Path, files: &[String], domains: Vec<String>, 
         if !is_file_name(&out_name) {
             bail!("{name} sanitised is no file name");
         }
-        written.push((output.join(&out_name), clean));
+        let path = output.join(&out_name);
+        if written.iter().any(|(p, _)| *p == path) {
+            bail!("two files would be written as {out_name}");
+        }
+        written.push((path, clean));
     }
     // Check everything against the final maps, so values first seen in a later
     // file are also caught in earlier ones.
@@ -1330,6 +1335,27 @@ mod tests {
         assert!(same.is_err_and(|e| e.contains("would replace the originals")));
         ok.unwrap();
         assert_eq!(written, "{\n  \"mode\": \"auto\"\n}\n");
+    }
+
+    #[test]
+    fn a_backup_is_written_as_a_sanitised_snapshot() {
+        let dir = std::env::temp_dir().join(format!("informdump-sanitize-unf-{}", std::process::id()));
+        let (input, output) = (dir.join("in"), dir.join("out"));
+        std::fs::create_dir_all(&input).unwrap();
+        std::fs::write(input.join("site.unf"), unf::sample::backup()).unwrap();
+        std::fs::write(input.join("site.json"), "{}").unwrap();
+        let sanitise = |files: &[&str], out: &Path| run(&input, out, &files.iter().map(|f| f.to_string()).collect::<Vec<_>>(), Vec::new(), &[], Vec::new());
+        let result = sanitise(&["site.unf"], &output);
+        let both = sanitise(&["site.unf", "site.json"], &dir.join("out2"));
+        let text = std::fs::read_to_string(output.join("site.json")).unwrap_or_default();
+        let files = std::fs::read_dir(&output).map(Iterator::count).unwrap_or_default();
+        std::fs::remove_dir_all(&dir).ok();
+        result.unwrap();
+        assert_eq!(files, 1);
+        let s: Value = serde_json::from_str(&text).unwrap();
+        assert!(s["devices"][0]["x_authkey"].is_string() && s["wlanconf"].is_array(), "{text}");
+        assert!(!text.contains("00112233445566778899aabbccddeeff") && !text.contains("\"pw\""), "the AP's key and the SSH password are replaced: {text}");
+        assert!(both.is_err_and(|e| e.to_string().contains("two files would be written as site.json")));
     }
 
     #[test]

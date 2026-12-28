@@ -19,12 +19,6 @@ pub struct KeyStore {
 }
 
 impl KeyStore {
-    pub fn load(path: &str) -> Result<Self> {
-        let text = std::fs::read_to_string(path).with_context(|| format!("reading keys from {path}"))?;
-        let json: Value = serde_json::from_str(&text).with_context(|| format!("parsing {path}"))?;
-        Ok(KeyStore::from_value(&json))
-    }
-
     /// The keys in a MAC->key map or an import snapshot. An entry that cannot be read
     /// (a malformed MAC, or a key that is malformed or not a string) is left out and
     /// listed in [`skipped`](Self::skipped): one bad device does not cost the keys of
