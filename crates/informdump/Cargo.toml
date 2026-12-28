@@ -16,6 +16,7 @@ regex.workspace = true
 # Keys keep their order in everything informdump prints and writes (decoded
 # payloads, --save, sanitised fixtures, demo-state).
 serde_json = { workspace = true, features = ["preserve_order"] }
+unf.workspace = true
 wire.workspace = true
 
 [dev-dependencies]
@@ -23,3 +24,4 @@ wire.workspace = true
 aes-gcm.workspace = true
 # Checks the demo settings against what rendering reads.
 apcfg.workspace = true
+unf = { workspace = true, features = ["test-util"] }

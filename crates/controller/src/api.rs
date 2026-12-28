@@ -156,7 +156,7 @@ pub fn router(state: AppState) -> Router {
             get(state_summary).post(import_state).layer(axum::extract::DefaultBodyLimit::max(8 << 20)),
         )
         .route("/api/settings/state/new", get(crate::newsite::choices).post(crate::newsite::create))
-        .route("/api/settings/state/backup", axum::routing::post(import_backup).layer(axum::extract::DefaultBodyLimit::max(crate::unf::MAX_FILE)))
+        .route("/api/settings/state/backup", axum::routing::post(import_backup).layer(axum::extract::DefaultBodyLimit::max(unf::MAX_FILE)))
         .route("/api/accounts", get(crate::auth::accounts))
         .route("/api/account/password", axum::routing::put(crate::auth::set_password))
         .route("/api/settings/site", get(crate::site::get_site).put(crate::site::put_site))
@@ -811,9 +811,9 @@ async fn import_state(State(s): State<AppState>, Json(state): Json<Value>) -> Ap
 }
 
 /// Replaces the imported controller settings with those of a backup of the official
-/// controller (a `.unf` file, [`crate::unf`]); answers with what it held.
+/// controller (a `.unf` file, [`unf`]); answers with what it held.
 async fn import_backup(State(s): State<AppState>, body: axum::body::Bytes) -> ApiResult {
-    let (state, info) = tokio::task::spawn_blocking(move || crate::unf::read(body.into())).await?.map_err(|e| ApiError::bad(format!("{e:#}")))?;
+    let (state, info) = tokio::task::spawn_blocking(move || unf::read(body.into())).await?.map_err(|e| ApiError::bad(format!("{e:#}")))?;
     crate::dryrun::validate_state(&state).map_err(|e| ApiError::bad(format!("{e:#}")))?;
     // Counted as the settings summary counts them (`dryrun::summarize_state`): the site's.
     let docs = |k: &'static str| crate::settings::docs(&state, k);

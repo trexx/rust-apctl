@@ -42,7 +42,6 @@ mod store;
 mod syslog;
 mod terminal;
 mod threats;
-mod unf;
 mod usergroups;
 mod vendor;
 mod web;
