@@ -226,7 +226,7 @@ pub fn summarize_state(state: &Value) -> Value {
     })
 }
 
-/// Checks that an uploaded document looks like an `informdump import` snapshot.
+/// Checks that an uploaded document looks like a settings snapshot.
 pub fn validate_state(state: &Value) -> anyhow::Result<()> {
     for k in ["sites", "wlanconf", "networkconf", "setting", "devices"] {
         anyhow::ensure!(state[k].is_array(), "not a controller snapshot: missing `{k}`");

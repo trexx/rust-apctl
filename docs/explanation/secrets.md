@@ -24,7 +24,7 @@ that copies the settings:
 
 - apctl's backups;
 - the Network Application's `.unf` backup you import;
-- an `informdump import` snapshot.
+- a settings snapshot (`.json`) made with an earlier version's `informdump import`.
 
 The Network Application's backups are encrypted with a fixed key built into it, the same
 for every installation, so they hide nothing from whoever has the file. apctl's backups are encrypted only with

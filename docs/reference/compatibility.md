@@ -19,7 +19,7 @@ apctl imports the settings of the UniFi Network Application from one of:
 | File | Made by | Notes |
 |---|---|---|
 | `.unf` | the Network Application's settings-only backup | only the format that Network Application 10.6 writes; a backup too large to import must be replaced with a settings-only one |
-| `.json` | `informdump import`, from the Network Application's MongoDB | the same snapshot `--keys` takes |
+| `.json` | `informdump demo-state`, or the `informdump import` of apctl 0.29 and earlier | a settings snapshot |
 
 An import brings over:
 

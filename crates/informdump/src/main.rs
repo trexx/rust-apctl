@@ -7,8 +7,6 @@
 //! ```
 
 mod demo;
-#[cfg(feature = "mongo")]
-mod import;
 mod report;
 mod sanitize;
 mod simulate;
@@ -40,7 +38,7 @@ enum Cmd {
         /// Hex authkey to use (otherwise --keys, then the default key, are tried).
         #[arg(long)]
         key: Option<String>,
-        /// JSON file with device authkeys (a MAC->key map or an import snapshot).
+        /// JSON file with device authkeys (a MAC->key map or a settings snapshot).
         #[arg(long)]
         keys: Option<String>,
     },
@@ -49,21 +47,6 @@ enum Cmd {
         file: String,
         #[command(flatten)]
         common: Common,
-    },
-    /// Snapshot sites, WLANs and device authkeys from a controller's MongoDB (read-only).
-    ///
-    /// Needs a build with the `mongo` feature: `cargo build --release -p informdump --features mongo`.
-    /// For a controller in Kubernetes:
-    /// `kubectl -n unifi-controller port-forward pod/unifi-controller-0 27117:27117`
-    Import {
-        #[arg(long, default_value = "mongodb://127.0.0.1:27117")]
-        mongo: String,
-        #[arg(long, default_value = "ace")]
-        db: String,
-        /// Output file, named `.json` for the web UI to take it. Contains secrets, so keep
-        /// it outside the repository.
-        #[arg(long)]
-        out: PathBuf,
     },
     /// Write sanitised copies of decoded payload files (fake MACs, SSIDs, hostnames,
     /// IDs and secrets), refusing to write if any original value survives.
@@ -132,7 +115,7 @@ enum Cmd {
 
 #[derive(Args)]
 struct Common {
-    /// JSON file with device authkeys (a MAC->key map or an import snapshot).
+    /// JSON file with device authkeys (a MAC->key map or a settings snapshot).
     #[arg(long)]
     keys: Option<String>,
     /// Server ports carrying inform traffic.
@@ -227,24 +210,6 @@ pub fn create_private(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Writes a file only its owner can read (mode 0600), replacing one that was already
-/// there: the data goes into a new file next to it, which is then renamed over it. The
-/// rename replaces a symlink instead of following it, and the old file's mode does not
-/// carry over.
-#[cfg(any(feature = "mongo", test))]
-pub fn write_private(path: &Path, data: &[u8]) -> Result<()> {
-    let name = path.file_name().with_context(|| format!("{} is not a file name", path.display()))?;
-    let mut tmp_name = std::ffi::OsString::from(".");
-    tmp_name.push(name);
-    tmp_name.push(format!(".{}.tmp", std::process::id()));
-    let tmp = path.with_file_name(tmp_name);
-    let written = create_private(&tmp, data).and_then(|()| std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display())));
-    if written.is_err() {
-        std::fs::remove_file(&tmp).ok();
-    }
-    written
-}
-
 /// Creates a directory (and its parents) only its owner can enter (mode 0700). One
 /// that is already there keeps its mode (it may be a shared one, such as /tmp): the
 /// files written into it are private themselves.
@@ -284,15 +249,6 @@ fn main() -> Result<()> {
         Cmd::Sanitize { input, output, domains, devices, keep, files } => {
             sanitize::run(&input, &output, &files, domains, &devices, keep)
         }
-        #[cfg(feature = "mongo")]
-        Cmd::Import { mongo, db, out } => tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(import::run(&mongo, &db, &out)),
-        #[cfg(not(feature = "mongo"))]
-        Cmd::Import { .. } => anyhow::bail!(
-            "this informdump was built without MongoDB support; rebuild it with `cargo build --release -p informdump --features mongo`"
-        ),
     }
 }
 
@@ -330,17 +286,13 @@ mod tests {
     }
 
     #[test]
-    fn an_existing_file_is_replaced_by_a_private_one() {
-        let dir = temp_dir("replace");
-        let path = dir.join("snapshot.json");
-        std::fs::write(&path, "old").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        super::write_private(&path, b"secret").unwrap();
+    fn a_file_is_created_for_its_owner_only() {
+        let dir = temp_dir("mode");
+        let path = dir.join("payload.json");
+        super::create_private(&path, b"secret").unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        let text = std::fs::read_to_string(&path).unwrap();
-        let files = std::fs::read_dir(&dir).unwrap().count();
         std::fs::remove_dir_all(&dir).ok();
-        assert_eq!((mode, text.as_str(), files), (0o600, "secret", 1));
+        assert_eq!(mode, 0o600);
     }
 
     #[test]
@@ -351,11 +303,9 @@ mod tests {
         let link = dir.join("link.json");
         std::os::unix::fs::symlink(&target, &link).unwrap();
         let created = super::create_private(&link, b"secret");
-        super::write_private(&link, b"secret").unwrap();
         let theirs = std::fs::read_to_string(&target).unwrap();
-        let replaced = !std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink();
         std::fs::remove_dir_all(&dir).ok();
         assert!(created.is_err(), "create_private refuses a name that is taken");
-        assert_eq!((theirs.as_str(), replaced), ("theirs", true), "write_private replaces the link, not its target");
+        assert_eq!(theirs, "theirs");
     }
 }

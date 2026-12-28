@@ -52,8 +52,8 @@ observed. `crates/wire/src/cfgdiff.rs` (`capture_fixtures`) replays them as test
 | 14 | U: width 80 → 40 MHz | not applicable | `radio.2.ieee_mode` (`11naht80` → `11naht40`) |
 | 15 | U: restore channel 44, 80 MHz, custom power | not applicable | 3 keys back |
 
-`controller-state.json` holds the official controller's settings as `informdump import`
-read them after the session: sites, WLANs, networks, AP groups, settings, `config_meta`, devices
+`controller-state.json` holds the official controller's settings as an import
+reads them, from after the session: sites, WLANs, networks, AP groups, settings, `config_meta`, devices
 and known clients. It was sanitised in the same run as the captures, so its fakes match
 theirs; for example a WLAN's `x_passphrase` and the `wpa.psk` in the configs are the same
 `secret-N`. It is the input for config-generator tests, whose expected output is the last

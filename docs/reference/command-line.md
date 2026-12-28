@@ -35,7 +35,7 @@ command line takes precedence.
 | `--shadow <path>` | `APCTL_SHADOW` | | Shadow mode: the pcap stream to read: `-` for stdin, or a file or FIFO path. Cannot be combined with `--shadow-cmd`. |
 | `--shadow-cmd <command>` | `APCTL_SHADOW_CMD` | | Shadow mode: a command whose stdout is a pcap stream. Restarted if it ends. |
 | `--inform-port <port>,…` | `APCTL_INFORM_PORT` | `8080` | Shadow mode: the inform port(s) in the capture, comma-separated or repeated. |
-| `--keys <file>` | `APCTL_KEYS` | | Device keys: an `informdump import` snapshot, or a JSON map of AP MAC to key. Shadow mode reads informs with them. Active mode takes each AP's key from the imported settings, and from this file only for an AP whose record has none. |
+| `--keys <file>` | `APCTL_KEYS` | | Device keys: a settings-only `.unf` backup of the Network Application, a settings snapshot (`.json`), or a JSON map of AP MAC to key. Shadow mode reads informs with them. Active mode takes each AP's key from the imported settings, and from this file only for an AP whose record has none. |
 | `--emulate-version <version>` | `APCTL_EMULATE_VERSION` | `10.6.106` | The controller version claimed in rendered configs (`unifi.version`). |
 
 ### Listening
@@ -80,7 +80,7 @@ apctl debug-render --state <file> --inform <file> --mac <mac> [--cfgversion <tok
 
 | Option | Default | Description |
 |---|---|---|
-| `--state <file>` | | Settings snapshot (`informdump import` output). |
+| `--state <file>` | | Settings: a `.unf` backup of the Network Application, or a settings snapshot (`.json`). |
 | `--inform <file>` | | The AP's latest inform payload as JSON, for example from `informdump pcap --save`. |
 | `--mac <mac>` | | The AP. |
 | `--cfgversion <token>` | `0000000000000000` | The config version written into the config. |
@@ -106,13 +106,12 @@ informdump <COMMAND>
 ```
 
 Built separately: `cargo build --release -p informdump`. It is not in the container
-image. `import` needs `--features mongo`.
+image.
 
 | Command | Does |
 |---|---|
 | `decode` | decodes a single raw inform packet (an HTTP body) from a file |
 | `pcap` | decodes every inform exchange in a pcap or pcapng file (`-` for stdin) |
-| `import` | snapshots sites, WLANs and device keys from a controller's MongoDB, read-only (`--mongo`, default `mongodb://127.0.0.1:27117`; `--db`, default `ace`; `--out <file.json>`) |
 | `sanitize` | writes sanitised copies of decoded payload files, refusing to write if any original value survives |
 | `simulate` | replays the informs in a capture to a local controller as the APs, adopting pushed configs like an AP |
 | `demo` | writes a made-up site's capture (three APs, their clients, syslog) as pcap to stdout (`--hours`, default 24, at most a year; `--live` to keep reporting in real time) |

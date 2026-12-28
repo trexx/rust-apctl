@@ -2,6 +2,6 @@
 # (.github/workflows/trivy-fs.yml) runs from the repository root.
 scan:
   # The image scan covers the crates that ship (cargo auditable); the lock file
-  # also lists optional ones no image contains.
+  # also lists informdump's, which no image contains.
   skip-files:
     - Cargo.lock

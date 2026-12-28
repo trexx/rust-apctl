@@ -98,19 +98,6 @@
       ]
     },
     {
-      "description": "The 3.x driver cannot talk to the MongoDB 3.6 that the official controller ships (informdump import)",
-      "matchManagers": [
-        "cargo"
-      ],
-      "matchPackageNames": [
-        "mongodb"
-      ],
-      "matchUpdateTypes": [
-        "major"
-      ],
-      "enabled": false
-    },
-    {
       "description": "The Rust toolchain CI tests with and the Dockerfile's rust image: one release, so one PR",
       "groupName": "Rust toolchain",
       "matchDepNames": [
