@@ -88,6 +88,38 @@ test("unticking 5 GHz turns band steering off, and ticking it again changes noth
   await expect(page.getByRole("button", { name: "No changes" })).toBeDisabled();
 });
 
+test("the editor says which chosen APs have a band's radio off", async ({
+  page,
+}) => {
+  await page.route("**/api/settings/wlans", async (route) => {
+    const res = await route.fetch();
+    await route.fulfill({
+      response: res,
+      json: {
+        ...(await res.json()),
+        radios_off: { ng: [demo.aps.upstairs] },
+      },
+    });
+  });
+  await editSsid(page, demo.ssid);
+  const warning = page.getByText("The 2.4 GHz radio is off on");
+  await expect(warning).toHaveCount(1);
+  await expect(warning).toContainText(
+    "it won't broadcast this SSID on 2.4 GHz until you turn it on",
+  );
+  const bands = page.getByRole("group", { name: "Bands" });
+  await bands.getByRole("checkbox", { name: "2.4 GHz" }).uncheck();
+  await expect(warning).toHaveCount(0);
+  await bands.getByRole("checkbox", { name: "2.4 GHz" }).check();
+  await expect(warning).toBeVisible();
+  // Only the APs the SSID is broadcast from count.
+  const from = page.getByRole("group", { name: "Broadcast from" });
+  await from.getByRole("checkbox", { name: "All APs" }).uncheck();
+  await expect(warning).toBeVisible();
+  await from.getByRole("checkbox", { name: "Upstairs" }).uncheck();
+  await expect(warning).toHaveCount(0);
+});
+
 test("Review is held back for a speed limit out of range (11#5)", async ({
   page,
 }) => {
