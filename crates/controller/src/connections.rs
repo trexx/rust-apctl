@@ -228,6 +228,16 @@ pub(crate) fn reported_failure(event_type: Report, n: &ConnDetail) -> Option<&'s
     counted_failure(n).map(|(_, label)| label)
 }
 
+/// Whether a report is of a join the AP's MAC filter refused (see `refused`).
+pub(crate) fn refused_by_filter(event_type: &str, n: &ConnDetail) -> bool {
+    event_type == "deny" && num(&n.assoc_status).is_some_and(|s| s as i64 & 1 != 0)
+}
+
+/// The attempts to authenticate that a report counts as failed.
+pub(crate) fn auth_failures(n: &ConnDetail) -> i64 {
+    num(&n.auth_failures).unwrap_or(0.0) as i64
+}
+
 /// A soft failure that kept its IP by roaming: `ip_assign_type` exactly "roam", as the official controller reads it.
 fn roamed(event_type: Report, n: &ConnDetail) -> bool {
     event_type == Report::SoftFailure && text(&n.ip_assign_type) == Some("roam")

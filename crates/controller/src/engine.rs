@@ -139,7 +139,7 @@ crate::model::named_enum! {
         ClientConnected = "client_connected", ClientDisconnected = "client_disconnected", ClientConnectFailed = "client_connect_failed", ClientRoamed = "client_roamed",
         ClientRenamed = "client_renamed", ClientKicked = "client_kicked", ClientSteered = "client_steered", ClientWrongPassword = "client_wrong_password",
         ClientExperience = "client_experience", ClientReconnectRequested = "client_reconnect_requested", ClientBlocked = "client_blocked",
-        ClientUnblocked = "client_unblocked",
+        ClientUnblocked = "client_unblocked", ClientRefused = "client_refused",
         SettingsImported = "settings_imported", SettingsChanged = "settings_changed", ChannelPlan = "channel_plan",
         ApFullScanRequested = "ap_full_scan_requested", ApFullScanDone = "ap_full_scan_done", ApFullScanStuck = "ap_full_scan_stuck",
         ApFullScanFailed = "ap_full_scan_failed", ApCaptureRequested = "ap_capture_requested", ApCaptureDone = "ap_capture_done",
@@ -638,6 +638,8 @@ pub struct Engine {
     /// whose informs gave its hash_id is tried with its own key first, so an
     /// entry (even from a made-up datagram) holds up only an AP not heard yet.
     syslog_unknown: HashMap<u64, Ts>,
+    /// The clients refused lately by the APs' MAC filters.
+    refusals: crate::refused::Refusals,
     /// The syslog keys, ready to decrypt with.
     syslog_ciphers: crate::syslog::Ciphers,
     /// Per AP: the second its stored syslog lines were last announced, and
@@ -699,6 +701,7 @@ impl Engine {
         Engine {
             writer, keys, renderer: None, live, counters, tx, radios: HashMap::new(), mcast_prev: HashMap::new(), bss_prev: HashMap::new(),
             logevents: Default::default(), isolated: HashMap::new(), last_prune: 0, written: Default::default(), syslog_unknown: HashMap::new(),
+            refusals: Default::default(),
             syslog_ciphers: Default::default(), logs_announced: HashMap::new(), lines_dropped: (0, None), alerts: None, first_tick: None,
             resumed: Ts::MIN, uptimes: HashMap::new(), inform_failures: HashMap::new(), clock: Box::new(|| {
                 let read = crate::clock::Reading::now();
@@ -1543,7 +1546,7 @@ impl Engine {
     }
 
     /// Taken by value: an event's data is moved out of the notification, not copied.
-    fn notification(&self, ts: Ts, mut p: Value) {
+    fn notification(&mut self, ts: Ts, mut p: Value) {
         let Some(mac) = p["mac"].as_str().and_then(|m| m.parse::<Mac>().ok()) else {
             // As an inform without one.
             tracing::debug!("notification without a valid mac");
@@ -1635,7 +1638,7 @@ impl Engine {
     /// A client connection-tracking event (`STA_ASSOC_TRACKER`): association,
     /// success (with association, WPA, IP and DNS timings), soft failure,
     /// roam, leave. The timings are read from `detail`, the whole notification.
-    fn connection_event(&self, ts: Ts, ap: Mac, mut n: Value) {
+    fn connection_event(&mut self, ts: Ts, ap: Mac, mut n: Value) {
         let Some(client) = n["mac"].as_str().and_then(|m| m.parse::<Mac>().ok()) else { return };
         let text = |k: &str| n[k].as_str().map(str::to_string);
         let vap = text("vap");
@@ -1676,6 +1679,14 @@ impl Engine {
             };
             json!({ "essid": essid, "reason": reason, "rssi": crate::connections::rssi(&detail) })
         });
+        // So is one the AP's MAC filter refused, which those views leave out.
+        let refused = if crate::connections::refused_by_filter(&event_type, &detail) {
+            let state = self.live.read().unwrap().state.clone();
+            let why = crate::refused::Why::of(state.as_deref(), ap, client, essid.as_deref());
+            self.refusals.event(ts, ap, client, essid.as_deref(), why, &detail)
+        } else {
+            None
+        };
         // The whole notification, with the channel and width at the time: timings, failure
         // counters and stage flags for connectivity stats, and the roaming views.
         if let Some((channel, bw)) = at {
@@ -1690,6 +1701,9 @@ impl Engine {
         );
         if let Some(data) = failed {
             self.emit(Event::client_on(ts, EventKind::ClientConnectFailed, ap, client, data));
+        }
+        if let Some(data) = refused {
+            self.emit(Event::client_on(ts, EventKind::ClientRefused, ap, client, data));
         }
     }
 
@@ -2233,6 +2247,7 @@ impl Engine {
                     v.num_sta.into(), v.satisfaction.into(), v.avg_client_signal.into(),
                     v.rx_bytes.into(), v.tx_bytes.into(), v.rx_packets.into(), v.tx_packets.into(), v.tx_retries.into(), v.tx_dropped.into(),
                     v.tx_mcast.into(), v.rx_mcast.into(), v.wifi_tx_attempts.into(), v.wifi_tx_dropped.into(), v.tx_bcast.into(), v.rx_bcast.into(),
+                    v.mac_filter_rejections.into(),
                 ],
             });
         }
@@ -2808,7 +2823,7 @@ mod tests {
                      ap_upgrade_progress ap_upgrade_failed ap_upgraded ap_inform_failed ap_pending ap_adopting ap_adopted ap_forgotten ap_host_key_mismatch \
                      ap_restart_requested ap_provision_requested ap_terminal_opened client_connected client_disconnected client_connect_failed client_roamed \
                      client_renamed client_kicked client_steered client_wrong_password client_experience client_reconnect_requested client_blocked \
-                     client_unblocked settings_imported settings_changed channel_plan ap_full_scan_requested ap_full_scan_done ap_full_scan_stuck \
+                     client_unblocked client_refused settings_imported settings_changed channel_plan ap_full_scan_requested ap_full_scan_done ap_full_scan_stuck \
                      ap_full_scan_failed ap_capture_requested ap_capture_done ap_capture_failed";
         assert_eq!(names, known.split_whitespace().collect::<Vec<_>>());
         for k in EventKind::ALL {
@@ -5613,6 +5628,29 @@ mod tests {
         assert!(live.clients[&C1.parse().unwrap()].connected);
         assert_eq!(live.counters.notifications.load(Ordering::Relaxed), 7);
         assert_eq!(live.devices[&AP1.parse().unwrap()].last_full_inform, 0, "notifications are not client lists");
+    }
+
+    #[test]
+    fn a_join_refused_by_the_mac_filter_is_an_event_with_its_reason() {
+        let mut h = harness();
+        let mut p = inform(AP1, 1000, &[]);
+        p["vap_table"] = json!([{ "bssid": "b1", "name": "wifi0ap0", "essid": "IoT", "radio": "ng", "usage": "user", "mac_filter_rejections": 7 }]);
+        h.engine.handle(Input::Inform { ts: 0, payload: p });
+        h.live.write().unwrap().state = Some(Arc::new(json!({ "wlanconf": [{ "name": "IoT", "mac_filter_enabled": true, "mac_filter_policy": "allow", "mac_filter_list": [] }] })));
+        events(&mut h);
+        // As a U6-Mesh (8.9.6) reports it. One whose signal was too weak (4) is none.
+        let deny = |status: &str| {
+            let n = json!({
+                "message_type": "STA_ASSOC_TRACKER", "event_type": "deny", "mac": C1, "vap": "wifi0ap0", "assoc_status": status, "auth_failures": "1", "event_id": "1",
+                "auth_rssi": "-61", "auth_algo": "sae", "sta_dc_reason": "sta left",
+            });
+            notif(AP1, "event", n)
+        };
+        h.engine.handle(Input::Inform { ts: 10, payload: deny("4") });
+        h.engine.handle(Input::Inform { ts: 20, payload: deny("1") });
+        h.engine.handle(Input::Inform { ts: 40, payload: deny("5") });
+        assert_eq!(events(&mut h), vec![("client_refused", Some(C1.into()))], "the second one within the hour is held back");
+        assert_eq!(stored(&h, EventKind::ClientRefused), [json!({ "essid": "IoT", "reason": "not_listed", "attempts": 1, "rssi": -61.0 })]);
     }
 
     #[test]

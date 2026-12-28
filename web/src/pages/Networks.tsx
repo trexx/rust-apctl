@@ -5,6 +5,7 @@ import type { Wlan } from "../api";
 import {
   band,
   bytes,
+  compact,
   experienceTone,
   multicastTone,
   pct1,
@@ -135,6 +136,18 @@ function WlanPanel({ w }: { w: Wlan }) {
           </b>
           <span className="muted small"> of packets</span>
         </div>
+        {!!w.filter_rejections && (
+          <div>
+            <div
+              className="muted small"
+              title="Times the APs ignored or refused a device by this SSID's MAC filter, a block or a lock to another AP. Devices that only pass by count too: a refused attempt to join is an event."
+            >
+              MAC filter
+            </div>
+            <b>{compact(w.filter_rejections)}</b>{" "}
+            <span className="muted small">turned away</span>
+          </div>
+        )}
       </div>
       <div className="grid2">
         <Chart

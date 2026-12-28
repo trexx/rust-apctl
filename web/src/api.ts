@@ -380,6 +380,17 @@ export interface EventPayloads {
   ap_terminal_opened: { user?: string | null };
   client_reconnect_requested: object;
   client_blocked: object;
+  /**
+   * An AP refused to let the client join by its list of MACs. `reason`: which setting refused it (`listed`: on the list of a filter that
+   * keeps those out), null when none does now; `locked_to`: the AP it is locked to. `attempts`: those refused since the last such event.
+   */
+  client_refused: {
+    essid?: string | null;
+    reason?: "blocked" | "not_listed" | "listed" | "locked" | null;
+    locked_to?: Mac;
+    attempts?: number;
+    rssi?: number | null;
+  };
   client_unblocked: object;
 }
 
@@ -1147,6 +1158,8 @@ export interface Wlan {
   upload_bytes: number;
   tx_retry_pct: number | null;
   multicast_pct: number | null;
+  /** Probe requests and joins the APs refused by the SSID's list of MACs (null: no such counter in the window). */
+  filter_rejections: number | null;
   series: { ts: number[]; clients: number[]; download_bps: number[]; upload_bps: number[] };
 }
 

@@ -471,7 +471,7 @@ pub const VAP: Table = Table {
     gauges: &["num_sta", "satisfaction", "avg_client_signal"],
     counters: &[
         "rx_bytes", "tx_bytes", "rx_packets", "tx_packets", "tx_retries", "tx_dropped", "tx_mcast", "rx_mcast", "wifi_tx_attempts", "wifi_tx_dropped", "tx_bcast",
-        "rx_bcast",
+        "rx_bcast", "mac_filter_rejections",
     ],
     raw_per: None,
 };

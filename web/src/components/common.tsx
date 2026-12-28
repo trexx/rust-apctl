@@ -761,6 +761,27 @@ const EVENTS: { [K in EventKind]: EventSpec<K> } = {
   client_reconnect_requested: { label: "Reconnect requested", tone: "info" },
   client_blocked: { label: "Client blocked", tone: "warn" },
   client_unblocked: { label: "Client unblocked", tone: "info" },
+  client_refused: {
+    label: "Connection refused",
+    // A client blocked or locked to another AP is refused as asked.
+    tone: (d) =>
+      d.reason === "blocked" || d.reason === "locked" ? "neutral" : "warn",
+    describe: (d, names) =>
+      parts(
+        d.essid,
+        d.reason === "blocked"
+          ? "blocked"
+          : d.reason === "not_listed"
+            ? "not on the SSID's MAC filter list"
+            : d.reason === "listed"
+              ? "on the SSID's MAC filter list"
+              : d.reason === "locked"
+                ? `locked to ${d.locked_to ? (names[d.locked_to] ?? d.locked_to) : "another AP"}`
+                : "by the AP's MAC filter",
+        (d.attempts ?? 0) > 1 && `${d.attempts} attempts`,
+        !!d.rssi && dbm(d.rssi),
+      ),
+  },
 };
 
 /** An event's label and detail line, as the event lists show them. */

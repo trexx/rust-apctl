@@ -28,6 +28,7 @@ mod model;
 mod newsite;
 mod packetcap;
 mod ratelimit;
+mod refused;
 mod series;
 mod serving;
 mod settings;
