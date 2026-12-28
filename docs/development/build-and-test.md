@@ -11,9 +11,8 @@ scripts/check.sh --web                # lints and builds web/dist in the Dockerf
 cargo build --release -p controller   # or: podman build --target runtime .
 ```
 
-`crates/informdump` decodes, imports, sanitises and simulates inform traffic. Run
-`informdump --help` for its commands. `informdump import` reads the official controller's
-MongoDB and needs `cargo build --release -p informdump --features mongo`.
+`crates/informdump` decodes, sanitises and simulates inform traffic. Run
+`informdump --help` for its commands.
 
 ## Checks
 

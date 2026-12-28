@@ -46,7 +46,7 @@ pub type StateEdit = Box<dyn FnOnce(&mut Value) -> Result<String, String> + Send
 
 pub enum Input {
     Inform { ts: Ts, payload: Value },
-    /// Replace the imported controller settings (an `informdump import` snapshot).
+    /// Replace the imported controller settings (a settings snapshot).
     SetState { ts: Ts, state: Value },
     /// Store a new site's settings, only if there are none yet (an import or another
     /// new site may have come first). The stored settings being unreadable, only when

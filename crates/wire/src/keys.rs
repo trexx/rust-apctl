@@ -1,7 +1,7 @@
 //! Per-device authkeys used to decrypt informs.
 //!
 //! Accepts either a plain `{"aa:bb:cc:dd:ee:ff": "<32 hex chars>"}` map or an
-//! import snapshot written by `informdump import` (`{"devices": [{"mac", "x_authkey"}]}`).
+//! settings snapshot (`{"devices": [{"mac", "x_authkey"}]}`).
 
 use std::collections::HashMap;
 

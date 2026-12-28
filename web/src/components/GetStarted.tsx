@@ -16,8 +16,8 @@ function count(n: number, what: string) {
   return `${n} ${what}${n === 1 ? "" : "s"}`;
 }
 
-/** Imports the other controller's settings: a backup (`.unf`) or an
- *  `informdump import` snapshot (`.json`). */
+/** Imports the other controller's settings: a backup (`.unf`) or a
+ *  settings snapshot (`.json`). */
 export function useSettingsImport() {
   const { busy, msg, run } = useRunner([keys.settingsState()], 500);
   const onFile = (file: File) => {
@@ -54,10 +54,9 @@ export function ImportSettings() {
     <div className="import">
       <p className="muted small">
         Import the settings of the UniFi Network Application: in it, download a
-        settings-only backup (a <code>.unf</code> file), or make a snapshot
-        with <code>informdump import</code>. An import replaces the current
-        settings. The file holds the APs' keys and the Wi-Fi passwords, so
-        keep it private.
+        settings-only backup (a <code>.unf</code> file). An import replaces the
+        current settings. The file holds the APs' keys and the Wi-Fi passwords,
+        so keep it private.
       </p>
       <FileButton
         accept=".unf,.json"

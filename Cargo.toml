@@ -28,7 +28,6 @@ hex = "0.4.3"
 httparse = "1.10.1"
 inform = { version = "0.1.0", path = "crates/inform" }
 memchr = "2.8.3"
-mongodb = "2.8"
 pcap-parser = "0.17.0"
 regex = { version = "1.13.1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
 # SQLite built in: the controller's dependencies and dev-dependencies (which add `trace`) both take it from here.

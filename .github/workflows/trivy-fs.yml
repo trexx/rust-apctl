@@ -3,7 +3,7 @@ name: 'Trivy FS'
 # Scans web/package-lock.json: the web UI's packages are bundled into the binary,
 # where the image scan cannot see them. Cargo.lock is skipped (trivy.yaml): the
 # image scan reads the crates the binary was built with (cargo auditable), and the
-# lock file also lists crates no image ships, such as informdump's MongoDB driver.
+# lock file also lists crates no image ships, such as informdump's.
 on:
   schedule:
     - cron: '47 12 * * *'

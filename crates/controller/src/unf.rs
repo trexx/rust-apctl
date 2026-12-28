@@ -1,6 +1,5 @@
 //! Reads a backup of the official controller (a `.unf` file, from its Settings > System >
-//! Backups) into an import snapshot: the same collections and fields `informdump
-//! import` reads from its MongoDB, kept by the same rules ([`apcfg::snapshot`]).
+//! Backups) into a settings snapshot: the collections and fields of [`apcfg::snapshot`].
 //!
 //! The file, as the official controller writes it: AES-128-CBC under a fixed key and IV
 //! (the same for every installation, so it hides nothing from whoever has the file;
@@ -14,11 +13,12 @@
 //! statistics, not read).
 //!
 //! BSON values become JSON as a MongoDB driver's relaxed Extended JSON writes them
-//! (ObjectIds as `{"$oid": <hex>}` and so on), which is what `informdump import` writes.
+//! (ObjectIds as `{"$oid": <hex>}` and so on), which is what the settings are kept in.
 //! Nothing apctl reads holds a date, a binary or a decimal, but each comes through all
 //! the same.
 
 use std::io::Read;
+use std::path::Path;
 
 use aes::Aes128;
 use aes::cipher::{BlockModeDecrypt, KeyIvInit, block_padding::NoPadding};
@@ -73,7 +73,18 @@ pub struct Info {
 /// Per snapshot collection: the documents read, and how many of them were kept.
 pub type Counts = Vec<(&'static str, usize, usize)>;
 
-/// Reads a `.unf` backup into an import snapshot (decrypting it in place).
+/// Reads a settings file named on the command line: a `.unf` backup, or a snapshot (or
+/// any other JSON file), told apart by the name as the web UI does.
+pub fn settings_file(path: &Path) -> Result<Value> {
+    let name = path.display();
+    let bytes = std::fs::read(path).with_context(|| format!("reading {name}"))?;
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("unf")) {
+        return Ok(read(bytes).with_context(|| format!("reading {name}"))?.0);
+    }
+    serde_json::from_slice(&bytes).with_context(|| format!("parsing {name}"))
+}
+
+/// Reads a `.unf` backup into a settings snapshot (decrypting it in place).
 pub fn read(mut zip: Vec<u8>) -> Result<(Value, Info)> {
     ensure!(!zip.is_empty() && zip.len().is_multiple_of(16), "not a backup of the UniFi Network Application (a .unf file)");
     cbc::Decryptor::<Aes128>::new(KEY.into(), IV.into())
@@ -598,7 +609,7 @@ mod tests {
     }
 
     #[test]
-    fn a_backup_reads_as_the_import_from_mongodb_would() {
+    fn a_backup_reads_as_a_snapshot() {
         let (s, info) = read(backup()).unwrap();
         assert_eq!(info.version.as_deref(), Some("10.6.106"));
         assert_eq!(s["source"], "unifi-network-application");
@@ -618,6 +629,27 @@ mod tests {
         let count = |c: &str| info.counts.iter().find(|x| x.0 == c).map(|x| (x.1, x.2));
         assert_eq!((count("clients"), count("setting"), count("wlanconf"), count("apgroup")), (Some((2, 1)), Some((2, 1)), Some((1, 1)), Some((0, 0))));
         crate::dryrun::validate_state(&s).unwrap();
+    }
+
+    #[test]
+    fn the_command_line_takes_a_backup_or_a_json_file() {
+        let dir = std::env::temp_dir().join(format!("apctl-settings-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, bytes: &[u8]| {
+            std::fs::write(dir.join(name), bytes).unwrap();
+            settings_file(&dir.join(name)).map_err(|e| format!("{e:#}"))
+        };
+        let (unf, upper) = (file("site.unf", &backup()), file("SITE.UNF", &backup()));
+        let map = file("keys.json", br#"{ "02:00:00:00:00:09": "00112233445566778899aabbccddeeff" }"#);
+        let (bad, misnamed, gone) = (file("bad.json", b"{"), file("site.json", &backup()), settings_file(&dir.join("none.unf")));
+        std::fs::remove_dir_all(&dir).ok();
+        let unf = unf.unwrap();
+        assert_eq!(unf, read(backup()).unwrap().0);
+        assert_eq!(upper.unwrap(), unf);
+        // What `--keys` takes from each.
+        let keys = |v: &Value| wire::keys::KeyStore::from_value(v).len();
+        assert_eq!((keys(&unf), keys(&map.unwrap())), (1, 1));
+        assert!(bad.unwrap_err().contains("bad.json") && misnamed.is_err() && gone.is_err());
     }
 
     #[test]

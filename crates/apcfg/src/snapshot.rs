@@ -1,6 +1,5 @@
-//! What an import of the official controller's settings reads and keeps, from its
-//! MongoDB (`informdump import`) or from one of its backups (apctl's Settings page):
-//! the collections rendering reads ([`crate::COLLECTIONS`]), of devices and clients only
+//! What an import of the official controller's settings, from one of its backups, reads
+//! and keeps: the collections rendering reads ([`crate::COLLECTIONS`]), of devices and clients only
 //! the fields below, of clients only those [`keeps_client`] keeps, and of the settings
 //! only [`crate::SETTING_KEYS`]. [`keep`] applies all of it to one document.
 
@@ -143,8 +142,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// A gateway's MACs, read from fields of its tables, are kept with only those fields,
-    /// as the MongoDB projection of `informdump import` keeps them.
+    /// A gateway's MACs, read from fields of its tables, are kept with only those fields.
     #[test]
     fn a_gateway_keeps_only_the_named_fields_of_its_tables() {
         let gateway = json!({
@@ -212,7 +210,7 @@ mod tests {
     }
 
     #[test]
-    fn a_whole_document_is_kept_as_the_import_from_mongodb_keeps_it() {
+    fn a_document_is_kept_by_its_collections_rules() {
         let mgmt = json!({ "_id": "a", "key": "mgmt", "site_id": "s", "x_ssh_password": "kept" });
         assert_eq!(keep("setting", mgmt.clone()), Some(mgmt));
         assert_eq!(keep("setting", json!({ "_id": "b", "key": "super_smtp", "x_password": "p" })), None);

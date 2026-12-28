@@ -146,8 +146,8 @@ pub(crate) fn doc_mac(v: &Value) -> Option<inform::Mac> {
 
 /// The site apctl manages: the one its APs belong to.
 ///
-/// apctl manages one site. An import may hold several (`informdump import`
-/// reads every site), and each AP's config is rendered from its own site's
+/// apctl manages one site. An import may hold several (it
+/// keeps every site), and each AP's config is rendered from its own site's
 /// documents, but the editors read and change this site's documents only:
 /// every lookup in a collection goes through [`docs`] / [`docs_mut`] (or
 /// [`setting`] / [`setting_mut`]), and new documents go in with [`push_doc`].

@@ -80,7 +80,7 @@ enum Cmd {
     HashPassword,
     /// Print the config apctl would generate for one AP (for debugging the generator).
     DebugRender {
-        /// Settings snapshot (`informdump import` output).
+        /// Settings: a `.unf` backup of the UniFi Network Application, or a JSON snapshot.
         #[arg(long)]
         state: PathBuf,
         /// The AP's latest inform payload as JSON (e.g. from `informdump pcap --save`).
@@ -106,9 +106,10 @@ struct ServeArgs {
     /// Directory for config.db, metrics.db and logs.db.
     #[arg(long, env = "APCTL_DATA_DIR", default_value = "data")]
     pub data_dir: PathBuf,
-    /// Device keys: an `informdump import` snapshot or a MAC->key JSON map. Shadow
-    /// mode reads informs with them; active mode takes each AP's from the imported
-    /// settings, and these only for an AP whose record has none.
+    /// Device keys: a `.unf` backup of the UniFi Network Application, a settings
+    /// snapshot (JSON) or a MAC->key JSON map. Shadow mode reads informs with them;
+    /// active mode takes each AP's from the imported settings, and these only for an
+    /// AP whose record has none.
     #[arg(long, env = "APCTL_KEYS")]
     pub keys: Option<String>,
     /// Shadow mode: pcap stream to read ("-" for stdin, or a file/FIFO path).
@@ -224,7 +225,7 @@ async fn main() -> Result<()> {
         }
         Cmd::DebugSyslog { pcap, keys, port } => debug_syslog(&pcap, &keys, port),
         Cmd::DebugRender { state, inform, mac, cfgversion } => {
-            let state: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&state)?)?;
+            let state = unf::settings_file(&state)?;
             let inform: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&inform)?)?;
             let render = dryrun::apcfg_renderer(EMULATE_VERSION.into());
             let req = dryrun::RenderRequest { state: &state, device_mac: &mac, inform: Some(&inform), cfgversion: &cfgversion, previous_system_cfg: None };
@@ -274,7 +275,7 @@ async fn serve(args: ServeArgs) -> Result<u8> {
         }
     };
     let keys = match &keys {
-        Some(p) => KeyStore::load(p)?,
+        Some(p) => KeyStore::from_value(&unf::settings_file(p.as_ref())?),
         None => KeyStore::default(),
     };
     for why in keys.skipped() {
@@ -885,7 +886,7 @@ async fn flush_writes(writer: store::Writer) {
 }
 
 fn debug_syslog(pcap: &str, keys: &str, port: u16) -> Result<()> {
-    let keys = KeyStore::load(keys)?;
+    let keys = KeyStore::from_value(&unf::settings_file(keys.as_ref())?);
     for why in keys.skipped() {
         tracing::warn!("device keys: {why}");
     }

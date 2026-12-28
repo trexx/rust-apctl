@@ -7,11 +7,9 @@ Application's traffic and sends nothing.
 
 ## Before you begin
 
-- **The APs' keys.** Make a snapshot of the Network Application's database with
-  `informdump import` (a `.json` file; see
-  [How to build and test apctl](../development/build-and-test.md#build) to build
-  `informdump` with the `mongo` feature). A JSON map of AP MAC to key also works, but
-  the snapshot is needed anyway in a later step.
+- **The APs' keys.** In the Network Application, download a settings-only backup (a
+  `.unf` file). It holds the keys, and a later step imports the settings from it. A JSON
+  map of AP MAC to key also works for the keys.
 - **A capture of the Network Application's traffic**, from a host that sees it: its own
   host, or the node it runs on. Capture informs and syslog
   (`tcp port 8080 or udp port 5514`).
@@ -28,14 +26,14 @@ Give apctl the keys with `--keys` and the capture in one of three ways.
   with `hostNetwork: true` on the pod, the `NET_RAW` and `NET_ADMIN` capabilities on the
   sidecar, and an `emptyDir` mounted at `/capture` in both containers:
   - on the sidecar, `FIFO=/capture/pcap` and `FILTER='tcp port 8080 or udp port 5514'`;
-  - on apctl, `--shadow /capture/pcap --keys <snapshot>`.
+  - on apctl, `--shadow /capture/pcap --keys <backup.unf>`.
 
   The sidecar's image tags follow apctl's (see
   [Container images](../reference/ports-and-files.md#container-images)).
 - **With a command that writes the capture**, such as tcpdump over SSH:
 
   ```sh
-  apctl serve --keys snapshot.json \
+  apctl serve --keys backup.unf \
     --shadow-cmd "ssh root@controller-host tcpdump -i any -U -s 0 -w - 'tcp port 8080 or udp port 5514'"
   ```
 
@@ -52,7 +50,7 @@ compares them with.
 
 1. Open apctl's web UI and make its account (see
    [How to run apctl with Docker](run-with-docker.md#make-the-account)).
-2. On the Overview, import the same snapshot (or a settings-only `.unf` backup).
+2. On the Overview, import the same backup.
 
 apctl now sees the APs and their clients as the Network Application does.
 

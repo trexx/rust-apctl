@@ -4,8 +4,6 @@
 #
 # Rust: informdump turns on serde_json's preserve_order, so it is tested on its own:
 # the other crates are tested with the features the shipped binary is built with.
-# informdump's MongoDB import is behind a feature; the last check keeps it compiling
-# and linted.
 #
 # Web: lint (eslint, no warnings), type-check and build web/, in the Node image the
 # Dockerfile builds it with, run by $APCTL_ENGINE, else docker, else podman (the rule
@@ -31,7 +29,6 @@ checks=(
   "cargo test --workspace --exclude informdump --locked"
   "cargo test -p informdump --locked"
   "cargo clippy --workspace --all-targets --locked -- -D warnings"
-  "cargo clippy -p informdump --features mongo --all-targets --locked -- -D warnings"
 )
 
 node_image=docker.io/library/node:26-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e

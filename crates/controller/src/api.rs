@@ -803,7 +803,7 @@ async fn state_summary(State(s): State<AppState>) -> ApiResult {
     Ok(Json(json!({ "imported_at": imported_at, "summary": state.as_deref().map(crate::dryrun::summarize_state) })))
 }
 
-/// Replaces the imported controller settings with an `informdump import` snapshot.
+/// Replaces the imported controller settings with a settings snapshot (JSON).
 async fn import_state(State(s): State<AppState>, Json(state): Json<Value>) -> ApiResult {
     crate::dryrun::validate_state(&state).map_err(|e| ApiError::bad(format!("{e:#}")))?;
     s.send(crate::engine::Input::SetState { ts: clock::now_ts(), state }).await?;

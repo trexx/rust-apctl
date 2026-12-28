@@ -23,10 +23,8 @@ keep running throughout; they switch controller when their inform address reache
    The file holds the APs' keys and your Wi-Fi passwords: keep it private, and delete it
    once you are done.
 
-   If the backup cannot be read, make a snapshot of the Network Application's database
-   with `informdump import` instead, and import that `.json` file the same way (see
-   [How to build and test apctl](../development/build-and-test.md#build) for building
-   `informdump` with the `mongo` feature).
+   apctl reads the backups that Network Application 10.6 writes. If yours is older and
+   its backup cannot be read, update it to 10.6 and download a new one.
 
 ## Switch the APs over
 

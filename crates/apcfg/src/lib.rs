@@ -12,8 +12,8 @@
 //! (`system::radio_max_mbps`, `system::qos`). And a time server whose name is not ASCII
 //! is left out (`system::is_domain_name`).
 //!
-//! The input is a snapshot of the official controller's settings (the shape of
-//! `informdump import`, with the collections in [`COLLECTIONS`]) plus the AP's latest
+//! The input is a snapshot of the official controller's settings (the
+//! collections in [`COLLECTIONS`], as [`snapshot`] keeps them) plus the AP's latest
 //! inform for its capability bits.
 //!
 //! No I/O happens here. Anything random (the `cfgversion` token, password hashes) is an
@@ -170,7 +170,7 @@ pub fn inform_inputs_match(inputs: &Value, inform: &Value) -> bool {
 }
 
 /// The collections of the settings snapshot a render reads, by their names in the
-/// snapshot (`informdump import` reads `sites`, `devices` and `clients` from the
+/// snapshot (an import reads `sites`, `devices` and `clients` from the
 /// official controller's `site`, `device` and `user`). Whatever imports settings must
 /// fill at least these.
 pub const COLLECTIONS: &[&str] = &["sites", "wlanconf", "networkconf", "setting", "apgroup", "config_meta", "usergroup", "radiusprofile", "devices", "clients"];
