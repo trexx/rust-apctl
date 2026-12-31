@@ -163,7 +163,7 @@ skopeo() {
       break
     fi
   done
-  podman run --rm "${opts[@]}" quay.io/skopeo/stable:v1.25.1@sha256:a76b80ff45432d45545754fa9af0ecb9a194a2108f1f4160af5c4e429dd2b208 "$@"
+  podman run --rm "${opts[@]}" quay.io/skopeo/stable:v1.25.1@sha256:d7da12f9a34c38ad343a48abf5177dbc504b2dc0a5937edce90aaeb89d6db49a "$@"
 }
 
 ref="docker://$IMAGE:$version"
